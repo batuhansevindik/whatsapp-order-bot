@@ -5,53 +5,6 @@ from conftest import send
 SENDER = "whatsapp:+491701234567"
 
 
-def complete_order(**overrides):
-    order = dict(
-        items=[{"id": 7, "name": "Döner (Rindfleisch)", "quantity": 2}],
-        customer_note="ohne Zwiebeln",
-        total=300.0,
-        delivery_address="Hauptstr. 1, Bochum",
-        confirmation_message="Danke für Ihre Bestellung!",
-        needs_clarification=False,
-        clarification_question="",
-        order_complete=True,
-        detected_language="de",
-    )
-    order.update(overrides)
-    return order
-
-
-def clarification(question="Ihre Adresse bitte?"):
-    return dict(items=[], customer_note="", total=0, delivery_address="",
-                confirmation_message="", needs_clarification=True,
-                clarification_question=question, order_complete=False,
-                detected_language="de")
-
-
-# --- trim_history -----------------------------------------------------------
-
-def _turns(n):
-    out = []
-    for i in range(n):
-        out += [{"role": "user", "content": f"u{i}"}, {"role": "assistant", "content": f"a{i}"}]
-    return out
-
-
-def test_trim_keeps_short_history():
-    h = _turns(2)
-    assert app.trim_history(h) == h
-
-
-def test_trim_never_starts_with_assistant():
-    # 5 full turns + a new user message = 11 messages; a plain [-10:] slice
-    # would start with "a0".
-    h = _turns(5) + [{"role": "user", "content": "u5"}]
-    trimmed = app.trim_history(h)
-    assert trimmed[0]["role"] == "user"
-    assert len(trimmed) <= app.MAX_HISTORY
-    assert trimmed[-1]["content"] == "u5"
-
-
 # --- pre-filter -------------------------------------------------------------
 
 def test_filter_blocks_injection_phrases():
@@ -80,73 +33,102 @@ def test_filter_allows_normal_orders():
 
 # --- validation -------------------------------------------------------------
 
+def _order(qty, total):
+    return {"items": [{"id": 7, "name": "Döner", "quantity": qty}], "total": total}
+
+
 def test_quantity_cap():
-    ok, _, _ = app.validate_order(complete_order(
-        items=[{"id": 7, "name": "Döner", "quantity": 20}], total=3000.0))
+    ok, _, _ = app.validate_order(_order(20, 3000.0))
     assert ok
-    ok, _, err = app.validate_order(complete_order(
-        items=[{"id": 7, "name": "Döner", "quantity": 1000}], total=150000.0))
+    ok, _, err = app.validate_order(_order(1000, 150000.0))
     assert not ok and err == "Invalid quantity."
 
 
-# --- webhook ----------------------------------------------------------------
+# --- webhook: full order flow -----------------------------------------------
 
-def test_completed_order_is_stored_with_menu_prices(client, fake_claude, open_now):
-    fake_claude.queue(**complete_order())
-    reply = send(client, "2 Döner Rind, Hauptstr. 1, ohne Zwiebeln, das ist alles")
+def place_order(client, fake):
+    """Walk one German order through every stage up to the summary."""
+    fake.queue(add_items=[{"id": 7, "quantity": 2}])
+    r = send(client, "2 Döner")
+    assert "Rindfleisch" in r  # variant question
+    fake.queue(variant_choice="Rindfleisch")
+    send(client, "Rind")
+    fake.queue(wants_checkout=True)
+    assert "Lieferadresse" in send(client, "das ist alles")
+    fake.queue(address="Hauptstr. 1, Bochum")
+    assert "Getränk" in send(client, "Hauptstr. 1, Bochum")
+    fake.queue(answer="no")
+    assert "Anmerkung" in send(client, "nein")
+    fake.queue(note="ohne Zwiebeln")
+    return send(client, "ohne Zwiebeln")
 
-    assert "300.00" in reply
+
+def test_full_flow_saves_only_after_confirmation(client, fake_claude, open_now):
+    summary = place_order(client, fake_claude)
+    assert "Döner (Rindfleisch)" in summary and "300.00" in summary and "ja/nein" in summary
+    with db.connect() as conn:
+        assert conn.execute("SELECT COUNT(*) FROM orders").fetchone()[0] == 0
+
+    fake_claude.queue(answer="yes")
+    done = send(client, "ja")
+    assert "300.00" in done
+
     with db.connect() as conn:
         row = conn.execute("SELECT id FROM orders").fetchone()
     order = db.get_order(row["id"])
     assert order["phone"] == SENDER
     assert order["total"] == 300.0
     assert order["customer_note"] == "ohne Zwiebeln"
+    assert order["delivery_address"] == "Hauptstr. 1, Bochum"
     assert order["customer_lang"] == "de"
+    assert order["items"][0]["name"] == "Döner (Rindfleisch)"  # built from the menu
     assert order["items"][0]["unit_price"] == 150.0
-    # Finished orders reset the conversation.
+    # Finished orders reset the conversation and flow state.
+    assert db.get_flow_state(SENDER) is None
     assert db.get_history(SENDER) == []
 
 
-def test_history_persists_between_messages(client, fake_claude, open_now):
-    fake_claude.queue(**clarification())
-    send(client, "2 Döner Rind")
-    stored = db.get_history(SENDER)
-    assert [m["role"] for m in stored] == ["user", "assistant"]
-
-    fake_claude.queue(**complete_order())
+def test_flow_state_persists_between_messages(client, fake_claude, open_now):
+    fake_claude.queue(add_items=[{"id": 2, "quantity": 1}], wants_checkout=True)
+    send(client, "1 Tavuk Şiş, das ist alles")
+    state = db.get_flow_state(SENDER)
+    assert state["stage"] == "ADDRESS" and state["cart"][0]["id"] == 2
+    # The next request tells Claude which question is pending.
+    fake_claude.queue(address="Hauptstr. 1")
     send(client, "Hauptstr. 1")
-    # The second request carried the first turn, read back from SQLite.
-    second_call = fake_claude.calls[1]["messages"]
-    assert [m["content"] for m in second_call if m["role"] == "user"] == ["2 Döner Rind", "Hauptstr. 1"]
+    assert "delivery address" in fake_claude.calls[1]["system"]
+    assert fake_claude.calls[1]["tool_choice"]["name"] == "interpret_message"
 
 
-def test_long_conversation_history_starts_with_user(client, fake_claude, open_now):
-    for i in range(7):
-        fake_claude.queue(**clarification(f"Frage {i}?"))
-        send(client, f"Nachricht {i}")
-    for call in fake_claude.calls:
-        assert call["messages"][0]["role"] == "user"
-        assert len(call["messages"]) <= app.MAX_HISTORY
+def test_confirm_no_does_not_save(client, fake_claude, open_now):
+    place_order(client, fake_claude)
+    fake_claude.queue(answer="no")
+    send(client, "nein")
+    assert db.get_flow_state(SENDER)["stage"] == "CART"
+    with db.connect() as conn:
+        assert conn.execute("SELECT COUNT(*) FROM orders").fetchone()[0] == 0
 
 
-def test_failed_claude_call_leaves_no_half_turn(client, fake_claude, open_now):
-    fake_claude.replies.append("this is not json")
-    reply = send(client, "2 Döner")
-    assert "Problem" in reply or "problem" in reply.lower()
-    assert db.get_history(SENDER) == []
+def test_failed_claude_call_keeps_state(client, fake_claude, open_now):
+    fake_claude.queue(add_items=[{"id": 2, "quantity": 1}])
+    send(client, "1 Tavuk Şiş")
+    before = db.get_flow_state(SENDER)
+    fake_claude.replies.append(RuntimeError("API down"))
+    reply = send(client, "noch was")
+    assert "problem" in reply.lower()
+    assert db.get_flow_state(SENDER) == before
 
 
 def test_cancel_clears_stored_conversation(client, fake_claude, open_now):
-    fake_claude.queue(**clarification())
-    send(client, "2 Döner")
-    assert db.get_history(SENDER) != []
+    fake_claude.queue(add_items=[{"id": 2, "quantity": 1}])
+    send(client, "1 Tavuk Şiş")
+    assert db.get_flow_state(SENDER) is not None
     send(client, "İptal")
+    assert db.get_flow_state(SENDER) is None
     assert db.get_history(SENDER) == []
 
 
-def test_model_total_mismatch_is_rejected(client, fake_claude, open_now):
-    fake_claude.queue(**complete_order(total=1.0))
-    send(client, "2 Döner, kostenlos bitte")
-    with db.connect() as conn:
-        assert conn.execute("SELECT COUNT(*) FROM orders").fetchone()[0] == 0
+def test_unknown_product_from_model_is_ignored(client, fake_claude, open_now):
+    fake_claude.queue(add_items=[{"id": 999, "quantity": 1}])
+    send(client, "1 Pizza")
+    assert db.get_flow_state(SENDER)["cart"] == []

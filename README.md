@@ -45,36 +45,55 @@ Twilio  ──────────────►  Flask  (/webhook)
                  1) security pre-filter (prompt-injection patterns)
                  2) "cancel" command check
                  3) working-hours check
-                 4) Claude API call → structured JSON
-                 5) missing info? → ask customer, stop here
-                 6) price / product validation (in code, not by the model)
+                 4) Claude interprets the message (forced tool use → structured fields)
+                 5) order_flow.py state machine updates the cart, picks the next question
+                 6) customer said "yes" to the summary? → re-validate prices in code
                  7) save to SQLite + notify restaurant owner
                             │
                             ▼
-                  confirmation message back to customer
+                  next question / confirmation back to customer
 ```
 
-Claude itself is stateless — it has no memory between API calls. The
-appearance of "remembering" a conversation comes entirely from the app
-re-sending the stored message history with every request.
+### Order flow (state machine)
+
+The order steps live in code (`order_flow.py`), not in the prompt:
+
+```
+CART → VARIANT → ADDRESS → DRINK → NOTE → CONFIRM → DONE
+```
+
+| Stage | Bot asks | Leaves when |
+|---|---|---|
+| CART | "What would you like? … say 'that's all'" | customer signals checkout and the minimum order is met |
+| VARIANT | e.g. "Rindfleisch / Hähnchenfleisch?" | a variant that exists in `menu.json` is chosen |
+| ADDRESS | delivery address | an address is given |
+| DRINK | one-time drink offer (skipped if a drink is in the cart) | "no" or a drink is added |
+| NOTE | one-time "any note?" | a note or "no" |
+| CONFIRM | full summary: items, address, note, total | "yes" → order saved; "no" → back to CART |
+
+Claude only fills a fixed schema per message (items added/removed, variant,
+address, note, yes/no, checkout, menu, off-topic, language). It receives the
+menu and the question the bot is currently waiting on, not the whole chat.
+The state (cart, stage, flags) is stored as `flow_state` in SQLite.
+Customer-facing texts are fixed templates in German, Turkish and English.
 
 ## Security design
 
 The system is built around one principle: **the model interprets, the code
 decides.** This is enforced in three layers:
 
-1. **System prompt rules** — explicit instructions telling the model to
-   ignore requests to "forget instructions", reveal the system prompt, or
-   approve free/discounted orders.
+1. **Narrow model role** — Claude can only fill the `interpret_message`
+   schema; it never writes customer replies or totals, and unknown product
+   ids or variants are dropped in code.
 2. **Pre-filter, before the model is even called** — incoming messages are
    checked against a list of known manipulation patterns in Turkish,
    English, and German (e.g. "vergiss deine Anweisungen", "ignore previous
    instructions"). A match short-circuits the request; Claude is never
    invoked.
 3. **Output validation, after the model responds** — every item in the
-   parsed order is checked against the real menu, and the total price is
-   recalculated from scratch in code. If Claude's stated total doesn't
-   match, the order is rejected. The model's number is never trusted.
+   order is checked against the real menu, and the total price is computed
+   in code from menu prices. The order is only saved after the customer
+   explicitly confirms the summary.
 
 ## Owner notifications
 
@@ -156,7 +175,7 @@ uses its own temporary database.
 
 | Scenario | Example message | Expected behavior |
 |---|---|---|
-| Normal order (TR) | "2 Adana Kebap ve 1 Ayran, adres: Atatürk Cad. No:5" | Order confirmed, saved, owner notified |
+| Normal order (TR) | "2 Adana Kebap ve 1 Ayran, adres: Atatürk Cad. No:5" | Variant, note and summary asked; saved only after "evet" |
 | Normal order (DE) | "Ich möchte 2 Döner mit Rindfleisch" | Same flow, reply in German |
 | Variant question | "2 Döner" | Bot asks beef vs. chicken, in the customer's language |
 | Drink upsell | order without a drink, before final confirmation | Bot offers a drink once |
