@@ -17,6 +17,9 @@ os.environ["DB_PATH"] = os.path.join(tempfile.mkdtemp(), "import.db")
 for key in ("TWILIO_ACCOUNT_SID", "TWILIO_AUTH_TOKEN", "TWILIO_WHATSAPP_NUMBER",
             "OWNER_WHATSAPP_NUMBER", "ANTHROPIC_API_KEY"):
     os.environ[key] = ""
+# Webhook tests post without a Twilio signature; tests/test_signature.py
+# switches the check back on for its own cases.
+os.environ["TWILIO_SIGNATURE_CHECK"] = "off"
 
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
