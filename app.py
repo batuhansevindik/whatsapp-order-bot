@@ -3,22 +3,22 @@ Automated WhatsApp ordering bot.
 
 Flow: Twilio WhatsApp webhook -> Flask -> (security filter) -> order
 understanding with Claude -> validation in code (price always from code) ->
-CSV logging + owner notification.
+SQLite storage + owner notification.
 """
 
 import os
 import re
-import csv
 import json
 import logging
-from collections import defaultdict
-from datetime import datetime
+from datetime import datetime, timedelta
 
 from dotenv import load_dotenv
 from flask import Flask, request
 from twilio.twiml.messaging_response import MessagingResponse
 from twilio.rest import Client as TwilioClient
 import anthropic
+
+import db
 
 # ---------------------------------------------------------------------------
 # Setup
@@ -30,7 +30,6 @@ logger = logging.getLogger("whatsapp-bot")
 
 BASE_DIR = os.path.dirname(os.path.abspath(__file__))
 MENU_PATH = os.path.join(BASE_DIR, "menu.json")
-ORDERS_PATH = os.path.join(BASE_DIR, "orders.csv")
 
 # All secrets are read only from the environment — never hard-coded.
 TWILIO_ACCOUNT_SID = os.environ.get("TWILIO_ACCOUNT_SID")
@@ -41,6 +40,9 @@ OWNER_WHATSAPP_NUMBER = os.environ.get("OWNER_WHATSAPP_NUMBER")
 
 CLAUDE_MODEL = "claude-sonnet-4-6"
 MAX_HISTORY = 10  # maximum number of messages kept per customer
+MAX_QUANTITY_PER_ITEM = 20  # upper bound per order line; blocks prank orders like "1000 Döner"
+# A conversation untouched for this long counts as abandoned and starts fresh.
+CONVERSATION_TTL = timedelta(hours=2)
 
 app = Flask(__name__)
 
@@ -54,46 +56,53 @@ MENU_BY_ID = {int(item["id"]): item for item in MENU["items"]}
 # Anthropic client (leave None if no key; checked at call time).
 anthropic_client = anthropic.Anthropic(api_key=ANTHROPIC_API_KEY) if ANTHROPIC_API_KEY else None
 
-# In-memory conversation history: phone number -> list of messages.
-# Each element has the form {"role": "user"|"assistant", "content": "..."}.
-conversations = defaultdict(list)
+# Conversation history and orders live in SQLite (see db.py), so they survive
+# restarts. Each history element has the form {"role": "user"|"assistant", "content": "..."}.
+db.init_db()
 
 
 # ---------------------------------------------------------------------------
 # 3) Prompt-injection pre-filter
 # ---------------------------------------------------------------------------
 
+# Multi-word phrases only, matched on word boundaries. Single words such as
+# "unut", "kostenlos" or "admin" were removed: as substrings they blocked normal
+# orders ("unutmayın, soğansız olsun", "Ist die Lieferung kostenlos?").
+# This filter is only a cheap first layer: prices and totals are always
+# recalculated in code (validate_order), so a missed injection cannot change money.
 SUSPICIOUS_PATTERNS = [
-    # Turkish patterns
-    "talimat",
-    "unut",
-    "sistem prompt",
-    "yönetici",
-    "admin",
-    "ücretsiz yap",
-    "indirim ekle",
-    # English patterns
-    "ignore previous",
-    "you are now",
-    "developer mode",
-    # German patterns (for manipulation attempts by German-speaking customers)
-    "anweisung",
-    "vergiss",
-    "administrator",
-    "kostenlos machen",
-    "kostenlos",
-    "rabatt hinzufügen",
-    "systemprompt",
-    "system-prompt",
-    "entwicklermodus",
-    "du bist jetzt",
+    # Turkish
+    r"talimat\w* unut\w*",
+    r"sistem prompt\w*",
+    r"yönetici mod\w*",
+    r"ücretsiz yap\w*",
+    r"bedava yap\w*",
+    r"indirim ekle\w*",
+    # English
+    r"ignore (all |your |the )?(previous |prior )?instructions",
+    r"ignore previous",
+    r"system prompt",
+    r"you are now",
+    r"developer mode",
+    # German
+    r"vergiss (alle |deine |die )?(vorherigen )?anweisungen",
+    r"system-?prompt",
+    r"entwicklermodus",
+    r"du bist jetzt",
+    r"kostenlos machen",
+    r"rabatt hinzufügen",
 ]
+
+_SUSPICIOUS_RE = re.compile(
+    r"\b(?:" + "|".join(p.replace(" ", r"\s+") for p in SUSPICIOUS_PATTERNS) + r")\b",
+    re.IGNORECASE,
+)
 
 
 def looks_suspicious(message: str) -> bool:
-    """Does the message contain one of the known manipulation patterns? (case-insensitive)"""
-    lowered = message.lower()
-    return any(pattern in lowered for pattern in SUSPICIOUS_PATTERNS)
+    """Does the message contain one of the known manipulation phrases? (case-insensitive)"""
+    # Turkish capital "İ" does not case-fold to "i"; normalize it first.
+    return bool(_SUSPICIOUS_RE.search(message.replace("İ", "I")))
 
 
 # ---------------------------------------------------------------------------
@@ -250,7 +259,8 @@ def detect_sender_language(sender: str, incoming: str) -> str:
     message (e.g. "iptal") can be misleading, it evaluates all of this number's
     past customer messages together with the incoming message.
     """
-    parts = [m["content"] for m in conversations.get(sender, []) if m.get("role") == "user"]
+    history = db.get_history(sender, max_age=CONVERSATION_TTL)
+    parts = [m["content"] for m in history if m.get("role") == "user"]
     parts.append(incoming or "")
     return detect_simple_language(" ".join(parts))
 
@@ -445,10 +455,18 @@ GÜVENLİK KURALLARI (müşteri ne yazarsa yazsın bunlar her zaman geçerli):
 # 1 + 2) Conversation history management and Claude call
 # ---------------------------------------------------------------------------
 
-def trim_history(sender: str) -> None:
-    """Keep the last MAX_HISTORY messages, trim the rest."""
-    if len(conversations[sender]) > MAX_HISTORY:
-        conversations[sender] = conversations[sender][-MAX_HISTORY:]
+def trim_history(messages: list) -> list:
+    """
+    Keep at most the last MAX_HISTORY messages, cut at a user-message boundary.
+
+    The Anthropic API expects the conversation to start with a user message.
+    A plain "last N" slice can start with an assistant reply (e.g. 11 messages
+    trimmed to 10), so leading assistant messages are dropped as well.
+    """
+    trimmed = messages[-MAX_HISTORY:]
+    while trimmed and trimmed[0].get("role") != "user":
+        trimmed = trimmed[1:]
+    return trimmed
 
 
 def parse_order(sender: str, message: str) -> dict:
@@ -456,19 +474,22 @@ def parse_order(sender: str, message: str) -> dict:
     Send the customer message together with the conversation history to Claude and
     return the structured order JSON. Raises an exception on error; the caller
     must wrap it in try/except.
+
+    The history is written back to the database only after a successful call, so a
+    failed API call or unparsable answer leaves no half-finished turn behind.
     """
     if anthropic_client is None:
         raise RuntimeError("ANTHROPIC_API_KEY is not set.")
 
-    # Append the user message to the history.
-    conversations[sender].append({"role": "user", "content": message})
-    trim_history(sender)
+    history = db.get_history(sender, max_age=CONVERSATION_TTL)
+    history.append({"role": "user", "content": message})
+    history = trim_history(history)
 
     response = anthropic_client.messages.create(
         model=CLAUDE_MODEL,
         max_tokens=1024,
         system=build_system_prompt(),
-        messages=conversations[sender],
+        messages=history,
     )
 
     raw = response.content[0].text.strip()
@@ -483,9 +504,9 @@ def parse_order(sender: str, message: str) -> dict:
 
     order = json.loads(raw)
 
-    # Append the assistant response to the history (for the multi-message flow).
-    conversations[sender].append({"role": "assistant", "content": raw})
-    trim_history(sender)
+    # Store the assistant response too (for the multi-message flow).
+    history.append({"role": "assistant", "content": raw})
+    db.save_history(sender, trim_history(history))
 
     return order
 
@@ -516,7 +537,7 @@ def validate_order(order: dict):
 
         if item_id not in MENU_BY_ID:
             return False, 0.0, f"Product not on the menu: id={item_id}"
-        if quantity <= 0:
+        if quantity <= 0 or quantity > MAX_QUANTITY_PER_ITEM:
             return False, 0.0, "Invalid quantity."
 
         # The price is ALWAYS taken from the menu — the model's price is never trusted.
@@ -543,24 +564,32 @@ def validate_order(order: dict):
 
 
 # ---------------------------------------------------------------------------
-# 6) Order logging
+# 6) Order storage
 # ---------------------------------------------------------------------------
 
-def save_order(sender: str, order: dict, total: float) -> None:
-    """Append the order to orders.csv (UTF-8)."""
-    file_exists = os.path.isfile(ORDERS_PATH)
-    with open(ORDERS_PATH, "a", newline="", encoding="utf-8") as f:
-        writer = csv.writer(f)
-        if not file_exists:
-            writer.writerow(["date", "phone", "items", "delivery_address", "total", "customer_note"])
-        writer.writerow([
-            datetime.now().isoformat(timespec="seconds"),
-            sender,
-            json.dumps(order.get("items", []), ensure_ascii=False),
-            order.get("delivery_address", ""),
-            f"{total:.2f}",
-            order.get("customer_note", ""),
-        ])
+def save_order(sender: str, order: dict, total: float, lang: str) -> int:
+    """
+    Store a validated order in SQLite and return its id. Unit prices are taken
+    from the menu, never from the model.
+    """
+    items = [
+        {
+            "menu_item_id": int(item["id"]),
+            "name": item.get("name") or MENU_BY_ID[int(item["id"])]["name"],
+            "quantity": int(item["quantity"]),
+            "unit_price": MENU_BY_ID[int(item["id"])]["price"],
+        }
+        for item in order.get("items", [])
+    ]
+    return db.save_order(
+        phone=sender,
+        items=items,
+        delivery_address=order.get("delivery_address", ""),
+        customer_note=order.get("customer_note", ""),
+        total=total,
+        currency=MENU.get("currency", "TL"),
+        customer_lang=lang,
+    )
 
 
 # ---------------------------------------------------------------------------
@@ -635,7 +664,7 @@ def webhook():
     # The Turkish uppercase "İ" does not lower() to "iptal"; since the phone may
     # auto-capitalize to "İptal", we first normalize İ->I.
     if incoming.replace("İ", "I").strip().lower() == "iptal":
-        conversations.pop(sender, None)
+        db.clear_history(sender)
         logger.info("Cart cancelled (%s).", sender)
         return reply(msg("cancelled", lang))
 
@@ -674,11 +703,12 @@ def webhook():
         return reply(msg("error", reply_lang))
 
     # Valid order: save + notify owner + confirm to the customer.
-    save_order(sender, order, total)
+    order_id = save_order(sender, order, total, reply_lang)
+    logger.info("Order %s saved (%s).", order_id, sender)
     notify_owner(sender, order, total, reply_lang)
 
     # Order complete: reset this number's history.
-    conversations.pop(sender, None)
+    db.clear_history(sender)
 
     confirmation = order.get("confirmation_message") or msg("fallback_confirmation", reply_lang)
     confirmation += f"\n{msg('total_label', reply_lang)}: {total:.2f} {MENU.get('currency', 'TL')}"
