@@ -30,8 +30,9 @@ A full order placed in German — the bot auto-detects the language and replies 
 - Displays the menu on request ("menü" / "Speisekarte" / "menu").
 - Enforces a configurable minimum order value and restaurant working hours.
 - Supports a "cancel" command at any point to reset the current order.
-- Maintains per-customer conversation history in memory (last 10 messages),
-  so orders can be built across several messages.
+- Keeps per-customer conversation history in SQLite (last 10 messages), so
+  orders can be built across several messages and survive a server restart.
+  A conversation idle for more than 2 hours starts fresh.
 
 ## Architecture
 
@@ -47,7 +48,7 @@ Twilio  ──────────────►  Flask  (/webhook)
                  4) Claude API call → structured JSON
                  5) missing info? → ask customer, stop here
                  6) price / product validation (in code, not by the model)
-                 7) save to orders.csv + notify restaurant owner
+                 7) save to SQLite + notify restaurant owner
                             │
                             ▼
                   confirmation message back to customer
@@ -144,7 +145,17 @@ source venv/bin/activate
 python app.py
 ```
 
-## Test scenarios
+## Automated tests
+
+```bash
+pip install pytest
+python -m pytest -q
+```
+
+The tests need no API keys: Claude is replaced by a fake client and each test
+uses its own temporary database.
+
+## Manual test scenarios
 
 | Scenario | Example message | Expected behavior |
 |---|---|---|
@@ -163,10 +174,11 @@ python app.py
 
 ## Notes and known limitations
 
-- `orders.csv` is created automatically on the first order.
-- Conversation history lives in memory; it resets when the server restarts.
-  An in-progress order at that exact moment would be lost. Fine at low
-  volume; a real fix means moving this to SQLite or Redis.
+- Conversations and orders are stored in SQLite at `data/bot.db` (created
+  automatically; override with `DB_PATH`). Tables: `conversations`,
+  `orders`, `order_items`. Unit prices in `order_items` are copied from the
+  menu at order time. Inspect with `sqlite3 data/bot.db "SELECT * FROM orders"`.
+- At most 20 units per order line are accepted.
 - The current architecture assumes **one restaurant per running instance**.
   Supporting several restaurants from one codebase (multi-tenant) means
   resolving the business from the incoming Twilio number and keying
