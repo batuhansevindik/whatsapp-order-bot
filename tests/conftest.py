@@ -4,7 +4,6 @@ replaced with a fake, Twilio notifications are skipped (no credentials),
 and every test gets its own temporary SQLite database.
 """
 
-import json
 import os
 import sys
 import tempfile
@@ -26,21 +25,28 @@ import db  # noqa: E402
 
 
 class FakeAnthropic:
-    """Returns queued JSON answers in order and records every request."""
+    """
+    Returns queued interpret_message tool calls in order and records every request.
+    queue(**fields) fills in the extraction defaults, so a test only names what matters.
+    """
+
+    DEFAULTS = {"add_items": [], "remove_items": [], "answer": "none", "wants_checkout": False,
+                "wants_menu": False, "off_topic": False, "language": "de"}
 
     def __init__(self):
         self.replies = []
         self.calls = []
         self.messages = SimpleNamespace(create=self._create)
 
-    def queue(self, **order):
-        self.replies.append(json.dumps(order, ensure_ascii=False))
+    def queue(self, **fields):
+        self.replies.append({**self.DEFAULTS, **fields})
 
     def _create(self, **kwargs):
-        # Copy the list: the app keeps mutating its own history afterwards.
-        self.calls.append({**kwargs, "messages": [dict(m) for m in kwargs["messages"]]})
-        text = self.replies.pop(0)
-        return SimpleNamespace(content=[SimpleNamespace(text=text)])
+        self.calls.append(kwargs)
+        data = self.replies.pop(0)
+        if isinstance(data, Exception):
+            raise data
+        return SimpleNamespace(content=[SimpleNamespace(type="tool_use", input=data)])
 
 
 @pytest.fixture(autouse=True)

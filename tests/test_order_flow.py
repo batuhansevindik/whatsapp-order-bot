@@ -1,0 +1,180 @@
+import json
+import os
+
+import pytest
+
+import order_flow as f
+
+MENU_PATH = os.path.join(os.path.dirname(__file__), "..", "menu.json")
+with open(MENU_PATH, encoding="utf-8") as fh:
+    MENU = json.load(fh)
+
+
+def ex(**kw):
+    base = {"add_items": [], "remove_items": [], "answer": "none", "wants_checkout": False,
+            "wants_menu": False, "off_topic": False, "language": "tr"}
+    base.update(kw)
+    return base
+
+
+def run(session, *extractions):
+    reply = None
+    for e in extractions:
+        reply = f.advance(MENU, session, e)
+    return reply
+
+
+def test_happy_path_full_order():
+    s = f.Session()
+    r = run(s, ex(add_items=[{"id": 2, "quantity": 1}]))
+    assert s.stage == f.CART and "Tavuk Şiş" in r and "iptal" in r
+
+    r = run(s, ex(wants_checkout=True))
+    assert s.stage == f.ADDRESS
+
+    r = run(s, ex(address="Musterstr. 1, Bochum"))
+    assert s.stage == f.DRINK and "Ayran" in r
+
+    run(s, ex(answer="no"))
+    assert s.stage == f.NOTE and s.drink_offered
+
+    run(s, ex(note="soğansız"))
+    assert s.stage == f.CONFIRM
+
+    r = run(s, ex(answer="yes"))
+    assert s.stage == f.DONE
+    order = f.order_for_storage(MENU, s)
+    assert order["total"] == 180.0 and order["customer_note"] == "soğansız"
+
+
+def test_drink_question_skipped_when_cart_has_drink():
+    s = f.Session()
+    run(s, ex(add_items=[{"id": 2, "quantity": 1}, {"id": 6, "quantity": 1}], wants_checkout=True),
+        ex(address="X 1"))
+    assert s.stage == f.NOTE
+
+
+def test_drink_added_at_upsell_counts_as_answer():
+    s = f.Session()
+    run(s, ex(add_items=[{"id": 2, "quantity": 1}], wants_checkout=True), ex(address="X 1"))
+    run(s, ex(add_items=[{"id": 9, "quantity": 2}], answer="yes"))
+    assert s.stage == f.NOTE
+    assert f.cart_total(MENU, s) == 180 + 70
+
+
+def test_variant_is_asked_and_validated_against_menu():
+    s = f.Session()
+    r = run(s, ex(add_items=[{"id": 7, "quantity": 1}]))
+    assert s.stage == f.VARIANT and "Rindfleisch" in r
+
+    run(s, ex(variant_choice="Lamm"))  # not on menu -> ask again
+    assert s.stage == f.VARIANT
+
+    run(s, ex(variant_choice="hähnchenfleisch"))
+    assert s.stage == f.CART
+    assert f.line_name(MENU, s.cart[0]) == "Döner (Hähnchenfleisch)"
+
+
+def test_variant_given_upfront_skips_question():
+    s = f.Session()
+    run(s, ex(add_items=[{"id": 7, "quantity": 1, "variant": "Rindfleisch"}]))
+    assert s.stage == f.CART
+
+
+def test_minimum_order_blocks_checkout():
+    s = f.Session()
+    r = run(s, ex(add_items=[{"id": 6, "quantity": 1}], wants_checkout=True))
+    assert s.stage == f.CART and "100.00" in r
+    run(s, ex(add_items=[{"id": 2, "quantity": 1}]))
+    assert s.stage == f.ADDRESS  # checkout intent remembered
+
+
+def test_unknown_item_and_quantity_limit():
+    s = f.Session()
+    run(s, ex(add_items=[{"id": 999, "quantity": 1}]))
+    assert s.cart == []
+    run(s, ex(add_items=[{"id": 3, "quantity": 1000}]))
+    assert s.cart[0].qty == f.MAX_QTY_PER_LINE
+
+
+def test_confirm_no_goes_back_and_reconfirms():
+    s = f.Session()
+    run(s, ex(add_items=[{"id": 2, "quantity": 1}], wants_checkout=True), ex(address="A 1"),
+        ex(answer="no"), ex(answer="no"))
+    assert s.stage == f.CONFIRM
+    run(s, ex(answer="no"))
+    assert s.stage == f.CART
+    run(s, ex(add_items=[{"id": 5, "quantity": 1}], wants_checkout=True))
+    assert s.stage == f.CONFIRM  # address, drink, note already answered
+    run(s, ex(answer="yes"))
+    assert s.stage == f.DONE and f.cart_total(MENU, s) == 290
+
+
+def test_confirm_requires_explicit_yes():
+    s = f.Session()
+    run(s, ex(add_items=[{"id": 2, "quantity": 1}], wants_checkout=True), ex(address="A 1"),
+        ex(answer="no"), ex(answer="no"))
+    r = run(s, ex())
+    assert s.stage == f.CONFIRM and "evet" in r
+
+
+def test_address_change_at_confirm_reshows_summary():
+    s = f.Session()
+    run(s, ex(add_items=[{"id": 2, "quantity": 1}], wants_checkout=True), ex(address="A 1"),
+        ex(answer="no"), ex(answer="no"))
+    r = run(s, ex(address="B 2"))
+    assert s.stage == f.CONFIRM and "B 2" in r
+
+
+def test_off_topic_does_not_change_state():
+    s = f.Session()
+    run(s, ex(add_items=[{"id": 2, "quantity": 1}], wants_checkout=True))
+    r = run(s, ex(off_topic=True))
+    assert s.stage == f.ADDRESS and "yardımcı olamam" in r
+
+
+def test_menu_request():
+    s = f.Session()
+    r = run(s, ex(wants_menu=True, language="de"))
+    assert r.startswith("Unsere Speisekarte") and "Kola" in r
+
+
+def test_remove_items():
+    s = f.Session()
+    run(s, ex(add_items=[{"id": 3, "quantity": 3}]))
+    run(s, ex(remove_items=[{"id": 3, "quantity": 1}]))
+    assert s.cart[0].qty == 2
+    run(s, ex(remove_items=[{"id": 3, "quantity": None}]))
+    assert s.cart == []
+
+
+def test_session_roundtrip_dict():
+    s = f.Session()
+    run(s, ex(add_items=[{"id": 7, "quantity": 2, "variant": "Rindfleisch"}]))
+    s2 = f.Session.from_dict(json.loads(json.dumps(s.to_dict())))
+    assert s2 == s
+
+
+class _Block:
+    type = "tool_use"
+    def __init__(self, data):
+        self.input = data
+
+
+class _FakeClient:
+    def __init__(self, data):
+        self.data, self.calls = data, []
+        self.messages = self
+    def create(self, **kw):
+        self.calls.append(kw)
+        return type("R", (), {"content": [_Block(self.data)]})()
+
+
+def test_extract_forces_tool_use_and_sends_pending_question():
+    client = _FakeClient(ex(add_items=[{"id": 1, "quantity": 1}]))
+    s = f.Session(stage=f.ADDRESS)
+    out = f.extract(client, "m", MENU, s, "Musterstr 1")
+    call = client.calls[0]
+    assert call["tool_choice"] == {"type": "tool", "name": "interpret_message"}
+    assert "delivery address" in call["system"]
+    assert out["add_items"][0]["id"] == 1
