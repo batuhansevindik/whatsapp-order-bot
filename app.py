@@ -13,9 +13,10 @@ import logging
 from datetime import datetime, timedelta
 
 from dotenv import load_dotenv
-from flask import Flask, request
+from flask import Flask, abort, request
 from twilio.twiml.messaging_response import MessagingResponse
 from twilio.rest import Client as TwilioClient
+from twilio.request_validator import RequestValidator
 import anthropic
 
 import db
@@ -37,6 +38,15 @@ TWILIO_AUTH_TOKEN = os.environ.get("TWILIO_AUTH_TOKEN")
 TWILIO_WHATSAPP_NUMBER = os.environ.get("TWILIO_WHATSAPP_NUMBER")
 ANTHROPIC_API_KEY = os.environ.get("ANTHROPIC_API_KEY")
 OWNER_WHATSAPP_NUMBER = os.environ.get("OWNER_WHATSAPP_NUMBER")
+
+# Webhook security: every request to /webhook must carry a valid
+# X-Twilio-Signature. Set TWILIO_SIGNATURE_CHECK=off ONLY for local tests.
+TWILIO_SIGNATURE_CHECK = os.environ.get("TWILIO_SIGNATURE_CHECK", "on").strip().lower() \
+    not in ("off", "false", "0", "no")
+# The exact public URL configured in the Twilio console (e.g.
+# https://bot.example.com/webhook). Recommended behind a reverse proxy / ngrok,
+# because Twilio signs the URL it called, not the one Flask sees internally.
+PUBLIC_WEBHOOK_URL = os.environ.get("PUBLIC_WEBHOOK_URL", "").strip()
 
 CLAUDE_MODEL = "claude-sonnet-4-6"
 MAX_HISTORY = 10  # maximum number of messages kept per customer
@@ -630,6 +640,33 @@ def notify_owner(sender: str, order: dict, total: float, lang: str = DEFAULT_LAN
     except Exception as exc:  # external service failure must not break the flow
         logger.error("Failed to notify owner: %s", exc)
 
+def webhook_url_for_signature() -> str:
+    """The URL Twilio signed: PUBLIC_WEBHOOK_URL if set, else rebuilt from the request."""
+    if PUBLIC_WEBHOOK_URL:
+        query = request.query_string.decode()
+        return PUBLIC_WEBHOOK_URL + (f"?{query}" if query else "")
+    url = request.url
+    # Behind a TLS-terminating proxy Flask sees http://; Twilio signed https://.
+    proto = request.headers.get("X-Forwarded-Proto", "").split(",")[0].strip()
+    if proto in ("http", "https") and not url.startswith(proto + "://"):
+        url = proto + url[url.index("://"):]
+    return url
+
+
+def is_valid_twilio_request() -> bool:
+    """Check X-Twilio-Signature. Fails closed if the auth token is missing."""
+    if not TWILIO_SIGNATURE_CHECK:
+        return True
+    if not TWILIO_AUTH_TOKEN:
+        logger.error("TWILIO_AUTH_TOKEN is not set; rejecting webhook request.")
+        return False
+    signature = request.headers.get("X-Twilio-Signature", "")
+    if not signature:
+        return False
+    validator = RequestValidator(TWILIO_AUTH_TOKEN)
+    return validator.validate(webhook_url_for_signature(), request.form.to_dict(), signature)
+
+
 def reply(text: str) -> str:
     """Build a TwiML response for Twilio."""
     resp = MessagingResponse()
@@ -643,6 +680,10 @@ def reply(text: str) -> str:
 
 @app.route("/webhook", methods=["POST"])
 def webhook():
+    if not is_valid_twilio_request():
+        logger.warning("Rejected webhook request with invalid Twilio signature.")
+        abort(403)
+
     incoming = (request.values.get("Body") or "").strip()
     sender = request.values.get("From") or "unknown"
 

@@ -107,6 +107,9 @@ Fill in `.env`:
 | `ANTHROPIC_API_KEY` | Anthropic Console → Settings → API Keys |
 | `OWNER_WHATSAPP_NUMBER` | Number that receives order notifications, format `whatsapp:+90XXXXXXXXXX` |
 | `OWNER_LANG` | Owner notification language: `en`, `de`, or `tr` (default `en`) |
+| `PUBLIC_WEBHOOK_URL` | Exact webhook URL entered in Twilio, e.g. `https://xxxx.ngrok-free.app/webhook`. Needed for signature validation behind ngrok or a reverse proxy |
+| `TWILIO_SIGNATURE_CHECK` | `on` (default) rejects requests without a valid `X-Twilio-Signature` with 403. Set `off` only for local testing |
+
 `.env` is git-ignored; real credentials never enter the repository.
 
 ### 3. Join the Twilio WhatsApp Sandbox
