@@ -27,7 +27,13 @@ A full order placed in German — the bot auto-detects the language and replies 
   (e.g. beef vs. chicken for Döner/Dürüm), and an optional customer note
   ("no onions", "extra spicy") that is forwarded to the restaurant as-is.
 - Suggests a drink once per order if none was included (lightweight upsell).
-- Displays the menu on request ("menü" / "Speisekarte" / "menu").
+- Shows the menu as tappable WhatsApp list messages: categories first, then the
+  products of a category with their price. A tapped product goes straight into
+  the cart; typing the order in free text keeps working.
+- Sends the restaurant's menu PDF with the first message of every new
+  conversation (and again when the customer asks for the menu).
+- Campaigns such as "2 Döner + Ayran for 15 €", "free drink from 25 €" or
+  "Monday 10 % off", calculated in code and shown as separate lines in the summary.
 - Enforces a configurable minimum order value and restaurant working hours.
   Hours are checked in the restaurant's time zone (`Europe/Berlin` by default),
   not the server's, and may cross midnight (e.g. `17:00`–`02:00`).
@@ -84,6 +90,81 @@ address, note, yes/no, checkout, menu, off-topic, language). It receives the
 menu and the question the bot is currently waiting on, not the whole chat.
 The state (cart, stage, flags) is stored as `flow_state` in SQLite.
 Customer-facing texts are fixed templates in German, Turkish and English.
+
+## Menu as list messages
+
+When a new conversation starts, the bot greets the customer (with the menu PDF,
+if configured) and sends a list message with the categories from
+`menu.json` → `categories`. Tapping a category sends a second list with its
+products (name, price, variants). Tapping a product adds one to the cart
+without calling Claude; the usual flow (variant, address, …) continues.
+
+- WhatsApp allows 10 rows per list, titles up to 24 characters and
+  descriptions up to 72. Longer names are shortened; a category with more than
+  10 products is split into pages (9 products + "More ▸").
+- List messages are sent through Twilio's Content API (`twilio/list-picker`).
+  The bot creates the Content resources itself the first time a list is needed
+  and caches their `HX…` SIDs in SQLite (`content_templates`). A changed menu
+  simply creates new ones. No Meta approval is needed: lists are only sent as
+  answers inside the 24-hour window.
+- If Twilio isn't configured or a list can't be sent, the same content goes
+  out as plain text.
+- Customers can always type instead ("2 Döner, 1 Ayran"). Typing the exact
+  title of a category or product (e.g. "Getränke", "Ayran") counts as a tap.
+
+## Menu PDF in the first message
+
+The first reply of every new conversation carries the menu as a PDF. A
+conversation is new on first contact, after a finished or cancelled order, and
+after 2 hours of silence. When the customer asks for the menu later, the PDF is
+sent again together with the category list.
+
+Twilio downloads the file itself, so it needs a **public https URL**. Two ways:
+
+1. **Served by the bot (simplest):** put the file at `static/menu.pdf`. Flask
+   serves it at `https://<your-domain>/static/menu.pdf`, and the bot builds that
+   URL from `PUBLIC_WEBHOOK_URL`. Nothing else to set.
+2. **Hosted elsewhere:** upload it anywhere that gives a direct public link
+   (your website, an S3/R2 bucket, Twilio Assets) and set `MENU_PDF_URL` to it.
+   The link must return the PDF itself, not a preview page (a normal Google
+   Drive share link does not work).
+
+Keep the file under 16 MB (Twilio's media limit). With neither option set, the
+greeting is sent without a PDF.
+
+## Campaigns
+
+Discounts are rules in `menu.json` → `campaigns`, applied by `campaigns.py`.
+Claude never sees or calculates them, so a customer can't talk a price down.
+The summary shows each discount as its own line, the minimum order is checked
+against the subtotal before discounts, and the order is stored with
+`subtotal`, `discount_total` and the `discounts` lines. The owner sees them too.
+
+```json
+"campaigns": [
+  {"id": "doner_menu", "type": "bundle", "name": {"de": "Döner-Menü", "tr": "Döner menü", "en": "Döner deal"},
+   "items": [{"id": 7, "qty": 2}, {"id": 6, "qty": 1}], "price": 15.0},
+  {"id": "free_drink_25", "type": "free_item", "min_subtotal": 25.0, "item_ids": [6, 9]},
+  {"id": "monday_10", "type": "percent", "percent": 10, "days": ["mon"], "active": false}
+]
+```
+
+| Type | Effect |
+|---|---|
+| `bundle` | The listed items together cost `price`; applied as often as the cart allows, variants don't matter |
+| `free_item` | From `min_subtotal`, the cheapest of `item_ids` in the cart is free. The drink question mentions it |
+| `percent` | `percent` off what is left after the rules above, optionally from `min_subtotal` |
+
+Every rule can also have `days` (`mon` … `sun`, restaurant time zone),
+`valid_from` / `valid_until` (`YYYY-MM-DD`, inclusive) and `active: false`.
+Rules apply in file order. Mistakes (unknown item id, bundle price not below
+the regular price, …) are logged at startup. If a discount changes between the
+summary and the customer's "yes" (e.g. a Monday discount at midnight), the bot
+shows the new summary and asks again.
+
+Sending campaign announcements to customers (WhatsApp "marketing" templates)
+is not built in: it costs per message, needs Meta approval and, in Germany,
+the customer's explicit opt-in.
 
 ## Security design
 
@@ -200,6 +281,7 @@ Fill in `.env`:
 | `OWNER_ORDER_TEMPLATE_SID` | Content SID (`HX...`) of the approved owner template; see "Why a WhatsApp template is needed". Empty = free-form only |
 | `RESTAURANT_TZ` | Time zone for opening hours, e.g. `Europe/Berlin`. Default: `timezone` in `menu.json`, else `Europe/Berlin` |
 | `PUBLIC_WEBHOOK_URL` | Exact webhook URL entered in Twilio, e.g. `https://xxxx.ngrok-free.app/webhook`. Needed for signature validation behind ngrok or a reverse proxy |
+| `MENU_PDF_URL` | Public https link to the menu PDF; see "Menu PDF in the first message". Empty = `static/menu.pdf` if present, else no PDF |
 | `TWILIO_SIGNATURE_CHECK` | `on` (default) rejects requests without a valid `X-Twilio-Signature` with 403. Set `off` only for local testing |
 
 `.env` is git-ignored; real credentials never enter the repository.
@@ -251,6 +333,9 @@ uses its own temporary database.
 
 | Scenario | Example message | Expected behavior |
 |---|---|---|
+| First message | "Hallo" | Greeting with the menu PDF, then the category list |
+| Tap ordering | tap "Getränke", then "Ayran" | Drinks list, then Ayran in the cart (no Claude call) |
+| Bundle campaign | "2 Döner Rind, 1 Ayran" | Summary shows "Döner-Menü … -2,50 €", total 15,00 € |
 | Normal order (TR) | "2 Adana Kebap ve 1 Ayran, adres: Atatürk Cad. No:5" | Variant, note and summary asked; saved only after "evet" |
 | Normal order (DE) | "Ich möchte 2 Döner mit Rindfleisch" | Same flow, reply in German |
 | Variant question | "2 Döner" | Bot asks beef vs. chicken, in the customer's language |

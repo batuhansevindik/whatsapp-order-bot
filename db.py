@@ -33,7 +33,10 @@ CREATE TABLE IF NOT EXISTS orders (
     phone             TEXT NOT NULL,
     delivery_address  TEXT NOT NULL DEFAULT '',
     customer_note     TEXT NOT NULL DEFAULT '',
-    total             REAL NOT NULL,
+    total             REAL NOT NULL,    -- amount to pay, after campaign discounts
+    subtotal          REAL,             -- menu prices before discounts
+    discount_total    REAL NOT NULL DEFAULT 0,
+    discounts         TEXT NOT NULL DEFAULT '[]',  -- JSON list of {"campaign", "name", "amount"}
     currency          TEXT NOT NULL,
     customer_lang     TEXT NOT NULL,
     status            TEXT NOT NULL DEFAULT 'new',  -- new | accepted | rejected
@@ -51,6 +54,14 @@ CREATE TABLE IF NOT EXISTS order_items (
 );
 
 CREATE INDEX IF NOT EXISTS idx_orders_phone ON orders(phone);
+
+-- Twilio Content resources (list messages) created on demand, keyed by a hash
+-- of their JSON, so an unchanged menu reuses the same HX... SID.
+CREATE TABLE IF NOT EXISTS content_templates (
+    content_hash  TEXT PRIMARY KEY,
+    sid           TEXT NOT NULL,
+    created_at    TEXT NOT NULL
+);
 """
 
 
@@ -92,6 +103,9 @@ def init_db(path: str = None) -> None:
 _ADDED_ORDER_COLUMNS = {
     "eta_minutes": "INTEGER",
     "status_updated_at": "TEXT",
+    "subtotal": "REAL",
+    "discount_total": "REAL NOT NULL DEFAULT 0",
+    "discounts": "TEXT NOT NULL DEFAULT '[]'",
 }
 
 
@@ -173,20 +187,28 @@ def save_flow_state(phone: str, state: dict) -> None:
 # ---------------------------------------------------------------------------
 
 def save_order(phone: str, items: list, delivery_address: str, customer_note: str,
-               total: float, currency: str, customer_lang: str) -> int:
+               total: float, currency: str, customer_lang: str,
+               subtotal: float = None, discounts: list = None) -> int:
     """
     Store a validated order and its items in one transaction. Returns the order id.
     `items` elements: {"menu_item_id", "name", "quantity", "unit_price"}.
+    `total` is what the customer pays; `discounts` are the campaign lines behind
+    the difference to `subtotal` (defaults: no discount).
     """
+    discounts = discounts or []
+    discount_total = round(sum(d["amount"] for d in discounts), 2)
+    if subtotal is None:
+        subtotal = total + discount_total
     with connect() as conn:
         cur = conn.execute(
             """
             INSERT INTO orders (created_at, phone, delivery_address, customer_note,
-                                total, currency, customer_lang)
-            VALUES (?, ?, ?, ?, ?, ?, ?)
+                                total, subtotal, discount_total, discounts, currency, customer_lang)
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
             """,
             (_now().isoformat(timespec="seconds"), phone, delivery_address or "",
-             customer_note or "", round(total, 2), currency, customer_lang),
+             customer_note or "", round(total, 2), round(subtotal, 2), discount_total,
+             json.dumps(discounts, ensure_ascii=False), currency, customer_lang),
         )
         order_id = cur.lastrowid
         conn.executemany(
@@ -207,6 +229,7 @@ def get_order(order_id: int) -> dict:
         if row is None:
             return None
         order = dict(row)
+        order["discounts"] = json.loads(order.get("discounts") or "[]")
         order["items"] = [
             dict(r) for r in conn.execute(
                 "SELECT menu_item_id, name, quantity, unit_price FROM order_items "
@@ -250,3 +273,23 @@ def pending_order_ids() -> list:
         return [row["id"] for row in conn.execute(
             "SELECT id FROM orders WHERE status = ? ORDER BY id", (ORDER_NEW,)
         )]
+
+
+# ---------------------------------------------------------------------------
+# Twilio Content SID cache
+# ---------------------------------------------------------------------------
+
+def get_content_sid(content_hash: str):
+    with connect() as conn:
+        row = conn.execute(
+            "SELECT sid FROM content_templates WHERE content_hash = ?", (content_hash,)
+        ).fetchone()
+        return row["sid"] if row else None
+
+
+def save_content_sid(content_hash: str, sid: str) -> None:
+    with connect() as conn:
+        conn.execute(
+            "INSERT OR REPLACE INTO content_templates (content_hash, sid, created_at) VALUES (?, ?, ?)",
+            (content_hash, sid, _now().isoformat(timespec="seconds")),
+        )

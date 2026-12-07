@@ -3,16 +3,152 @@
   "currency": "EUR",
   "minimum_order": 12.0,
   "timezone": "Europe/Berlin",
-  "working_hours": { "open": "09:00", "close": "23:00" },
+  "working_hours": {
+    "open": "09:00",
+    "close": "23:00"
+  },
+  "categories": [
+    {
+      "id": "ana_yemek",
+      "name": {
+        "de": "Hauptgerichte",
+        "tr": "Ana yemekler",
+        "en": "Main dishes"
+      }
+    },
+    {
+      "id": "tatli",
+      "name": {
+        "de": "Desserts",
+        "tr": "Tatlılar",
+        "en": "Desserts"
+      }
+    },
+    {
+      "id": "icecek",
+      "name": {
+        "de": "Getränke",
+        "tr": "İçecekler",
+        "en": "Drinks"
+      }
+    }
+  ],
   "items": [
-    {"id": 1, "name": "Adana Kebap", "price": 14.5, "category": "ana_yemek", "variants": ["Scharf", "Mild"]},
-    {"id": 2, "name": "Tavuk Şiş", "price": 12.5, "category": "ana_yemek"},
-    {"id": 3, "name": "Lahmacun", "price": 5.5, "category": "ana_yemek"},
-    {"id": 4, "name": "Mercimek Çorbası", "price": 4.5, "category": "ana_yemek"},
-    {"id": 5, "name": "Künefe", "price": 6.5, "category": "tatli"},
-    {"id": 6, "name": "Ayran", "price": 2.5, "category": "icecek"},
-    {"id": 7, "name": "Döner", "price": 7.5, "category": "ana_yemek", "variants": ["Rindfleisch", "Hähnchenfleisch"]},
-    {"id": 8, "name": "Dürüm", "price": 8.0, "category": "ana_yemek", "variants": ["Rindfleisch", "Hähnchenfleisch"]},
-    {"id": 9, "name": "Kola", "price": 3.0, "category": "icecek"}
+    {
+      "id": 1,
+      "name": "Adana Kebap",
+      "price": 14.5,
+      "category": "ana_yemek",
+      "variants": [
+        "Scharf",
+        "Mild"
+      ]
+    },
+    {
+      "id": 2,
+      "name": "Tavuk Şiş",
+      "price": 12.5,
+      "category": "ana_yemek"
+    },
+    {
+      "id": 3,
+      "name": "Lahmacun",
+      "price": 5.5,
+      "category": "ana_yemek"
+    },
+    {
+      "id": 4,
+      "name": "Mercimek Çorbası",
+      "price": 4.5,
+      "category": "ana_yemek"
+    },
+    {
+      "id": 5,
+      "name": "Künefe",
+      "price": 6.5,
+      "category": "tatli"
+    },
+    {
+      "id": 6,
+      "name": "Ayran",
+      "price": 2.5,
+      "category": "icecek"
+    },
+    {
+      "id": 7,
+      "name": "Döner",
+      "price": 7.5,
+      "category": "ana_yemek",
+      "variants": [
+        "Rindfleisch",
+        "Hähnchenfleisch"
+      ]
+    },
+    {
+      "id": 8,
+      "name": "Dürüm",
+      "price": 8.0,
+      "category": "ana_yemek",
+      "variants": [
+        "Rindfleisch",
+        "Hähnchenfleisch"
+      ]
+    },
+    {
+      "id": 9,
+      "name": "Kola",
+      "price": 3.0,
+      "category": "icecek"
+    }
+  ],
+  "campaigns": [
+    {
+      "id": "doner_menu",
+      "type": "bundle",
+      "name": {
+        "de": "Döner-Menü (2 Döner + Ayran)",
+        "tr": "Döner menü (2 döner + ayran)",
+        "en": "Döner deal (2 Döner + Ayran)"
+      },
+      "items": [
+        {
+          "id": 7,
+          "qty": 2
+        },
+        {
+          "id": 6,
+          "qty": 1
+        }
+      ],
+      "price": 15.0
+    },
+    {
+      "id": "free_drink_25",
+      "type": "free_item",
+      "name": {
+        "de": "Gratis-Getränk ab 25 €",
+        "tr": "25 € üzeri içecek bedava",
+        "en": "Free drink over €25"
+      },
+      "min_subtotal": 25.0,
+      "item_ids": [
+        6,
+        9
+      ]
+    },
+    {
+      "id": "monday_10",
+      "type": "percent",
+      "active": false,
+      "name": {
+        "de": "Montag -10 %",
+        "tr": "Pazartesi %10 indirim",
+        "en": "Monday 10% off"
+      },
+      "percent": 10,
+      "days": [
+        "mon"
+      ]
+    }
   ]
 }

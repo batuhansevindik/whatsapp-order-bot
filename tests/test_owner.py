@@ -255,3 +255,6 @@ def test_old_database_gets_new_columns(tmp_path):
     order_id = make_order()
     assert db.set_order_status(order_id, "accepted", 25)
     assert db.get_order(order_id)["eta_minutes"] == 25
+    # campaign columns (added later) exist too
+    assert db.get_order(order_id)["discounts"] == []
+    assert db.get_order(order_id)["discount_total"] == 0
