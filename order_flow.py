@@ -255,9 +255,9 @@ TEXTS = {
         "en": "Please answer 'yes' or 'no'.",
     },
     "done": {
-        "de": "Vielen Dank! Ihre Bestellung ist eingegangen.\nGesamt: {total}",
-        "tr": "Teşekkürler! Siparişiniz alındı.\nToplam: {total}",
-        "en": "Thank you! Your order has been received.\nTotal: {total}",
+        "de": "Vielen Dank! Ihre Bestellung ist eingegangen.\nGesamt: {total}\nDas Restaurant bestätigt sie gleich mit der voraussichtlichen Lieferzeit.",
+        "tr": "Teşekkürler! Siparişiniz alındı.\nToplam: {total}\nRestoran birazdan tahmini teslimat süresiyle onaylayacak.",
+        "en": "Thank you! Your order has been received.\nTotal: {total}\nThe restaurant will confirm it shortly with an estimated delivery time.",
     },
     "off_topic": {
         "de": "Dabei kann ich Ihnen leider nicht helfen. Wenn Sie bestellen möchten, können Sie aus dem Menü wählen.",
@@ -286,8 +286,21 @@ def _menu_index(menu: dict) -> dict:
     return {int(item["id"]): item for item in menu["items"]}
 
 
-def money(menu: dict, amount: float) -> str:
-    return f"{amount:.2f} {menu.get('currency', 'TL')}"
+DEFAULT_CURRENCY = "EUR"
+
+
+def money(menu: dict, amount: float, lang: str = DEFAULT_LANG) -> str:
+    """
+    Format an amount for customers. EUR follows local habits: German and
+    Turkish write "7,50 €", English writes "€7.50". Other currencies fall back
+    to "7.50 XYZ".
+    """
+    currency = menu.get("currency", DEFAULT_CURRENCY)
+    if currency == "EUR":
+        if lang == "en":
+            return f"€{amount:.2f}"
+        return f"{amount:.2f}".replace(".", ",") + " €"
+    return f"{amount:.2f} {currency}"
 
 
 def line_name(menu: dict, line: CartLine) -> str:
@@ -304,14 +317,14 @@ def cart_total(menu: dict, session: Session) -> float:
 def format_cart(menu: dict, session: Session) -> str:
     index = _menu_index(menu)
     return "\n".join(
-        f"- {line.qty}x {line_name(menu, line)} = {money(menu, index[line.id]['price'] * line.qty)}"
+        f"- {line.qty}x {line_name(menu, line)} = {money(menu, index[line.id]['price'] * line.qty, session.lang)}"
         for line in session.cart
     )
 
 
 def format_menu(menu: dict, lang: str) -> str:
     rows = [text("menu_header", lang)]
-    rows += [f"{item['name']} - {money(menu, item['price'])}" for item in menu["items"]]
+    rows += [f"{item['name']} - {money(menu, item['price'], lang)}" for item in menu["items"]]
     return "\n".join(rows)
 
 
@@ -416,7 +429,7 @@ def _prompt_for(menu: dict, session: Session) -> str:
         total = cart_total(menu, session)
         minimum = menu.get("minimum_order", 0)
         if session.checkout_requested and total < minimum:
-            return text("below_minimum", lang, minimum=money(menu, minimum), total=money(menu, total))
+            return text("below_minimum", lang, minimum=money(menu, minimum, lang), total=money(menu, total, lang))
         reply = text("cart_ack", lang, cart=format_cart(menu, session))
         if not session.cancel_hint_shown:
             session.cancel_hint_shown = True
@@ -433,7 +446,7 @@ def _prompt_for(menu: dict, session: Session) -> str:
 
     if stage == DRINK:
         drinks = [i for i in menu["items"] if i.get("category") == DRINK_CATEGORY]
-        options = ", ".join(f"{d['name']} ({money(menu, d['price'])})" for d in drinks)
+        options = ", ".join(f"{d['name']} ({money(menu, d['price'], lang)})" for d in drinks)
         return text("ask_drink", lang, options=options)
 
     if stage == NOTE:
@@ -442,7 +455,7 @@ def _prompt_for(menu: dict, session: Session) -> str:
     if stage == CONFIRM:
         note = text("note_label", lang) + session.note if session.note else ""
         return text("summary", lang, cart=format_cart(menu, session), address=session.address,
-                    note=note, total=money(menu, cart_total(menu, session))) + text("cancel_hint", lang)
+                    note=note, total=money(menu, cart_total(menu, session), lang)) + text("cancel_hint", lang)
 
     raise ValueError(f"No prompt for stage {stage}")
 
@@ -505,7 +518,7 @@ def advance(menu: dict, session: Session, extraction: dict) -> str:
         if answer == "yes":
             if _next_stage(menu, session) == CONFIRM:  # re-check everything
                 session.stage = DONE
-                return text("done", session.lang, total=money(menu, cart_total(menu, session)))
+                return text("done", session.lang, total=money(menu, cart_total(menu, session), session.lang))
         elif answer == "no":
             session.checkout_requested = False
             session.stage = CART
