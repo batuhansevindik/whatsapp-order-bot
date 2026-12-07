@@ -1,6 +1,6 @@
 import app
 import db
-from conftest import send
+from conftest import RID, restaurant, send
 
 SENDER = "whatsapp:+491701234567"
 
@@ -38,9 +38,9 @@ def _order(qty, total):
 
 
 def test_quantity_cap():
-    ok, _, _ = app.validate_order(_order(20, 150.0))
+    ok, _, _ = app.validate_order(restaurant(), _order(20, 150.0))
     assert ok
-    ok, _, err = app.validate_order(_order(1000, 7500.0))
+    ok, _, err = app.validate_order(restaurant(), _order(1000, 7500.0))
     assert not ok and err == "Invalid quantity."
 
 
@@ -74,8 +74,8 @@ def test_full_flow_saves_only_after_confirmation(client, fake_claude, open_now):
     assert "15,00 €" in done
 
     with db.connect() as conn:
-        row = conn.execute("SELECT id FROM orders").fetchone()
-    order = db.get_order(row["id"])
+        row = conn.execute("SELECT order_no FROM orders").fetchone()
+    order = db.get_order(RID, row["order_no"])
     assert order["phone"] == SENDER
     assert order["total"] == 15.0
     assert order["customer_note"] == "ohne Zwiebeln"
@@ -85,14 +85,14 @@ def test_full_flow_saves_only_after_confirmation(client, fake_claude, open_now):
     assert order["items"][0]["name"] == "Döner (Rindfleisch)"  # built from the menu
     assert order["items"][0]["unit_price"] == 7.5
     # Finished orders reset the conversation and flow state.
-    assert db.get_flow_state(SENDER) is None
-    assert db.get_history(SENDER) == []
+    assert db.get_flow_state(RID, SENDER) is None
+    assert db.get_history(RID, SENDER) == []
 
 
 def test_flow_state_persists_between_messages(client, fake_claude, open_now):
     fake_claude.queue(add_items=[{"id": 2, "quantity": 1}], wants_checkout=True)
     send(client, "1 Tavuk Şiş, das ist alles")
-    state = db.get_flow_state(SENDER)
+    state = db.get_flow_state(RID, SENDER)
     assert state["stage"] == "ADDRESS" and state["cart"][0]["id"] == 2
     # The next request tells Claude which question is pending.
     fake_claude.queue(address="Hauptstr. 1")
@@ -105,7 +105,7 @@ def test_confirm_no_does_not_save(client, fake_claude, open_now):
     place_order(client, fake_claude)
     fake_claude.queue(answer="no")
     send(client, "nein")
-    assert db.get_flow_state(SENDER)["stage"] == "CART"
+    assert db.get_flow_state(RID, SENDER)["stage"] == "CART"
     with db.connect() as conn:
         assert conn.execute("SELECT COUNT(*) FROM orders").fetchone()[0] == 0
 
@@ -113,23 +113,23 @@ def test_confirm_no_does_not_save(client, fake_claude, open_now):
 def test_failed_claude_call_keeps_state(client, fake_claude, open_now):
     fake_claude.queue(add_items=[{"id": 2, "quantity": 1}])
     send(client, "1 Tavuk Şiş")
-    before = db.get_flow_state(SENDER)
+    before = db.get_flow_state(RID, SENDER)
     fake_claude.replies.append(RuntimeError("API down"))
     reply = send(client, "noch was")
     assert "problem" in reply.lower()
-    assert db.get_flow_state(SENDER) == before
+    assert db.get_flow_state(RID, SENDER) == before
 
 
 def test_cancel_clears_stored_conversation(client, fake_claude, open_now):
     fake_claude.queue(add_items=[{"id": 2, "quantity": 1}])
     send(client, "1 Tavuk Şiş")
-    assert db.get_flow_state(SENDER) is not None
+    assert db.get_flow_state(RID, SENDER) is not None
     send(client, "İptal")
-    assert db.get_flow_state(SENDER) is None
-    assert db.get_history(SENDER) == []
+    assert db.get_flow_state(RID, SENDER) is None
+    assert db.get_history(RID, SENDER) == []
 
 
 def test_unknown_product_from_model_is_ignored(client, fake_claude, open_now):
     fake_claude.queue(add_items=[{"id": 999, "quantity": 1}])
     send(client, "1 Pizza")
-    assert db.get_flow_state(SENDER)["cart"] == []
+    assert db.get_flow_state(RID, SENDER)["cart"] == []

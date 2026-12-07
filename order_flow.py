@@ -71,6 +71,10 @@ class Session:
     # Total shown in the last summary. If campaigns change it before "yes"
     # (e.g. a day-based discount ends at midnight), the summary is shown again.
     quoted_total: Optional[float] = None
+    # Version of the restaurant's menu this session was built on. If the owner
+    # imports a new menu mid-conversation, stale lines are dropped and a pending
+    # summary is shown again before anything can be confirmed.
+    menu_version: Optional[int] = None
 
     def to_dict(self) -> dict:
         return asdict(self)
@@ -188,8 +192,12 @@ def build_extraction_prompt(menu: dict, session: Session) -> str:
     )
 
 
-def extract(client, model: str, menu: dict, session: Session, message: str) -> dict:
-    """Call Claude with forced tool use and return the tool input dict."""
+def extract(client, model: str, menu: dict, session: Session, message: str,
+            on_usage=None) -> dict:
+    """
+    Call Claude with forced tool use and return the tool input dict.
+    `on_usage(response.usage)` is called after a successful call (billing).
+    """
     response = client.messages.create(
         model=model,
         max_tokens=512,
@@ -198,6 +206,8 @@ def extract(client, model: str, menu: dict, session: Session, message: str) -> d
         tool_choice={"type": "tool", "name": EXTRACTION_TOOL["name"]},
         messages=[{"role": "user", "content": message}],
     )
+    if on_usage is not None:
+        on_usage(getattr(response, "usage", None))
     for block in response.content:
         if getattr(block, "type", None) == "tool_use":
             return block.input
@@ -254,6 +264,11 @@ TEXTS = {
         "de": "Die Preise haben sich inzwischen geändert. Bitte prüfen Sie die Bestellung erneut:\n\n",
         "tr": "Bu arada fiyatlar değişti. Lütfen siparişi tekrar kontrol edin:\n\n",
         "en": "Prices have changed in the meantime. Please check your order again:\n\n",
+    },
+    "menu_changed": {
+        "de": "Unsere Speisekarte wurde gerade aktualisiert. Bitte prüfen Sie Ihre Bestellung erneut:\n\n",
+        "tr": "Menümüz az önce güncellendi. Lütfen siparişinizi tekrar kontrol edin:\n\n",
+        "en": "Our menu was just updated. Please check your order again:\n\n",
     },
     "free_item_hint": {"de": "\n🎁 {name}!", "tr": "\n🎁 {name}!", "en": "\n🎁 {name}!"},
     "category_hint": {
@@ -414,6 +429,46 @@ def _match_variant(item: dict, value: Optional[str]) -> Optional[str]:
     return None
 
 
+def sync_menu_version(menu: dict, session: Session) -> bool:
+    """
+    Bring a session onto the menu's current version. Lines whose product was
+    removed, or whose variant no longer exists, are dropped / reset. Returns
+    True if the session was built on an older menu version.
+    """
+    version = menu.get("version")
+    changed = session.menu_version is not None and version is not None \
+        and session.menu_version != version
+    if version is not None:
+        session.menu_version = version
+    index = _menu_index(menu)
+    kept = []
+    for line in session.cart:
+        item = index.get(line.id)
+        if item is None:
+            changed = True
+            continue
+        if line.variant and line.variant not in (item.get("variants") or []):
+            line.variant = None
+            changed = True
+        kept.append(line)
+    session.cart = kept
+    return changed
+
+
+def reconcile_menu(menu: dict, session: Session, now: Optional[datetime] = None) -> Optional[str]:
+    """
+    Call right after loading a stored session, before anything else reads it.
+    Returns a reply when the customer must see a fresh summary because the
+    menu changed while they were at CONFIRM; None to continue normally.
+    """
+    if sync_menu_version(menu, session) and session.stage == CONFIRM:
+        if now is None:
+            now = campaigns.restaurant_now(menu)
+        session.stage = _next_stage(menu, session)
+        return text("menu_changed", session.lang) + _prompt_for(menu, session, now)
+    return None
+
+
 # ---------------------------------------------------------------------------
 # Cart mutations (all validated against the menu)
 # ---------------------------------------------------------------------------
@@ -540,6 +595,12 @@ def advance(menu: dict, session: Session, extraction: dict, now: Optional[dateti
     lang = extraction.get("language")
     if lang in SUPPORTED_LANGS:
         session.lang = lang
+
+    # Safety net for callers that skipped reconcile_menu: never let a "yes"
+    # confirm a summary built from an older menu.
+    changed_reply = reconcile_menu(menu, session, now)
+    if changed_reply is not None:
+        return changed_reply
 
     if extraction.get("wants_menu"):
         return format_menu(menu, session.lang)

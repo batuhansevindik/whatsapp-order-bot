@@ -1,0 +1,258 @@
+"""
+Admin CLI: add restaurants, route numbers, import menus, read usage.
+
+    python admin.py add-restaurant --slug lezzet-bochum --name "Lezzet Durağı" \
+        --sender +4923412345 --owner-phone +4915112345678 --menu menu.json
+    python admin.py import-menu --slug lezzet-bochum --menu menu.json
+    python admin.py set --slug lezzet-bochum owner_template_sid=HX... min_order=15
+    python admin.py set-twilio --slug lezzet-bochum --account-sid AC...   (asks for the token)
+    python admin.py add-sender --slug lezzet-bochum --sender +4923499999
+    python admin.py remove-sender --sender +4923412345
+    python admin.py list
+    python admin.py usage --slug lezzet-bochum --month 2026-12
+    python admin.py import-legacy-orders --slug lezzet-bochum
+
+Uses the same DB_PATH as the bot. Run it on the server (docker exec ...).
+"""
+
+import argparse
+import getpass
+import json
+import re
+import sys
+from datetime import datetime, timezone
+
+import db
+import tenants
+
+SETTABLE = [f for f in db.RESTAURANT_FIELDS if f not in ("slug", "twilio_auth_token")]
+TIME_RE = re.compile(r"^([01]\d|2[0-3]):[0-5]\d$")
+
+
+def fail(message: str) -> None:
+    print(f"error: {message}", file=sys.stderr)
+    sys.exit(1)
+
+
+def load_menu_file(path: str) -> dict:
+    with open(path, encoding="utf-8") as fh:
+        menu = json.load(fh)
+    problems = tenants.validate_menu(menu)
+    if problems:
+        fail("menu not imported:\n  " + "\n  ".join(problems))
+    return menu
+
+
+def restaurant_or_fail(slug: str) -> dict:
+    row = db.get_restaurant_by_slug(slug)
+    if row is None:
+        fail(f"no restaurant with slug {slug!r}")
+    return row
+
+
+def check_settings(fields: dict) -> None:
+    for key in ("open_time", "close_time"):
+        if fields.get(key) and not TIME_RE.match(fields[key]):
+            fail(f"{key} must be HH:MM, got {fields[key]!r}")
+    if "owner_lang" in fields and fields["owner_lang"] not in ("de", "tr", "en"):
+        fail("owner_lang must be de, tr or en")
+    if "timezone" in fields:
+        from zoneinfo import ZoneInfo
+        try:
+            ZoneInfo(fields["timezone"])
+        except Exception:
+            fail(f"unknown time zone {fields['timezone']!r}")
+
+
+def check_hours_pair(open_time, close_time) -> None:
+    if bool(open_time) != bool(close_time):
+        fail("set open_time and close_time together (or neither = always open)")
+
+
+def cmd_add_restaurant(args) -> None:
+    if db.get_restaurant_by_slug(args.slug):
+        fail(f"slug {args.slug!r} exists already")
+    menu = load_menu_file(args.menu)
+    hours = menu.get("working_hours") or {}
+    fields = {
+        "slug": args.slug,
+        "name": args.name or menu.get("restaurant") or args.slug,
+        "owner_phone": args.owner_phone,
+        "owner_lang": args.owner_lang,
+        "timezone": args.timezone or menu.get("timezone") or "Europe/Berlin",
+        "currency": menu.get("currency") or "EUR",
+        "min_order": float(menu.get("minimum_order") or 0),
+        "open_time": hours.get("open"),
+        "close_time": hours.get("close"),
+        "pdf_url": args.pdf_url,
+    }
+    check_settings(fields)
+    check_hours_pair(fields["open_time"], fields["close_time"])
+    restaurant_id = db.create_restaurant(**fields)
+    try:
+        db.add_sender(restaurant_id, args.sender)
+    except ValueError as exc:
+        fail(str(exc))
+    version = db.save_menu(restaurant_id, menu)
+    print(f"restaurant {args.slug} created (id {restaurant_id}), number {db.bare_number(args.sender)}, "
+          f"menu version {version}")
+
+
+def cmd_import_menu(args) -> None:
+    row = restaurant_or_fail(args.slug)
+    version = db.save_menu(row["id"], load_menu_file(args.menu))
+    print(f"menu version {version} is now active for {args.slug}")
+
+
+def cmd_set(args) -> None:
+    row = restaurant_or_fail(args.slug)
+    fields = {}
+    for pair in args.pairs:
+        key, sep, value = pair.partition("=")
+        if not sep or key not in SETTABLE:
+            fail(f"use key=value with key one of: {', '.join(SETTABLE)}")
+        if key == "min_order":
+            value = float(value)
+        elif key == "active":
+            value = 1 if value.lower() in ("1", "true", "yes", "on") else 0
+        fields[key] = value or None
+    check_settings(fields)
+    check_hours_pair(fields.get("open_time", row["open_time"]), fields.get("close_time", row["close_time"]))
+    if "owner_phone" in fields and not fields["owner_phone"]:
+        fail("owner_phone cannot be empty")
+    db.update_restaurant(row["id"], **fields)
+    print(f"{args.slug} updated: {', '.join(fields)}")
+
+
+def cmd_set_twilio(args) -> None:
+    row = restaurant_or_fail(args.slug)
+    if args.clear:
+        db.update_restaurant(row["id"], twilio_account_sid=None, twilio_auth_token=None)
+        print(f"{args.slug} now uses the main Twilio account")
+        return
+    if not (args.account_sid or "").startswith("AC"):
+        fail("--account-sid must be a Twilio account SID (AC...)")
+    token = getpass.getpass("Auth token of that subaccount: ").strip()
+    if not token:
+        fail("empty token")
+    db.update_restaurant(row["id"], twilio_account_sid=args.account_sid, twilio_auth_token=token)
+    print(f"{args.slug} now uses Twilio subaccount {args.account_sid}")
+
+
+def cmd_add_sender(args) -> None:
+    row = restaurant_or_fail(args.slug)
+    try:
+        db.add_sender(row["id"], args.sender)
+    except ValueError as exc:
+        fail(str(exc))
+    print(f"{db.bare_number(args.sender)} -> {args.slug}")
+
+
+def cmd_remove_sender(args) -> None:
+    if not db.deactivate_sender(args.sender):
+        fail("number not found")
+    print(f"{db.bare_number(args.sender)} deactivated")
+
+
+def cmd_list(_args) -> None:
+    rows = db.list_restaurants()
+    if not rows:
+        print("no restaurants yet")
+    for r in rows:
+        state = "active" if r["active"] else "inactive"
+        print(f"{r['id']:>3}  {r['slug']:<24} {r['name']:<28} {state:<8} "
+              f"menu v{r['menu_version'] or '-'}  numbers: {r['senders'] or '-'}")
+
+
+def month_range(month: str):
+    try:
+        start = datetime.strptime(month, "%Y-%m").replace(tzinfo=timezone.utc)
+    except ValueError:
+        fail("--month must look like 2026-12")
+    end = start.replace(year=start.year + 1, month=1) if start.month == 12 \
+        else start.replace(month=start.month + 1)
+    return start, end
+
+
+def cmd_usage(args) -> None:
+    row = restaurant_or_fail(args.slug)
+    month = args.month or datetime.now(timezone.utc).strftime("%Y-%m")
+    start, end = month_range(month)
+    rows = db.usage_summary(row["id"], start, end)
+    print(f"usage for {args.slug}, {month} (UTC). Twilio's own usage records are authoritative "
+          "for message fees.")
+    if not rows:
+        print("  nothing recorded")
+    for r in rows:
+        tokens = f"  tokens in/out {r['tokens_in']}/{r['tokens_out']}" if r["kind"] == "claude" else ""
+        print(f"  {r['kind']:<9} {r['detail']:<20} {r['quantity']:>6}{tokens}")
+
+
+def cmd_import_legacy(args) -> None:
+    row = restaurant_or_fail(args.slug)
+    count = db.import_legacy_orders(row["id"])
+    print(f"{count} old orders copied into {args.slug}")
+
+
+def build_parser() -> argparse.ArgumentParser:
+    parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    sub = parser.add_subparsers(dest="command", required=True)
+
+    p = sub.add_parser("add-restaurant", help="create a restaurant with its number and menu")
+    p.add_argument("--slug", required=True)
+    p.add_argument("--name", help="default: 'restaurant' in the menu file")
+    p.add_argument("--sender", required=True, help="the restaurant's WhatsApp number, +49...")
+    p.add_argument("--owner-phone", required=True, help="owner's WhatsApp number, +49...")
+    p.add_argument("--owner-lang", default="de", choices=("de", "tr", "en"))
+    p.add_argument("--menu", required=True, help="menu JSON file (same shape as menu.json)")
+    p.add_argument("--timezone", help="default: 'timezone' in the menu file, else Europe/Berlin")
+    p.add_argument("--pdf-url", help="public https link to the menu PDF")
+    p.set_defaults(func=cmd_add_restaurant)
+
+    p = sub.add_parser("import-menu", help="activate a new menu version")
+    p.add_argument("--slug", required=True)
+    p.add_argument("--menu", required=True)
+    p.set_defaults(func=cmd_import_menu)
+
+    p = sub.add_parser("set", help="change settings: key=value ...")
+    p.add_argument("--slug", required=True)
+    p.add_argument("pairs", nargs="+", metavar="key=value")
+    p.set_defaults(func=cmd_set)
+
+    p = sub.add_parser("set-twilio", help="use a Twilio subaccount for this restaurant")
+    p.add_argument("--slug", required=True)
+    p.add_argument("--account-sid")
+    p.add_argument("--clear", action="store_true", help="go back to the main account")
+    p.set_defaults(func=cmd_set_twilio)
+
+    p = sub.add_parser("add-sender", help="route another WhatsApp number to a restaurant")
+    p.add_argument("--slug", required=True)
+    p.add_argument("--sender", required=True)
+    p.set_defaults(func=cmd_add_sender)
+
+    p = sub.add_parser("remove-sender", help="stop routing a WhatsApp number")
+    p.add_argument("--sender", required=True)
+    p.set_defaults(func=cmd_remove_sender)
+
+    p = sub.add_parser("list", help="list restaurants")
+    p.set_defaults(func=cmd_list)
+
+    p = sub.add_parser("usage", help="Claude calls and outbound messages per month")
+    p.add_argument("--slug", required=True)
+    p.add_argument("--month", help="YYYY-MM, default: this month")
+    p.set_defaults(func=cmd_usage)
+
+    p = sub.add_parser("import-legacy-orders", help="copy orders of the single-restaurant version")
+    p.add_argument("--slug", required=True)
+    p.set_defaults(func=cmd_import_legacy)
+    return parser
+
+
+def main(argv=None) -> None:
+    args = build_parser().parse_args(argv)
+    db.init_db()
+    args.func(args)
+
+
+if __name__ == "__main__":
+    main()

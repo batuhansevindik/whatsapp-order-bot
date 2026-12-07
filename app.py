@@ -1,17 +1,21 @@
 """
-Automated WhatsApp ordering bot.
+Automated WhatsApp ordering bot, one deployment for many restaurants.
 
-Flow: Twilio WhatsApp webhook -> Flask -> (security filter) -> order
-understanding with Claude -> validation in code (price always from code) ->
-SQLite storage + owner notification.
+Flow: Twilio WhatsApp webhook -> restaurant resolved from the `To` number ->
+signature check with that restaurant's Twilio credentials -> (security
+filter) -> order understanding with Claude -> validation in code (price
+always from code) -> SQLite storage + owner notification.
+
+Every function below that touches data receives the request's
+`tenants.Restaurant`; there are no global restaurant settings.
 """
 
+import hashlib
 import os
 import re
 import json
 import logging
 from datetime import datetime, timedelta
-from zoneinfo import ZoneInfo
 
 from dotenv import load_dotenv
 from flask import Flask, abort, request
@@ -20,11 +24,11 @@ from twilio.rest import Client as TwilioClient
 from twilio.request_validator import RequestValidator
 import anthropic
 
-import campaigns
 import db
 import menu_lists
 import order_flow
 import owner_commands
+import tenants
 
 # ---------------------------------------------------------------------------
 # Setup
@@ -35,18 +39,14 @@ logging.basicConfig(level=logging.INFO)
 logger = logging.getLogger("whatsapp-bot")
 
 BASE_DIR = os.path.dirname(os.path.abspath(__file__))
-MENU_PATH = os.path.join(BASE_DIR, "menu.json")
 
 # All secrets are read only from the environment — never hard-coded.
+# TWILIO_ACCOUNT_SID / TWILIO_AUTH_TOKEN: the main (parent) Twilio account. A
+# restaurant with its own subaccount (twilio_account_sid in the restaurants
+# table) uses that subaccount's credentials instead.
 TWILIO_ACCOUNT_SID = os.environ.get("TWILIO_ACCOUNT_SID")
 TWILIO_AUTH_TOKEN = os.environ.get("TWILIO_AUTH_TOKEN")
-TWILIO_WHATSAPP_NUMBER = os.environ.get("TWILIO_WHATSAPP_NUMBER")
 ANTHROPIC_API_KEY = os.environ.get("ANTHROPIC_API_KEY")
-OWNER_WHATSAPP_NUMBER = os.environ.get("OWNER_WHATSAPP_NUMBER")
-# Twilio Content template (HX...) for the new-order notification to the owner.
-# WhatsApp only delivers free-form messages within 24 hours of the recipient's
-# last message; outside that window only an approved template gets through.
-OWNER_ORDER_TEMPLATE_SID = os.environ.get("OWNER_ORDER_TEMPLATE_SID", "").strip()
 
 # Webhook security: every request to /webhook must carry a valid
 # X-Twilio-Signature. Set TWILIO_SIGNATURE_CHECK=off ONLY for local tests.
@@ -57,12 +57,6 @@ TWILIO_SIGNATURE_CHECK = os.environ.get("TWILIO_SIGNATURE_CHECK", "on").strip().
 # because Twilio signs the URL it called, not the one Flask sees internally.
 PUBLIC_WEBHOOK_URL = os.environ.get("PUBLIC_WEBHOOK_URL", "").strip()
 
-# Menu PDF sent with the first message of every new conversation (and when the
-# customer asks for the menu). Twilio fetches media itself, so this must be a
-# public https URL. If unset, static/menu.pdf is served by this app and used
-# when PUBLIC_WEBHOOK_URL tells us the public host. Nothing set = no PDF.
-MENU_PDF_URL = os.environ.get("MENU_PDF_URL", "").strip()
-
 CLAUDE_MODEL = "claude-sonnet-4-6"
 MAX_HISTORY = 10  # customer messages kept per number (only for language detection)
 MAX_QUANTITY_PER_ITEM = order_flow.MAX_QTY_PER_LINE  # blocks prank orders like "1000 Döner"
@@ -71,28 +65,19 @@ CONVERSATION_TTL = timedelta(hours=2)
 
 app = Flask(__name__)
 
-# Load the menu file once.
-with open(MENU_PATH, "r", encoding="utf-8") as f:
-    MENU = json.load(f)
-
-# Opening hours are always checked in the restaurant's own time zone, never the
-# server's (a server in a data centre often runs on UTC).
-RESTAURANT_TZ = ZoneInfo(os.environ.get("RESTAURANT_TZ") or MENU.get("timezone") or "Europe/Berlin")
-CURRENCY = MENU.get("currency", order_flow.DEFAULT_CURRENCY)
-
-for problem in campaigns.validate_rules(MENU):
-    logger.error("menu.json: %s (rule ignored or wrong until fixed)", problem)
-
-# id -> product lookup table (for validation and price calculation).
-MENU_BY_ID = {int(item["id"]): item for item in MENU["items"]}
-
 # Anthropic client (leave None if no key; checked at call time).
 anthropic_client = anthropic.Anthropic(api_key=ANTHROPIC_API_KEY) if ANTHROPIC_API_KEY else None
 
-# Conversation state, recent customer messages and orders live in SQLite
-# (see db.py), so they survive restarts. The order flow itself (which question
-# comes next) is the state machine in order_flow.py, stored as flow_state.
+# Restaurants, menus, conversation state and orders live in SQLite (see
+# db.py). Add restaurants with the admin CLI (admin.py).
 db.init_db()
+
+
+def mask(phone: str) -> str:
+    """Log-safe stand-in for a phone number (DSGVO): stable short hash, no digits."""
+    if not phone:
+        return "-"
+    return "p_" + hashlib.sha256(db.bare_number(phone).encode()).hexdigest()[:10]
 
 
 # ---------------------------------------------------------------------------
@@ -151,7 +136,7 @@ def looks_suspicious(message: str) -> bool:
 DEFAULT_LANG = "de"
 SUPPORTED_LANGS = ("de", "tr", "en")
 
-# Owner-notification labels, in the owner's configured language (OWNER_LANG).
+# Owner-notification labels, in each restaurant's owner language (owner_lang).
 OWNER_LABELS = {
     "en": {"new_order": "🆕 New order", "address": "Address", "note": "Note",
            "total": "Total", "customer_lang": "Customer language"},
@@ -222,9 +207,7 @@ def msg(key: str, lang: str, **fmt) -> str:
     lang = normalize_lang(lang)
     text = MESSAGES[key].get(lang, MESSAGES[key][DEFAULT_LANG])
     return text.format(**fmt) if fmt else text
-    
-# Owner's preferred language for order notifications (independent of the customer's language).
-OWNER_LANG = normalize_lang(os.environ.get("OWNER_LANG", "en"))
+
 
 # Turkish-specific characters (absent in German: ş, ğ, ı, ç and uppercase İ).
 _TURKISH_CHARS = set("şğıçİ")
@@ -281,13 +264,13 @@ def detect_simple_language(text: str) -> str:
     return "de"
 
 
-def detect_sender_language(sender: str, incoming: str) -> str:
+def detect_sender_language(restaurant: tenants.Restaurant, sender: str, incoming: str) -> str:
     """
     Guess the customer's language for the fixed system messages. Since a single
     message (e.g. "iptal") can be misleading, it evaluates all of this number's
     past customer messages together with the incoming message.
     """
-    history = db.get_history(sender, max_age=CONVERSATION_TTL)
+    history = db.get_history(restaurant.id, sender, max_age=CONVERSATION_TTL)
     parts = [m["content"] for m in history if m.get("role") == "user"]
     parts.append(incoming or "")
     return detect_simple_language(" ".join(parts))
@@ -297,25 +280,25 @@ def detect_sender_language(sender: str, incoming: str) -> str:
 # Working-hours check
 # ---------------------------------------------------------------------------
 
-def is_within_working_hours(now: datetime = None) -> bool:
+def is_within_working_hours(restaurant: tenants.Restaurant, now: datetime = None) -> bool:
     """
-    Return whether it is currently within the menu's working_hours, in the
-    restaurant's time zone (RESTAURANT_TZ, default Europe/Berlin).
-    Open from `open` (inclusive) until `close` (exclusive). If close is earlier
-    than open (e.g. 17:00-02:00), the range crosses midnight.
-    If working_hours is not defined, always returns True (no restriction).
+    Return whether the restaurant is open now, in its own time zone (never the
+    server's). Open from `open` (inclusive) until `close` (exclusive). If close
+    is earlier than open (e.g. 17:00-02:00), the range crosses midnight.
+    Without opening hours the restaurant is always open.
 
     `now` can be passed for testing: an aware datetime is converted to the
     restaurant's zone, a naive one is taken as restaurant-local time.
     """
-    working_hours = MENU.get("working_hours")
+    working_hours = restaurant.menu.get("working_hours")
     if not working_hours:
         return True
 
+    tz = restaurant.tz
     if now is None:
-        now = datetime.now(RESTAURANT_TZ)
+        now = datetime.now(tz)
     elif now.tzinfo is not None:
-        now = now.astimezone(RESTAURANT_TZ)
+        now = now.astimezone(tz)
 
     open_t = datetime.strptime(working_hours["open"], "%H:%M").time()
     close_t = datetime.strptime(working_hours["close"], "%H:%M").time()
@@ -329,38 +312,47 @@ def is_within_working_hours(now: datetime = None) -> bool:
 # 1 + 2) Order flow: Claude interprets, the state machine decides
 # ---------------------------------------------------------------------------
 
-def remember_customer_message(sender: str, message: str) -> None:
+def remember_customer_message(restaurant: tenants.Restaurant, sender: str, message: str) -> None:
     """Keep the last few customer messages; used only to guess the language of fixed replies."""
-    history = db.get_history(sender, max_age=CONVERSATION_TTL)
+    history = db.get_history(restaurant.id, sender, max_age=CONVERSATION_TTL)
     history.append({"role": "user", "content": message})
-    db.save_history(sender, history[-MAX_HISTORY:])
+    db.save_history(restaurant.id, sender, history[-MAX_HISTORY:])
 
 
-def load_session(sender: str, lang: str) -> order_flow.Session:
+def load_session(restaurant: tenants.Restaurant, sender: str, lang: str) -> order_flow.Session:
     """
     Read the stored flow state. A missing or unreadable state starts a fresh
     order in the guessed language; Claude's language detection updates it later.
     """
-    stored = db.get_flow_state(sender)
+    stored = db.get_flow_state(restaurant.id, sender)
     if stored:
         try:
             return order_flow.Session.from_dict(stored)
         except (TypeError, ValueError, KeyError) as exc:
-            logger.warning("Discarding unreadable flow state (%s): %s", sender, exc)
-    return order_flow.Session(lang=lang)
+            logger.warning("Discarding unreadable flow state (%s): %s", mask(sender), exc)
+    return order_flow.Session(lang=lang, menu_version=restaurant.menu_version)
+
+
+def usage_logger(restaurant: tenants.Restaurant):
+    """Callback for order_flow.extract: one billing row per Claude call."""
+    def log(usage):
+        db.log_usage(restaurant.id, db.USAGE_CLAUDE, CLAUDE_MODEL,
+                     tokens_in=getattr(usage, "input_tokens", 0) or 0,
+                     tokens_out=getattr(usage, "output_tokens", 0) or 0)
+    return log
 
 
 # ---------------------------------------------------------------------------
 # 4) Output validation — money is always computed by the code itself
 # ---------------------------------------------------------------------------
 
-def validate_order(order: dict):
+def validate_order(restaurant: tenants.Restaurant, order: dict):
     """
-    Validate that the products in the order exist in the menu and recompute the
-    subtotal from the menu's real prices. If it does not match the order's
-    "subtotal" (or "total" when there is no subtotal) within 0.01, it is rejected.
-    Campaign discounts are not part of this check; they are computed in
-    campaigns.py from the same cart.
+    Validate that the products in the order exist in the restaurant's menu and
+    recompute the subtotal from the menu's real prices. If it does not match the
+    order's "subtotal" (or "total" when there is no subtotal) within 0.01, it is
+    rejected. Campaign discounts are not part of this check; they are computed
+    in campaigns.py from the same cart.
 
     Returns: (is_valid: bool, computed_total: float, error: str|None)
     """
@@ -368,6 +360,7 @@ def validate_order(order: dict):
     if not items:
         return False, 0.0, "Order is empty."
 
+    menu_by_id = restaurant.menu_by_id
     computed_total = 0.0
     for item in items:
         try:
@@ -376,15 +369,13 @@ def validate_order(order: dict):
         except (KeyError, TypeError, ValueError):
             return False, 0.0, "Invalid product format."
 
-        if item_id not in MENU_BY_ID:
+        if item_id not in menu_by_id:
             return False, 0.0, f"Product not on the menu: id={item_id}"
         if quantity <= 0 or quantity > MAX_QUANTITY_PER_ITEM:
             return False, 0.0, "Invalid quantity."
 
         # The price is ALWAYS taken from the menu — the model's price is never trusted.
-        # For variant products (e.g. "Döner (Tavuk)") only the name changes;
-        # the price always comes from the original price field in the menu, via id.
-        computed_total += MENU_BY_ID[item_id]["price"] * quantity
+        computed_total += menu_by_id[item_id]["price"] * quantity
 
     model_total = order.get("subtotal", order.get("total"))
     try:
@@ -395,10 +386,8 @@ def validate_order(order: dict):
     if abs(computed_total - model_total) > 0.01:
         return False, computed_total, "Total amount does not match."
 
-    # Code-level minimum-order check — caught here even if the model skips the rule.
-    # A natural extension since the price is already computed in code.
-    minimum_order = MENU.get("minimum_order", 0)
-    if computed_total < minimum_order:
+    # Code-level minimum-order check, from the restaurant's own setting.
+    if computed_total < restaurant.min_order:
         return False, computed_total, "Below the minimum order value"
 
     return True, computed_total, None
@@ -408,44 +397,68 @@ def validate_order(order: dict):
 # 6) Order storage
 # ---------------------------------------------------------------------------
 
-def save_order(sender: str, order: dict, total: float, lang: str) -> int:
+def save_order(restaurant: tenants.Restaurant, sender: str, order: dict, total: float,
+               lang: str) -> int:
     """
-    Store a validated order in SQLite and return its id. Unit prices are taken
-    from the menu, never from the model.
+    Store a validated order and return the restaurant's order number. Unit
+    prices are taken from the menu, never from the model.
     """
+    menu_by_id = restaurant.menu_by_id
     items = [
         {
             "menu_item_id": int(item["id"]),
-            "name": item.get("name") or MENU_BY_ID[int(item["id"])]["name"],
+            "name": item.get("name") or menu_by_id[int(item["id"])]["name"],
             "quantity": int(item["quantity"]),
-            "unit_price": MENU_BY_ID[int(item["id"])]["price"],
+            "unit_price": menu_by_id[int(item["id"])]["price"],
         }
         for item in order.get("items", [])
     ]
     return db.save_order(
+        restaurant.id,
         phone=sender,
         items=items,
         delivery_address=order.get("delivery_address", ""),
         customer_note=order.get("customer_note", ""),
         total=total,
-        currency=CURRENCY,
+        currency=restaurant.currency,
         customer_lang=lang,
         subtotal=order.get("subtotal"),
         discounts=order.get("discounts") or [],
+        menu_version=restaurant.menu_version,
     )
 
 
 # ---------------------------------------------------------------------------
-# 7) Owner notification
+# 7) Sending messages and notifying the owner
 # ---------------------------------------------------------------------------
 
-def send_whatsapp(to: str, body: str = None, content_sid: str = None,
-                  content_variables: dict = None, media_url: str = None) -> bool:
-    """Send one WhatsApp message through the Twilio REST API. Returns True on success."""
-    if not (TWILIO_ACCOUNT_SID and TWILIO_AUTH_TOKEN and TWILIO_WHATSAPP_NUMBER and to):
-        logger.warning("Twilio credentials or recipient missing, message to %s skipped.", to)
+def twilio_credentials(restaurant: tenants.Restaurant):
+    """(account_sid, auth_token): the restaurant's subaccount if it has one, else the main account."""
+    if restaurant.twilio_account_sid:
+        return restaurant.twilio_account_sid, restaurant.twilio_auth_token
+    return TWILIO_ACCOUNT_SID, TWILIO_AUTH_TOKEN
+
+
+def twilio_rest_ready(restaurant: tenants.Restaurant) -> bool:
+    sid, token = twilio_credentials(restaurant)
+    return bool(sid and token and restaurant.sender)
+
+
+def send_whatsapp(restaurant: tenants.Restaurant, to: str, body: str = None,
+                  content_sid: str = None, content_variables: dict = None,
+                  media_url: str = None, kind: str = "rest") -> bool:
+    """
+    Send one WhatsApp message from the restaurant's own number through the
+    Twilio REST API. Returns True on success. Every sent message is logged
+    for billing.
+    """
+    sid, token = twilio_credentials(restaurant)
+    if not (sid and token and to):
+        logger.warning("Twilio credentials or recipient missing for restaurant %s; message skipped.",
+                       restaurant.slug)
         return False
-    kwargs = {"from_": TWILIO_WHATSAPP_NUMBER, "to": to}
+    to = to if to.startswith("whatsapp:") else f"whatsapp:{to}"
+    kwargs = {"from_": restaurant.whatsapp_sender, "to": to}
     if content_sid:
         kwargs["content_sid"] = content_sid
         kwargs["content_variables"] = json.dumps(content_variables or {}, ensure_ascii=False)
@@ -454,11 +467,12 @@ def send_whatsapp(to: str, body: str = None, content_sid: str = None,
         if media_url:
             kwargs["media_url"] = [media_url]
     try:
-        TwilioClient(TWILIO_ACCOUNT_SID, TWILIO_AUTH_TOKEN).messages.create(**kwargs)
-        return True
+        TwilioClient(sid, token).messages.create(**kwargs)
     except Exception as exc:  # external service failure must not break the flow
-        logger.error("WhatsApp message to %s failed: %s", to, exc)
+        logger.error("WhatsApp message (%s) to %s failed: %s", restaurant.slug, mask(to), exc)
         return False
+    db.log_usage(restaurant.id, db.USAGE_OUTBOUND, kind)
+    return True
 
 
 def template_value(value, limit: int = 300) -> str:
@@ -472,23 +486,30 @@ def template_value(value, limit: int = 300) -> str:
     return text or "-"
 
 
-def owner_template_variables(order_id: int, sender: str, order: dict, total: float) -> dict:
-    """Variables for OWNER_ORDER_TEMPLATE_SID; the numbering is documented in the README."""
+def owner_lang(restaurant: tenants.Restaurant) -> str:
+    return normalize_lang(restaurant.owner_lang)
+
+
+def owner_template_variables(restaurant: tenants.Restaurant, order_no: int, sender: str,
+                             order: dict, total: float) -> dict:
+    """Variables for the owner template; the numbering is documented in the README."""
     items = "; ".join(f"{i.get('quantity')}x {i.get('name')}" for i in order.get("items", []))
     return {
-        "1": str(order_id),
+        "1": str(order_no),
         "2": template_value(items),
-        "3": template_value(order_flow.money(MENU, total, OWNER_LANG)),
+        "3": template_value(order_flow.money(restaurant.menu, total, owner_lang(restaurant))),
         "4": template_value(order.get("delivery_address")),
         "5": template_value(order.get("customer_note")),
         "6": template_value(sender.replace("whatsapp:", "")),
     }
 
 
-def owner_summary_text(order_id: int, sender: str, order: dict, total: float, lang: str) -> str:
-    """Free-form (multi-line) order summary for the owner, in OWNER_LANG."""
-    labels = OWNER_LABELS[OWNER_LANG]
-    lines = [f"{labels['new_order']} #{order_id} ({sender.replace('whatsapp:', '')}):"]
+def owner_summary_text(restaurant: tenants.Restaurant, order_no: int, sender: str, order: dict,
+                       total: float, lang: str) -> str:
+    """Free-form (multi-line) order summary for the owner, in the owner's language."""
+    olang = owner_lang(restaurant)
+    labels = OWNER_LABELS[olang]
+    lines = [f"{labels['new_order']} #{order_no} ({sender.replace('whatsapp:', '')}):"]
     for item in order.get("items", []):
         lines.append(f"- {item.get('quantity')}x {item.get('name')}")
     lines.append(f"{labels['address']}: {order.get('delivery_address', '-')}")
@@ -497,96 +518,96 @@ def owner_summary_text(order_id: int, sender: str, order: dict, total: float, la
     if customer_note:
         lines.append(f"{labels['note']}: {customer_note}")
     for d in order.get("discounts") or []:
-        lines.append(f"🎁 {d['name']}: -{order_flow.money(MENU, d['amount'], OWNER_LANG)}")
-    lines.append(f"{labels['total']}: {order_flow.money(MENU, total, OWNER_LANG)}")
-    customer_lang_name = LANG_NAMES[OWNER_LANG].get(normalize_lang(lang), normalize_lang(lang))
+        lines.append(f"🎁 {d['name']}: -{order_flow.money(restaurant.menu, d['amount'], olang)}")
+    lines.append(f"{labels['total']}: {order_flow.money(restaurant.menu, total, olang)}")
+    customer_lang_name = LANG_NAMES[olang].get(normalize_lang(lang), normalize_lang(lang))
     lines.append(f"{labels['customer_lang']}: {customer_lang_name}")
     lines.append("")
-    lines.append(owner_commands.owner_text("help", OWNER_LANG))
+    lines.append(owner_commands.owner_text("help", olang))
     return "\n".join(lines)
 
 
-def notify_owner(order_id: int, sender: str, order: dict, total: float,
-                 lang: str = DEFAULT_LANG) -> bool:
+def notify_owner(restaurant: tenants.Restaurant, order_no: int, sender: str, order: dict,
+                 total: float, lang: str = DEFAULT_LANG) -> bool:
     """
-    Tell the restaurant owner about a new order. Returns True if a message went out.
+    Tell this restaurant's owner about a new order. Returns True if a message went out.
 
-    With OWNER_ORDER_TEMPLATE_SID set, an approved template is sent, which
+    With an owner template SID set, an approved template is sent, which
     WhatsApp delivers even if the owner has not written to the bot in the last
     24 hours. If that fails (or no template is configured) a free-form summary
     is sent, which only arrives inside the 24-hour window.
     """
-    if OWNER_ORDER_TEMPLATE_SID:
-        if send_whatsapp(OWNER_WHATSAPP_NUMBER, content_sid=OWNER_ORDER_TEMPLATE_SID,
-                         content_variables=owner_template_variables(order_id, sender, order, total)):
+    if restaurant.owner_template_sid:
+        if send_whatsapp(restaurant, restaurant.owner_phone,
+                         content_sid=restaurant.owner_template_sid,
+                         content_variables=owner_template_variables(restaurant, order_no, sender,
+                                                                    order, total),
+                         kind="template"):
             return True
-        logger.warning("Owner template failed for order %s; trying a free-form message.", order_id)
-    return send_whatsapp(OWNER_WHATSAPP_NUMBER,
-                         body=owner_summary_text(order_id, sender, order, total, lang))
+        logger.warning("Owner template failed for %s order #%s; trying a free-form message.",
+                       restaurant.slug, order_no)
+    return send_whatsapp(restaurant, restaurant.owner_phone,
+                         body=owner_summary_text(restaurant, order_no, sender, order, total, lang))
 
 
 # ---------------------------------------------------------------------------
-# 8) Owner replies: accept / reject
+# 8) Owner replies: accept / reject (only this restaurant's orders)
 # ---------------------------------------------------------------------------
 
-def _bare_number(number: str) -> str:
-    return re.sub(r"[^\d+]", "", (number or "").replace("whatsapp:", ""))
-
-
-def is_owner(sender: str) -> bool:
-    return bool(OWNER_WHATSAPP_NUMBER) and _bare_number(sender) == _bare_number(OWNER_WHATSAPP_NUMBER)
-
-
-def handle_owner_message(incoming: str) -> str:
+def handle_owner_message(restaurant: tenants.Restaurant, incoming: str) -> str:
     """Apply an accept/reject command from the owner; return the reply for the owner."""
-    lang = OWNER_LANG
+    lang = owner_lang(restaurant)
     command = owner_commands.parse(incoming)
     if command is None:
         return owner_commands.owner_text("help", lang)
     if command["eta"] == "invalid":
         return owner_commands.owner_text("invalid_eta", lang, max=owner_commands.MAX_ETA_MINUTES)
 
-    order_id = command["order_id"]
-    if order_id is None:
-        pending = db.pending_order_ids()
+    order_no = command["order_id"]
+    if order_no is None:
+        pending = db.pending_order_nos(restaurant.id)
         if not pending:
             return owner_commands.owner_text("no_pending", lang)
         if len(pending) > 1:
             return owner_commands.owner_text(
                 "need_id", lang, ids=", ".join(f"#{i}" for i in pending), first=pending[0])
-        order_id = pending[0]
+        order_no = pending[0]
 
-    order = db.get_order(order_id)
+    order = db.get_order(restaurant.id, order_no)
     if order is None:
-        return owner_commands.owner_text("not_found", lang, id=order_id)
+        return owner_commands.owner_text("not_found", lang, id=order_no)
 
     accept = command["action"] == owner_commands.ACCEPT
     status = db.ORDER_ACCEPTED if accept else db.ORDER_REJECTED
     eta = command["eta"] if accept else None
-    if not db.set_order_status(order_id, status, eta):
-        current = db.get_order(order_id)["status"]
+    if not db.set_order_status(restaurant.id, order_no, status, eta):
+        current = db.get_order(restaurant.id, order_no)["status"]
         return owner_commands.owner_text(
-            "already_decided", lang, id=order_id,
+            "already_decided", lang, id=order_no,
             status=owner_commands.owner_text(f"status_{current}", lang))
 
     # The customer wrote to us minutes ago, so a free-form message is inside the 24h window.
     customer_lang = normalize_lang(order["customer_lang"])
     if accept:
         key = "accepted_eta" if eta else "accepted"
-        customer_msg = owner_commands.customer_text(key, customer_lang, id=order_id, eta=eta)
+        customer_msg = owner_commands.customer_text(key, customer_lang, id=order_no, eta=eta)
         answer = owner_commands.owner_text(
-            "accepted", lang, id=order_id,
+            "accepted", lang, id=order_no,
             eta=owner_commands.owner_text("eta_suffix", lang, eta=eta) if eta else "")
     else:
-        customer_msg = owner_commands.customer_text("rejected", customer_lang, id=order_id)
-        answer = owner_commands.owner_text("rejected", lang, id=order_id)
+        customer_msg = owner_commands.customer_text("rejected", customer_lang, id=order_no)
+        answer = owner_commands.owner_text("rejected", lang, id=order_no)
 
-    logger.info("Order %s %s by owner (eta=%s).", order_id, status, eta)
-    if not send_whatsapp(order["phone"], body=customer_msg):
+    logger.info("%s order #%s %s by owner (eta=%s).", restaurant.slug, order_no, status, eta)
+    if not send_whatsapp(restaurant, order["phone"], body=customer_msg):
         answer += owner_commands.owner_text(
             "customer_unreachable", lang, phone=order["phone"].replace("whatsapp:", ""))
     return answer
 
+
+# ---------------------------------------------------------------------------
+# Webhook security
+# ---------------------------------------------------------------------------
 
 def webhook_url_for_signature() -> str:
     """The URL Twilio signed: PUBLIC_WEBHOOK_URL if set, else rebuilt from the request."""
@@ -601,76 +622,89 @@ def webhook_url_for_signature() -> str:
     return url
 
 
-def is_valid_twilio_request() -> bool:
-    """Check X-Twilio-Signature. Fails closed if the auth token is missing."""
+def is_valid_twilio_request(restaurant: tenants.Restaurant) -> bool:
+    """
+    Check X-Twilio-Signature with the auth token of the Twilio (sub)account
+    that owns this restaurant's number. Fails closed if the token is missing.
+    """
     if not TWILIO_SIGNATURE_CHECK:
         return True
-    if not TWILIO_AUTH_TOKEN:
-        logger.error("TWILIO_AUTH_TOKEN is not set; rejecting webhook request.")
+    sid, token = twilio_credentials(restaurant)
+    if not token:
+        logger.error("No Twilio auth token for restaurant %s; rejecting webhook request.",
+                     restaurant.slug)
+        return False
+    # A number registered under one restaurant's subaccount must not be
+    # reachable through another account (defence in depth; the signature
+    # already fails with the wrong token).
+    account = request.values.get("AccountSid")
+    if account and sid and account != sid:
         return False
     signature = request.headers.get("X-Twilio-Signature", "")
     if not signature:
         return False
-    validator = RequestValidator(TWILIO_AUTH_TOKEN)
+    validator = RequestValidator(token)
     return validator.validate(webhook_url_for_signature(), request.form.to_dict(), signature)
 
 
-def twiml(parts: list) -> str:
+def twiml(restaurant: tenants.Restaurant, parts: list) -> str:
     """TwiML with one <Message> per part ({"body", "media"}); empty list = no reply."""
     resp = MessagingResponse()
     for part in parts:
         message = resp.message(part.get("body") or "")
         if part.get("media"):
             message.media(part["media"])
+    if parts:
+        db.log_usage(restaurant.id, db.USAGE_OUTBOUND, "reply", quantity=len(parts))
     return str(resp)
 
 
-def reply(text: str) -> str:
+def reply(restaurant: tenants.Restaurant, text: str) -> str:
     """Build a TwiML response for Twilio."""
-    return twiml([{"body": text}])
+    return twiml(restaurant, [{"body": text}])
 
 
 # ---------------------------------------------------------------------------
 # 9) Menu PDF and list messages
 # ---------------------------------------------------------------------------
 
-STATIC_MENU_PDF = os.path.join(BASE_DIR, "static", "menu.pdf")
+STATIC_MENU_DIR = os.path.join(BASE_DIR, "static", "menus")
 
 
-def menu_pdf_url():
-    """Public URL of the menu PDF, or None if there is none (see MENU_PDF_URL)."""
-    if MENU_PDF_URL:
-        return MENU_PDF_URL
-    if PUBLIC_WEBHOOK_URL and os.path.isfile(STATIC_MENU_PDF):
+def menu_pdf_url(restaurant: tenants.Restaurant):
+    """
+    Public URL of this restaurant's menu PDF, or None. Its own pdf_url wins;
+    otherwise static/menus/<slug>.pdf is served by this app when
+    PUBLIC_WEBHOOK_URL tells us the public host.
+    """
+    if restaurant.pdf_url:
+        return restaurant.pdf_url
+    if PUBLIC_WEBHOOK_URL and os.path.isfile(os.path.join(STATIC_MENU_DIR, f"{restaurant.slug}.pdf")):
         scheme, _, rest = PUBLIC_WEBHOOK_URL.partition("://")
-        return f"{scheme}://{rest.split('/')[0]}/static/menu.pdf"
+        return f"{scheme}://{rest.split('/')[0]}/static/menus/{restaurant.slug}.pdf"
     return None
 
 
-def welcome_part(lang: str) -> dict:
+def welcome_part(restaurant: tenants.Restaurant, lang: str) -> dict:
     """First message of a conversation: greeting, with the menu PDF attached if configured."""
-    pdf = menu_pdf_url()
-    body = msg("welcome", lang, restaurant=MENU.get("restaurant", ""))
+    pdf = menu_pdf_url(restaurant)
+    body = msg("welcome", lang, restaurant=restaurant.name)
     if pdf:
         body += msg("welcome_pdf", lang)
     return {"body": body, "media": pdf}
 
 
-def categories_part(lang: str, page: int = 1) -> dict:
-    return {"list": menu_lists.category_list(MENU, lang, page), "lang": lang,
-            "fallback": order_flow.format_menu(MENU, lang)}
+def categories_part(restaurant: tenants.Restaurant, lang: str, page: int = 1) -> dict:
+    return {"list": menu_lists.category_list(restaurant.menu, lang, page), "lang": lang,
+            "fallback": order_flow.format_menu(restaurant.menu, lang)}
 
 
-def items_part(category: str, lang: str, page: int = 1) -> dict:
-    return {"list": menu_lists.item_list(MENU, category, lang, page), "lang": lang,
-            "fallback": menu_lists.category_text(MENU, category, lang)}
+def items_part(restaurant: tenants.Restaurant, category: str, lang: str, page: int = 1) -> dict:
+    return {"list": menu_lists.item_list(restaurant.menu, category, lang, page), "lang": lang,
+            "fallback": menu_lists.category_text(restaurant.menu, category, lang)}
 
 
-def twilio_rest_ready() -> bool:
-    return bool(TWILIO_ACCOUNT_SID and TWILIO_AUTH_TOKEN and TWILIO_WHATSAPP_NUMBER)
-
-
-def respond(to: str, parts: list) -> str:
+def respond(restaurant: tenants.Restaurant, to: str, parts: list) -> str:
     """
     Deliver the parts of one answer. Plain text and media go back as TwiML.
     List messages can only be sent through the REST API, so when a list is
@@ -678,20 +712,23 @@ def respond(to: str, parts: list) -> str:
     back to text in the TwiML reply (a list becomes its plain-text version).
     """
     if not any("list" in p for p in parts):
-        return twiml(parts)
-    if not twilio_rest_ready():
-        return twiml([{"body": p["fallback"]} if "list" in p else p for p in parts])
+        return twiml(restaurant, parts)
+    if not twilio_rest_ready(restaurant):
+        return twiml(restaurant, [{"body": p["fallback"]} if "list" in p else p for p in parts])
 
+    sid, token = twilio_credentials(restaurant)
     leftovers = []
     for part in parts:
         if "list" in part:
-            sid = menu_lists.content_sid(part["list"], part["lang"], TWILIO_ACCOUNT_SID,
-                                         TWILIO_AUTH_TOKEN, db.get_content_sid, db.save_content_sid)
-            if not (sid and send_whatsapp(to, content_sid=sid)):
+            content = menu_lists.content_sid(
+                part["list"], part["lang"], sid, token,
+                lambda key: db.get_content_sid(restaurant.id, key),
+                lambda key, value: db.save_content_sid(restaurant.id, key, value))
+            if not (content and send_whatsapp(restaurant, to, content_sid=content, kind="list")):
                 leftovers.append({"body": part["fallback"]})
-        elif not send_whatsapp(to, body=part.get("body"), media_url=part.get("media")):
+        elif not send_whatsapp(restaurant, to, body=part.get("body"), media_url=part.get("media")):
             leftovers.append(part)
-    return twiml(leftovers)
+    return twiml(restaurant, leftovers)
 
 
 def tap_extraction(item_id: int, lang: str) -> dict:
@@ -706,65 +743,86 @@ def tap_extraction(item_id: int, lang: str) -> dict:
 
 @app.route("/webhook", methods=["POST"])
 def webhook():
-    if not is_valid_twilio_request():
-        logger.warning("Rejected webhook request with invalid Twilio signature.")
+    # Which restaurant? Decided by the number the customer wrote to. `To` is
+    # not trusted yet: it only picks whose auth token verifies the signature.
+    restaurant = tenants.for_sender(request.values.get("To") or "")
+    if restaurant is None:
+        # Unknown / inactive number or a restaurant without a menu. Nothing is
+        # processed and nothing is sent back.
+        logger.warning("Webhook for unknown or inactive number %s ignored.",
+                       db.bare_number(request.values.get("To") or "") or "-")
+        return str(MessagingResponse())
+
+    if not is_valid_twilio_request(restaurant):
+        logger.warning("Rejected webhook request with invalid Twilio signature (%s).", restaurant.slug)
         abort(403)
 
     incoming = (request.values.get("Body") or "").strip()
     sender = request.values.get("From") or "unknown"
 
-    # Messages from the restaurant owner are accept/reject commands, never orders.
-    if is_owner(sender):
-        return reply(handle_owner_message(incoming))
+    # The owner's messages to their own restaurant are accept/reject commands,
+    # never orders. At any other restaurant the same number is a normal customer.
+    if restaurant.is_owner(sender):
+        return reply(restaurant, handle_owner_message(restaurant, incoming))
 
     # Roughly guess the customer's language for messages sent before Claude is
     # called (empty/suspicious/cancel/closed/error). Within an order, Claude's
     # detected language is stored in the flow state.
-    lang = detect_sender_language(sender, incoming)
+    lang = detect_sender_language(restaurant, sender, incoming)
 
     if not incoming:
-        return reply(msg("empty", lang))
+        return reply(restaurant, msg("empty", lang))
 
     # 3) Suspicious-pattern check — respond directly without ever calling Claude.
     if looks_suspicious(incoming):
-        logger.info("Suspicious message blocked (%s).", sender)
-        return reply(msg("suspicious", lang))
+        logger.info("Suspicious message blocked (%s, %s).", restaurant.slug, mask(sender))
+        return reply(restaurant, msg("suspicious", lang))
 
-    # "iptal" (cancel) — completely reset this number's cart/conversation history.
+    # "iptal" (cancel) — reset this customer's cart at this restaurant.
     # BEFORE the working-hours check, so the customer can clear the cart even when
     # closed (they cannot start a new order, but cancel always works).
     # The Turkish uppercase "İ" does not lower() to "iptal"; since the phone may
     # auto-capitalize to "İptal", we first normalize İ->I.
     if incoming.replace("İ", "I").strip().lower() == "iptal":
-        db.clear_history(sender)
-        logger.info("Cart cancelled (%s).", sender)
-        return reply(msg("cancelled", lang))
+        db.clear_history(restaurant.id, sender)
+        logger.info("Cart cancelled (%s, %s).", restaurant.slug, mask(sender))
+        return reply(restaurant, msg("cancelled", lang))
 
     # Working-hours check — if closed, reject without ever calling Claude.
-    if not is_within_working_hours():
-        wh = MENU.get("working_hours", {})
-        logger.info("Message outside working hours (%s).", sender)
-        return reply(msg("closed", lang, open=wh.get("open"), close=wh.get("close")))
+    if not is_within_working_hours(restaurant):
+        wh = restaurant.menu.get("working_hours", {})
+        logger.info("Message outside working hours (%s).", restaurant.slug)
+        return reply(restaurant, msg("closed", lang, open=wh.get("open"), close=wh.get("close")))
 
-    # A new conversation: nothing stored for this number (first contact, after a
-    # finished or cancelled order, or after CONVERSATION_TTL of silence).
-    # detect_sender_language above already dropped an expired conversation.
-    is_new = db.get_flow_state(sender) is None and not db.get_history(sender)
-    session = load_session(sender, lang)
-    now = datetime.now(RESTAURANT_TZ)  # decides day-based campaigns
+    # A new conversation: nothing stored for this customer at this restaurant
+    # (first contact, after a finished or cancelled order, or after
+    # CONVERSATION_TTL of silence). detect_sender_language above already
+    # dropped an expired conversation.
+    is_new = db.get_flow_state(restaurant.id, sender) is None \
+        and not db.get_history(restaurant.id, sender)
+    session = load_session(restaurant, sender, lang)
+    now = datetime.now(restaurant.tz)  # decides day-based campaigns
+    menu = restaurant.menu
+
+    # The owner may have imported a new menu since this session started.
+    changed = order_flow.reconcile_menu(menu, session, now)
+    if changed is not None:
+        remember_customer_message(restaurant, sender, incoming)
+        db.save_flow_state(restaurant.id, sender, session.to_dict())
+        return reply(restaurant, changed)
 
     # A tap on a list row (or its exact title typed) is handled without Claude.
     selection = menu_lists.parse_selection(
-        MENU, request.values.get("ListId") or request.values.get("ButtonPayload") or "", incoming)
+        menu, request.values.get("ListId") or request.values.get("ButtonPayload") or "", incoming)
     if selection and selection["kind"] in ("categories", "category"):
-        remember_customer_message(sender, incoming)
-        db.save_flow_state(sender, session.to_dict())
-        parts = [welcome_part(session.lang)] if is_new else []
+        remember_customer_message(restaurant, sender, incoming)
+        db.save_flow_state(restaurant.id, sender, session.to_dict())
+        parts = [welcome_part(restaurant, session.lang)] if is_new else []
         if selection["kind"] == "categories":
-            parts.append(categories_part(session.lang, selection["page"]))
+            parts.append(categories_part(restaurant, session.lang, selection["page"]))
         else:
-            parts.append(items_part(selection["category"], session.lang, selection["page"]))
-        return respond(sender, parts)
+            parts.append(items_part(restaurant, selection["category"], session.lang, selection["page"]))
+        return respond(restaurant, sender, parts)
 
     if selection:  # a product
         extraction = tap_extraction(selection["id"], session.lang)
@@ -773,46 +831,49 @@ def webhook():
         try:
             if anthropic_client is None:
                 raise RuntimeError("ANTHROPIC_API_KEY is not set.")
-            extraction = order_flow.extract(anthropic_client, CLAUDE_MODEL, MENU, session, incoming)
+            extraction = order_flow.extract(anthropic_client, CLAUDE_MODEL, menu, session, incoming,
+                                            on_usage=usage_logger(restaurant))
         except Exception as exc:
-            logger.error("Claude extraction error: %s", exc)
-            return reply(msg("error", session.lang))
+            logger.error("Claude extraction error (%s): %s", restaurant.slug, exc)
+            return reply(restaurant, msg("error", session.lang))
 
     # The state machine updates the cart and picks the next question.
-    answer = order_flow.advance(MENU, session, extraction, now)
-    remember_customer_message(sender, incoming)
+    answer = order_flow.advance(menu, session, extraction, now)
+    remember_customer_message(restaurant, sender, incoming)
 
     if session.stage != order_flow.DONE:
-        db.save_flow_state(sender, session.to_dict())
-        parts = [welcome_part(session.lang)] if is_new else []
+        db.save_flow_state(restaurant.id, sender, session.to_dict())
+        parts = [welcome_part(restaurant, session.lang)] if is_new else []
         if extraction.get("wants_menu"):
-            if not is_new and menu_pdf_url():
-                parts.append({"body": "", "media": menu_pdf_url()})
-            parts.append(categories_part(session.lang))
+            pdf = menu_pdf_url(restaurant)
+            if not is_new and pdf:
+                parts.append({"body": "", "media": pdf})
+            parts.append(categories_part(restaurant, session.lang))
         elif is_new and not session.cart:
             # e.g. "Hallo": greet and show the categories instead of a generic question.
-            parts.append(categories_part(session.lang))
+            parts.append(categories_part(restaurant, session.lang))
         else:
             parts.append({"body": answer})
-        return respond(sender, parts)
+        return respond(restaurant, sender, parts)
 
     # Customer said "yes" to the summary. Defensive re-check in code before saving.
-    order = order_flow.order_for_storage(MENU, session, now)
-    is_valid, _subtotal, error = validate_order(order)
+    order = order_flow.order_for_storage(menu, session, now)
+    is_valid, _subtotal, error = validate_order(restaurant, order)
     total = order["total"]  # after campaign discounts, computed in campaigns.py
     if not is_valid:
-        logger.error("Confirmed order failed validation (%s): %s", sender, error)
-        db.clear_history(sender)
-        return reply(msg("error", session.lang))
+        logger.error("Confirmed order failed validation (%s, %s): %s",
+                     restaurant.slug, mask(sender), error)
+        db.clear_history(restaurant.id, sender)
+        return reply(restaurant, msg("error", session.lang))
 
-    order_id = save_order(sender, order, total, session.lang)
-    logger.info("Order %s saved (%s).", order_id, sender)
-    if not notify_owner(order_id, sender, order, total, session.lang):
-        logger.error("Owner was NOT notified about order %s.", order_id)
+    order_no = save_order(restaurant, sender, order, total, session.lang)
+    logger.info("%s order #%s saved (%s).", restaurant.slug, order_no, mask(sender))
+    if not notify_owner(restaurant, order_no, sender, order, total, session.lang):
+        logger.error("Owner of %s was NOT notified about order #%s.", restaurant.slug, order_no)
 
-    # Order complete: reset this number's conversation and flow state.
-    db.clear_history(sender)
-    return reply(answer)
+    # Order complete: reset this customer's conversation and flow state.
+    db.clear_history(restaurant.id, sender)
+    return reply(restaurant, answer)
 
 
 @app.route("/", methods=["GET"])
