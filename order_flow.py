@@ -23,7 +23,10 @@ dataclass that serialises to/from a dict, so it can live in memory or SQLite.
 from __future__ import annotations
 
 from dataclasses import dataclass, field, asdict
+from datetime import datetime
 from typing import Optional
+
+import campaigns
 
 # ---------------------------------------------------------------------------
 # Stages
@@ -65,6 +68,9 @@ class Session:
     note_answered: bool = False
     cancel_hint_shown: bool = False
     lang: str = DEFAULT_LANG
+    # Total shown in the last summary. If campaigns change it before "yes"
+    # (e.g. a day-based discount ends at midnight), the summary is shown again.
+    quoted_total: Optional[float] = None
 
     def to_dict(self) -> dict:
         return asdict(self)
@@ -243,6 +249,18 @@ TEXTS = {
         "tr": "Siparişiniz:\n{cart}\nAdres: {address}{note}\nToplam: {total}\n\nSiparişi onaylıyor musunuz? (evet/hayır)",
         "en": "Your order:\n{cart}\nAddress: {address}{note}\nTotal: {total}\n\nDo you confirm the order? (yes/no)",
     },
+    "subtotal_label": {"de": "Zwischensumme", "tr": "Ara toplam", "en": "Subtotal"},
+    "prices_changed": {
+        "de": "Die Preise haben sich inzwischen geändert. Bitte prüfen Sie die Bestellung erneut:\n\n",
+        "tr": "Bu arada fiyatlar değişti. Lütfen siparişi tekrar kontrol edin:\n\n",
+        "en": "Prices have changed in the meantime. Please check your order again:\n\n",
+    },
+    "free_item_hint": {"de": "\n🎁 {name}!", "tr": "\n🎁 {name}!", "en": "\n🎁 {name}!"},
+    "category_hint": {
+        "de": "\nOder wählen Sie unten aus der Speisekarte.",
+        "tr": "\nYa da aşağıdaki menüden seçin.",
+        "en": "\nOr pick from the menu below.",
+    },
     "note_label": {"de": "\nAnmerkung: ", "tr": "\nNot: ", "en": "\nNote: "},
     "what_to_change": {
         "de": "Kein Problem. Was möchten Sie ändern? (Artikel, Adresse oder Anmerkung)",
@@ -314,17 +332,62 @@ def cart_total(menu: dict, session: Session) -> float:
     return sum(index[line.id]["price"] * line.qty for line in session.cart)
 
 
-def format_cart(menu: dict, session: Session) -> str:
+def price_cart(menu: dict, session: Session, now: Optional[datetime] = None) -> dict:
+    """Subtotal, campaign discounts and total, all computed in code (campaigns.py)."""
+    return campaigns.compute(menu, session.cart, session.lang, now)
+
+
+def format_cart(menu: dict, session: Session, now: Optional[datetime] = None) -> str:
+    """Cart lines, followed by one line per campaign discount if any apply."""
     index = _menu_index(menu)
-    return "\n".join(
-        f"- {line.qty}x {line_name(menu, line)} = {money(menu, index[line.id]['price'] * line.qty, session.lang)}"
+    lang = session.lang
+    rows = [
+        f"- {line.qty}x {line_name(menu, line)} = {money(menu, index[line.id]['price'] * line.qty, lang)}"
         for line in session.cart
-    )
+    ]
+    priced = price_cart(menu, session, now)
+    for d in priced["discounts"]:
+        rows.append(f"🎁 {d['name']} = -{money(menu, d['amount'], lang)}")
+    return "\n".join(rows)
+
+
+def format_total(menu: dict, session: Session, now: Optional[datetime] = None) -> str:
+    """"12,50 €", or "Zwischensumme 15,00 €, -2,50 € -> 12,50 €" style when discounted."""
+    lang = session.lang
+    priced = price_cart(menu, session, now)
+    if not priced["discounts"]:
+        return money(menu, priced["total"], lang)
+    return (f"{money(menu, priced['total'], lang)} "
+            f"({text('subtotal_label', lang)} {money(menu, priced['subtotal'], lang)}, "
+            f"-{money(menu, priced['discount_total'], lang)})")
+
+
+def category_name(menu: dict, category_id: str, lang: str) -> str:
+    for cat in menu.get("categories") or []:
+        if cat["id"] == category_id:
+            name = cat.get("name")
+            if isinstance(name, dict):
+                return name.get(lang) or name.get(DEFAULT_LANG) or category_id
+            return name or category_id
+    return category_id
+
+
+def menu_categories(menu: dict) -> list:
+    """Category ids in display order: menu["categories"] first, then any others used by items."""
+    order = [c["id"] for c in menu.get("categories") or []]
+    for item in menu["items"]:
+        if item.get("category") and item["category"] not in order:
+            order.append(item["category"])
+    return [c for c in order if any(i.get("category") == c for i in menu["items"])]
 
 
 def format_menu(menu: dict, lang: str) -> str:
+    """Plain-text menu grouped by category (fallback when list messages can't be sent)."""
     rows = [text("menu_header", lang)]
-    rows += [f"{item['name']} - {money(menu, item['price'], lang)}" for item in menu["items"]]
+    for cat in menu_categories(menu):
+        rows.append(f"\n*{category_name(menu, cat, lang)}*")
+        rows += [f"{item['name']} - {money(menu, item['price'], lang)}"
+                 for item in menu["items"] if item.get("category") == cat]
     return "\n".join(rows)
 
 
@@ -418,7 +481,7 @@ def _next_stage(menu: dict, session: Session) -> str:
     return CONFIRM
 
 
-def _prompt_for(menu: dict, session: Session) -> str:
+def _prompt_for(menu: dict, session: Session, now: Optional[datetime] = None) -> str:
     lang = session.lang
     stage = session.stage
     index = _menu_index(menu)
@@ -430,7 +493,7 @@ def _prompt_for(menu: dict, session: Session) -> str:
         minimum = menu.get("minimum_order", 0)
         if session.checkout_requested and total < minimum:
             return text("below_minimum", lang, minimum=money(menu, minimum, lang), total=money(menu, total, lang))
-        reply = text("cart_ack", lang, cart=format_cart(menu, session))
+        reply = text("cart_ack", lang, cart=format_cart(menu, session, now))
         if not session.cancel_hint_shown:
             session.cancel_hint_shown = True
             reply += text("cancel_hint", lang)
@@ -447,25 +510,33 @@ def _prompt_for(menu: dict, session: Session) -> str:
     if stage == DRINK:
         drinks = [i for i in menu["items"] if i.get("category") == DRINK_CATEGORY]
         options = ", ".join(f"{d['name']} ({money(menu, d['price'], lang)})" for d in drinks)
-        return text("ask_drink", lang, options=options)
+        reply = text("ask_drink", lang, options=options)
+        hint = campaigns.free_item_hint(menu, session.cart, now)
+        if hint:
+            reply += text("free_item_hint", lang, name=campaigns.rule_name(hint, lang))
+        return reply
 
     if stage == NOTE:
         return text("ask_note", lang)
 
     if stage == CONFIRM:
         note = text("note_label", lang) + session.note if session.note else ""
-        return text("summary", lang, cart=format_cart(menu, session), address=session.address,
-                    note=note, total=money(menu, cart_total(menu, session), lang)) + text("cancel_hint", lang)
+        session.quoted_total = price_cart(menu, session, now)["total"]
+        return text("summary", lang, cart=format_cart(menu, session, now), address=session.address,
+                    note=note, total=format_total(menu, session, now)) + text("cancel_hint", lang)
 
     raise ValueError(f"No prompt for stage {stage}")
 
 
-def advance(menu: dict, session: Session, extraction: dict) -> str:
+def advance(menu: dict, session: Session, extraction: dict, now: Optional[datetime] = None) -> str:
     """
     Feed one interpreted customer message into the machine.
     Mutates `session` and returns the reply text. When session.stage == DONE
     afterwards, the caller must save the order and reset the session.
+    `now` (restaurant time) decides which day-based campaigns apply; tests pass it.
     """
+    if now is None:
+        now = campaigns.restaurant_now(menu)
     lang = extraction.get("language")
     if lang in SUPPORTED_LANGS:
         session.lang = lang
@@ -517,8 +588,12 @@ def advance(menu: dict, session: Session, extraction: dict) -> str:
     if stage == CONFIRM and not cart_changed and not extraction.get("address"):
         if answer == "yes":
             if _next_stage(menu, session) == CONFIRM:  # re-check everything
+                total = price_cart(menu, session, now)["total"]
+                if session.quoted_total is not None and abs(total - session.quoted_total) > 0.005:
+                    # A campaign started or ended since the summary: show the new one.
+                    return text("prices_changed", session.lang) + _prompt_for(menu, session, now)
                 session.stage = DONE
-                return text("done", session.lang, total=money(menu, cart_total(menu, session), session.lang))
+                return text("done", session.lang, total=money(menu, total, session.lang))
         elif answer == "no":
             session.checkout_requested = False
             session.stage = CART
@@ -534,15 +609,22 @@ def advance(menu: dict, session: Session, extraction: dict) -> str:
         session.checkout_requested = True
 
     session.stage = _next_stage(menu, session)
-    return _prompt_for(menu, session)
+    return _prompt_for(menu, session, now)
 
 
-def order_for_storage(menu: dict, session: Session) -> dict:
-    """Shape compatible with the existing save_order / notify_owner helpers."""
+def order_for_storage(menu: dict, session: Session, now: Optional[datetime] = None) -> dict:
+    """
+    Shape compatible with the existing save_order / notify_owner helpers.
+    "subtotal" is the menu-price sum; "total" is after campaign discounts.
+    """
+    priced = price_cart(menu, session, now)
     return {
         "items": [{"id": l.id, "name": line_name(menu, l), "quantity": l.qty} for l in session.cart],
         "delivery_address": session.address,
         "customer_note": session.note,
-        "total": cart_total(menu, session),
+        "subtotal": priced["subtotal"],
+        "discounts": priced["discounts"],
+        "discount_total": priced["discount_total"],
+        "total": priced["total"],
         "detected_language": session.lang,
     }

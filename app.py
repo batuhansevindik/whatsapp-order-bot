@@ -20,7 +20,9 @@ from twilio.rest import Client as TwilioClient
 from twilio.request_validator import RequestValidator
 import anthropic
 
+import campaigns
 import db
+import menu_lists
 import order_flow
 import owner_commands
 
@@ -55,6 +57,12 @@ TWILIO_SIGNATURE_CHECK = os.environ.get("TWILIO_SIGNATURE_CHECK", "on").strip().
 # because Twilio signs the URL it called, not the one Flask sees internally.
 PUBLIC_WEBHOOK_URL = os.environ.get("PUBLIC_WEBHOOK_URL", "").strip()
 
+# Menu PDF sent with the first message of every new conversation (and when the
+# customer asks for the menu). Twilio fetches media itself, so this must be a
+# public https URL. If unset, static/menu.pdf is served by this app and used
+# when PUBLIC_WEBHOOK_URL tells us the public host. Nothing set = no PDF.
+MENU_PDF_URL = os.environ.get("MENU_PDF_URL", "").strip()
+
 CLAUDE_MODEL = "claude-sonnet-4-6"
 MAX_HISTORY = 10  # customer messages kept per number (only for language detection)
 MAX_QUANTITY_PER_ITEM = order_flow.MAX_QTY_PER_LINE  # blocks prank orders like "1000 Döner"
@@ -71,6 +79,9 @@ with open(MENU_PATH, "r", encoding="utf-8") as f:
 # server's (a server in a data centre often runs on UTC).
 RESTAURANT_TZ = ZoneInfo(os.environ.get("RESTAURANT_TZ") or MENU.get("timezone") or "Europe/Berlin")
 CURRENCY = MENU.get("currency", order_flow.DEFAULT_CURRENCY)
+
+for problem in campaigns.validate_rules(MENU):
+    logger.error("menu.json: %s (rule ignored or wrong until fixed)", problem)
 
 # id -> product lookup table (for validation and price calculation).
 MENU_BY_ID = {int(item["id"]): item for item in MENU["items"]}
@@ -182,6 +193,16 @@ MESSAGES = {
               "{open} bis {close} Uhr.",
         "tr": "Şu anda kapalıyız. Çalışma saatlerimiz {open} - {close} arasındadır.",
         "en": "We are currently closed. Our opening hours are from {open} to {close}.",
+    },
+    "welcome": {
+        "de": "Willkommen bei {restaurant}! 👋",
+        "tr": "{restaurant}'a hoş geldiniz! 👋",
+        "en": "Welcome to {restaurant}! 👋",
+    },
+    "welcome_pdf": {
+        "de": " Hier ist unsere Speisekarte als PDF.",
+        "tr": " Menümüzü PDF olarak gönderiyoruz.",
+        "en": " Here is our menu as a PDF.",
     },
     "error": {
         "de": "Es ist ein Problem aufgetreten. Bitte geben Sie Ihre Bestellung erneut an.",
@@ -335,9 +356,11 @@ def load_session(sender: str, lang: str) -> order_flow.Session:
 
 def validate_order(order: dict):
     """
-    Validate that the products in Claude's output exist in the menu and recompute
-    the total from the menu's real prices. If it does not match the model's total
-    within a 0.01 tolerance, the order is rejected.
+    Validate that the products in the order exist in the menu and recompute the
+    subtotal from the menu's real prices. If it does not match the order's
+    "subtotal" (or "total" when there is no subtotal) within 0.01, it is rejected.
+    Campaign discounts are not part of this check; they are computed in
+    campaigns.py from the same cart.
 
     Returns: (is_valid: bool, computed_total: float, error: str|None)
     """
@@ -363,7 +386,7 @@ def validate_order(order: dict):
         # the price always comes from the original price field in the menu, via id.
         computed_total += MENU_BY_ID[item_id]["price"] * quantity
 
-    model_total = order.get("total")
+    model_total = order.get("subtotal", order.get("total"))
     try:
         model_total = float(model_total)
     except (TypeError, ValueError):
@@ -407,6 +430,8 @@ def save_order(sender: str, order: dict, total: float, lang: str) -> int:
         total=total,
         currency=CURRENCY,
         customer_lang=lang,
+        subtotal=order.get("subtotal"),
+        discounts=order.get("discounts") or [],
     )
 
 
@@ -415,7 +440,7 @@ def save_order(sender: str, order: dict, total: float, lang: str) -> int:
 # ---------------------------------------------------------------------------
 
 def send_whatsapp(to: str, body: str = None, content_sid: str = None,
-                  content_variables: dict = None) -> bool:
+                  content_variables: dict = None, media_url: str = None) -> bool:
     """Send one WhatsApp message through the Twilio REST API. Returns True on success."""
     if not (TWILIO_ACCOUNT_SID and TWILIO_AUTH_TOKEN and TWILIO_WHATSAPP_NUMBER and to):
         logger.warning("Twilio credentials or recipient missing, message to %s skipped.", to)
@@ -426,6 +451,8 @@ def send_whatsapp(to: str, body: str = None, content_sid: str = None,
         kwargs["content_variables"] = json.dumps(content_variables or {}, ensure_ascii=False)
     else:
         kwargs["body"] = body
+        if media_url:
+            kwargs["media_url"] = [media_url]
     try:
         TwilioClient(TWILIO_ACCOUNT_SID, TWILIO_AUTH_TOKEN).messages.create(**kwargs)
         return True
@@ -469,6 +496,8 @@ def owner_summary_text(order_id: int, sender: str, order: dict, total: float, la
     customer_note = (order.get("customer_note") or "").strip()
     if customer_note:
         lines.append(f"{labels['note']}: {customer_note}")
+    for d in order.get("discounts") or []:
+        lines.append(f"🎁 {d['name']}: -{order_flow.money(MENU, d['amount'], OWNER_LANG)}")
     lines.append(f"{labels['total']}: {order_flow.money(MENU, total, OWNER_LANG)}")
     customer_lang_name = LANG_NAMES[OWNER_LANG].get(normalize_lang(lang), normalize_lang(lang))
     lines.append(f"{labels['customer_lang']}: {customer_lang_name}")
@@ -586,11 +615,89 @@ def is_valid_twilio_request() -> bool:
     return validator.validate(webhook_url_for_signature(), request.form.to_dict(), signature)
 
 
+def twiml(parts: list) -> str:
+    """TwiML with one <Message> per part ({"body", "media"}); empty list = no reply."""
+    resp = MessagingResponse()
+    for part in parts:
+        message = resp.message(part.get("body") or "")
+        if part.get("media"):
+            message.media(part["media"])
+    return str(resp)
+
+
 def reply(text: str) -> str:
     """Build a TwiML response for Twilio."""
-    resp = MessagingResponse()
-    resp.message(text)
-    return str(resp)
+    return twiml([{"body": text}])
+
+
+# ---------------------------------------------------------------------------
+# 9) Menu PDF and list messages
+# ---------------------------------------------------------------------------
+
+STATIC_MENU_PDF = os.path.join(BASE_DIR, "static", "menu.pdf")
+
+
+def menu_pdf_url():
+    """Public URL of the menu PDF, or None if there is none (see MENU_PDF_URL)."""
+    if MENU_PDF_URL:
+        return MENU_PDF_URL
+    if PUBLIC_WEBHOOK_URL and os.path.isfile(STATIC_MENU_PDF):
+        scheme, _, rest = PUBLIC_WEBHOOK_URL.partition("://")
+        return f"{scheme}://{rest.split('/')[0]}/static/menu.pdf"
+    return None
+
+
+def welcome_part(lang: str) -> dict:
+    """First message of a conversation: greeting, with the menu PDF attached if configured."""
+    pdf = menu_pdf_url()
+    body = msg("welcome", lang, restaurant=MENU.get("restaurant", ""))
+    if pdf:
+        body += msg("welcome_pdf", lang)
+    return {"body": body, "media": pdf}
+
+
+def categories_part(lang: str, page: int = 1) -> dict:
+    return {"list": menu_lists.category_list(MENU, lang, page), "lang": lang,
+            "fallback": order_flow.format_menu(MENU, lang)}
+
+
+def items_part(category: str, lang: str, page: int = 1) -> dict:
+    return {"list": menu_lists.item_list(MENU, category, lang, page), "lang": lang,
+            "fallback": menu_lists.category_text(MENU, category, lang)}
+
+
+def twilio_rest_ready() -> bool:
+    return bool(TWILIO_ACCOUNT_SID and TWILIO_AUTH_TOKEN and TWILIO_WHATSAPP_NUMBER)
+
+
+def respond(to: str, parts: list) -> str:
+    """
+    Deliver the parts of one answer. Plain text and media go back as TwiML.
+    List messages can only be sent through the REST API, so when a list is
+    involved every part is sent that way, in order; anything that fails falls
+    back to text in the TwiML reply (a list becomes its plain-text version).
+    """
+    if not any("list" in p for p in parts):
+        return twiml(parts)
+    if not twilio_rest_ready():
+        return twiml([{"body": p["fallback"]} if "list" in p else p for p in parts])
+
+    leftovers = []
+    for part in parts:
+        if "list" in part:
+            sid = menu_lists.content_sid(part["list"], part["lang"], TWILIO_ACCOUNT_SID,
+                                         TWILIO_AUTH_TOKEN, db.get_content_sid, db.save_content_sid)
+            if not (sid and send_whatsapp(to, content_sid=sid)):
+                leftovers.append({"body": part["fallback"]})
+        elif not send_whatsapp(to, body=part.get("body"), media_url=part.get("media")):
+            leftovers.append(part)
+    return twiml(leftovers)
+
+
+def tap_extraction(item_id: int, lang: str) -> dict:
+    """A tapped product, in the same shape Claude's interpretation has: add 1."""
+    return {"add_items": [{"id": item_id, "quantity": 1}], "remove_items": [], "answer": "none",
+            "wants_checkout": False, "wants_menu": False, "off_topic": False, "language": lang}
 
 
 # ---------------------------------------------------------------------------
@@ -639,28 +746,60 @@ def webhook():
         logger.info("Message outside working hours (%s).", sender)
         return reply(msg("closed", lang, open=wh.get("open"), close=wh.get("close")))
 
+    # A new conversation: nothing stored for this number (first contact, after a
+    # finished or cancelled order, or after CONVERSATION_TTL of silence).
+    # detect_sender_language above already dropped an expired conversation.
+    is_new = db.get_flow_state(sender) is None and not db.get_history(sender)
     session = load_session(sender, lang)
+    now = datetime.now(RESTAURANT_TZ)  # decides day-based campaigns
 
-    # Claude only interprets the message (forced tool use -> always valid structure).
-    try:
-        if anthropic_client is None:
-            raise RuntimeError("ANTHROPIC_API_KEY is not set.")
-        extraction = order_flow.extract(anthropic_client, CLAUDE_MODEL, MENU, session, incoming)
-    except Exception as exc:
-        logger.error("Claude extraction error: %s", exc)
-        return reply(msg("error", session.lang))
+    # A tap on a list row (or its exact title typed) is handled without Claude.
+    selection = menu_lists.parse_selection(
+        MENU, request.values.get("ListId") or request.values.get("ButtonPayload") or "", incoming)
+    if selection and selection["kind"] in ("categories", "category"):
+        remember_customer_message(sender, incoming)
+        db.save_flow_state(sender, session.to_dict())
+        parts = [welcome_part(session.lang)] if is_new else []
+        if selection["kind"] == "categories":
+            parts.append(categories_part(session.lang, selection["page"]))
+        else:
+            parts.append(items_part(selection["category"], session.lang, selection["page"]))
+        return respond(sender, parts)
+
+    if selection:  # a product
+        extraction = tap_extraction(selection["id"], session.lang)
+    else:
+        # Claude only interprets the message (forced tool use -> always valid structure).
+        try:
+            if anthropic_client is None:
+                raise RuntimeError("ANTHROPIC_API_KEY is not set.")
+            extraction = order_flow.extract(anthropic_client, CLAUDE_MODEL, MENU, session, incoming)
+        except Exception as exc:
+            logger.error("Claude extraction error: %s", exc)
+            return reply(msg("error", session.lang))
 
     # The state machine updates the cart and picks the next question.
-    answer = order_flow.advance(MENU, session, extraction)
+    answer = order_flow.advance(MENU, session, extraction, now)
     remember_customer_message(sender, incoming)
 
     if session.stage != order_flow.DONE:
         db.save_flow_state(sender, session.to_dict())
-        return reply(answer)
+        parts = [welcome_part(session.lang)] if is_new else []
+        if extraction.get("wants_menu"):
+            if not is_new and menu_pdf_url():
+                parts.append({"body": "", "media": menu_pdf_url()})
+            parts.append(categories_part(session.lang))
+        elif is_new and not session.cart:
+            # e.g. "Hallo": greet and show the categories instead of a generic question.
+            parts.append(categories_part(session.lang))
+        else:
+            parts.append({"body": answer})
+        return respond(sender, parts)
 
     # Customer said "yes" to the summary. Defensive re-check in code before saving.
-    order = order_flow.order_for_storage(MENU, session)
-    is_valid, total, error = validate_order(order)
+    order = order_flow.order_for_storage(MENU, session, now)
+    is_valid, _subtotal, error = validate_order(order)
+    total = order["total"]  # after campaign discounts, computed in campaigns.py
     if not is_valid:
         logger.error("Confirmed order failed validation (%s): %s", sender, error)
         db.clear_history(sender)
