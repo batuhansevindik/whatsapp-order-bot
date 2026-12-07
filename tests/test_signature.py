@@ -9,7 +9,8 @@ sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 import app as bot  # noqa: E402
 
 TOKEN = "test-auth-token"
-PARAMS = {"Body": "", "From": "whatsapp:+491701234567"}  # empty body -> no Claude call
+PARAMS = {"Body": "", "From": "whatsapp:+491701234567",  # empty body -> no Claude call
+          "To": "whatsapp:+14155238886"}
 
 
 @pytest.fixture

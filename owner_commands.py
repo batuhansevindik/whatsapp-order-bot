@@ -96,6 +96,7 @@ OWNER_TEXTS = {
     },
     "status_accepted": {"tr": "onaylanmış", "de": "angenommen", "en": "accepted"},
     "status_rejected": {"tr": "reddedilmiş", "de": "abgelehnt", "en": "rejected"},
+    "status_archived": {"tr": "arşivlenmiş", "de": "archiviert", "en": "archived"},
     "no_pending": {
         "tr": "Bekleyen sipariş yok.",
         "de": "Es gibt keine offenen Bestellungen.",

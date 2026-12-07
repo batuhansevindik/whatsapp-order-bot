@@ -8,7 +8,7 @@ import pytest
 import app
 import db
 import menu_lists as ml
-from conftest import send
+from conftest import RID, RESTAURANT_NUMBER, restaurant, send
 
 with open(os.path.join(os.path.dirname(__file__), "..", "menu.json"), encoding="utf-8") as fh:
     MENU = json.load(fh)
@@ -65,7 +65,8 @@ def test_content_sid_created_once_and_cached():
             return SimpleNamespace(status_code=201, json=lambda: {"sid": "HX123"}, text="")
 
     spec = ml.category_list(MENU, "de")
-    args = ("AC1", "tok", db.get_content_sid, db.save_content_sid)
+    args = ("AC1", "tok", lambda k: db.get_content_sid(RID, k),
+            lambda k, v: db.save_content_sid(RID, k, v))
     assert ml.content_sid(spec, "de", *args, http=Http) == "HX123"
     assert ml.content_sid(spec, "de", *args, http=Http) == "HX123"
     assert len(calls) == 1
@@ -79,7 +80,7 @@ def test_content_sid_failure_returns_none():
             return SimpleNamespace(status_code=400, json=lambda: {}, text="bad")
 
     spec = ml.category_list(MENU, "de")
-    assert ml.content_sid(spec, "de", "AC1", "tok", db.get_content_sid, db.save_content_sid, http=Http) is None
+    assert ml.content_sid(spec, "de", "AC1", "tok", lambda k: None, lambda k, v: None, http=Http) is None
 
 
 # --- webhook --------------------------------------------------------------------
@@ -90,15 +91,14 @@ def rest(monkeypatch):
     sent = []
     monkeypatch.setattr(app, "TWILIO_ACCOUNT_SID", "AC1")
     monkeypatch.setattr(app, "TWILIO_AUTH_TOKEN", "tok")
-    monkeypatch.setattr(app, "TWILIO_WHATSAPP_NUMBER", "whatsapp:+4900")
-    monkeypatch.setattr(app, "send_whatsapp", lambda to, **kw: sent.append(kw) or True)
+    monkeypatch.setattr(app, "send_whatsapp", lambda restaurant, to, **kw: sent.append(kw) or True)
     monkeypatch.setattr(app.menu_lists, "content_sid", lambda spec, lang, *a, **k: "HX" + spec["items"][0]["id"])
     return sent
 
 
 @pytest.fixture
-def pdf(monkeypatch):
-    monkeypatch.setattr(app, "MENU_PDF_URL", "https://bot.example.com/static/menu.pdf")
+def pdf():
+    db.update_restaurant(RID, pdf_url="https://bot.example.com/static/menu.pdf")
 
 
 def test_first_message_sends_pdf_and_categories(client, fake_claude, open_now, pdf, rest):
@@ -129,7 +129,6 @@ def test_pdf_again_after_finished_conversation(client, fake_claude, open_now, pd
 
 
 def test_no_pdf_configured_is_skipped(client, fake_claude, open_now, monkeypatch):
-    monkeypatch.setattr(app, "MENU_PDF_URL", "")
     monkeypatch.setattr(app, "PUBLIC_WEBHOOK_URL", "")
     fake_claude.queue(add_items=[{"id": 2, "quantity": 1}])
     r = send(client, "1 Tavuk Şiş")
@@ -137,12 +136,14 @@ def test_no_pdf_configured_is_skipped(client, fake_claude, open_now, monkeypatch
 
 
 def test_static_pdf_url_from_public_webhook(monkeypatch, tmp_path):
-    pdf_file = tmp_path / "menu.pdf"
-    pdf_file.write_bytes(b"%PDF-1.4")
-    monkeypatch.setattr(app, "MENU_PDF_URL", "")
-    monkeypatch.setattr(app, "STATIC_MENU_PDF", str(pdf_file))
+    (tmp_path / "test.pdf").write_bytes(b"%PDF-1.4")
+    monkeypatch.setattr(app, "STATIC_MENU_DIR", str(tmp_path))
     monkeypatch.setattr(app, "PUBLIC_WEBHOOK_URL", "https://bot.example.com/webhook")
-    assert app.menu_pdf_url() == "https://bot.example.com/static/menu.pdf"
+    assert app.menu_pdf_url(restaurant()) == "https://bot.example.com/static/menus/test.pdf"
+    # another restaurant never gets this restaurant's PDF
+    from conftest import add_restaurant
+    add_restaurant(slug="other", number="whatsapp:+4930111", owner="+4915199")
+    assert app.menu_pdf_url(restaurant("whatsapp:+4930111")) is None
 
 
 def test_without_twilio_lists_fall_back_to_text(client, fake_claude, open_now):
@@ -152,27 +153,27 @@ def test_without_twilio_lists_fall_back_to_text(client, fake_claude, open_now):
 
 
 def test_tap_category_sends_item_list_without_claude(client, fake_claude, open_now, rest):
-    client.post("/webhook", data={"Body": "Getränke", "ListId": "cat:icecek", "From": SENDER})
+    client.post("/webhook", data={"Body": "Getränke", "ListId": "cat:icecek", "From": SENDER, "To": RESTAURANT_NUMBER})
     assert fake_claude.calls == []
     assert rest[-1]["content_sid"] == "HXitem:6"
 
 
 def test_tap_item_adds_to_cart_without_claude(client, fake_claude, open_now):
-    r = client.post("/webhook", data={"Body": "Tavuk Şiş", "ListId": "item:2", "From": SENDER})
+    r = client.post("/webhook", data={"Body": "Tavuk Şiş", "ListId": "item:2", "From": SENDER, "To": RESTAURANT_NUMBER})
     assert fake_claude.calls == []
-    assert db.get_flow_state(SENDER)["cart"] == [{"id": 2, "qty": 1, "variant": None}]
+    assert db.get_flow_state(RID, SENDER)["cart"] == [{"id": 2, "qty": 1, "variant": None}]
     assert "Tavuk Şiş" in r.get_data(as_text=True)
     # free text keeps working afterwards
     fake_claude.queue(add_items=[{"id": 6, "quantity": 2}])
     send(client, "und 2 Ayran")
-    assert len(db.get_flow_state(SENDER)["cart"]) == 2
+    assert len(db.get_flow_state(RID, SENDER)["cart"]) == 2
 
 
 def test_typed_title_counts_as_tap(client, fake_claude, open_now):
     send(client, "Tatlılar")
     assert fake_claude.calls == []
     send(client, "Künefe")
-    assert db.get_flow_state(SENDER)["cart"][0]["id"] == 5
+    assert db.get_flow_state(RID, SENDER)["cart"][0]["id"] == 5
 
 
 def test_failed_list_send_falls_back_to_text(client, fake_claude, open_now, rest, monkeypatch):
@@ -193,12 +194,12 @@ def test_discounted_order_is_stored_with_discount(client, fake_claude, open_now,
     assert "Döner-Menü" in summary
     fake_claude.queue(answer="yes")
     sent = []
-    monkeypatch.setattr(app, "send_whatsapp", lambda to, **kw: sent.append(kw) or True)
-    monkeypatch.setattr(app, "OWNER_WHATSAPP_NUMBER", "whatsapp:+4911")
+    monkeypatch.setattr(app, "send_whatsapp", lambda restaurant, to, **kw: sent.append(kw) or True)
+    db.update_restaurant(RID, owner_lang="en")
     send(client, "ja")
     with db.connect() as conn:
-        order_id = conn.execute("SELECT id FROM orders").fetchone()["id"]
-    order = db.get_order(order_id)
+        order_no = conn.execute("SELECT order_no FROM orders").fetchone()["order_no"]
+    order = db.get_order(RID, order_no)
     assert order["total"] == 15.0 and order["subtotal"] == 17.5 and order["discount_total"] == 2.5
     assert order["discounts"][0]["campaign"] == "doner_menu"
     assert "-€2.50" in sent[0]["body"] and "€15.00" in sent[0]["body"]

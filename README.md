@@ -41,6 +41,8 @@ A full order placed in German — the bot auto-detects the language and replies 
 - The restaurant accepts or rejects each order from WhatsApp (`kabul 12 30` /
   `red 12`); the customer then gets the estimated delivery time or a cancellation.
 - Supports a "cancel" command at any point to reset the current order.
+- Serves many restaurants from one deployment. Each restaurant has its own
+  WhatsApp number, menu, hours, owner and order numbers; see "Restaurants".
 - Keeps per-customer conversation history in SQLite (last 10 messages), so
   orders can be built across several messages and survive a server restart.
   A conversation idle for more than 2 hours starts fresh.
@@ -53,6 +55,8 @@ Customer (WhatsApp)
       ▼
 Twilio  ──────────────►  Flask  (/webhook)
                             │
+                 0) restaurant from the `To` number, then the Twilio signature
+                    check with that restaurant's (sub)account token
                  1) security pre-filter (prompt-injection patterns)
                  2) "cancel" command check
                  3) working-hours check
@@ -79,7 +83,7 @@ CART → VARIANT → ADDRESS → DRINK → NOTE → CONFIRM → DONE
 | Stage | Bot asks | Leaves when |
 |---|---|---|
 | CART | "What would you like? … say 'that's all'" | customer signals checkout and the minimum order is met |
-| VARIANT | e.g. "Rindfleisch / Hähnchenfleisch?" | a variant that exists in `menu.json` is chosen |
+| VARIANT | e.g. "Rindfleisch / Hähnchenfleisch?" | a variant that exists in the menu is chosen |
 | ADDRESS | delivery address | an address is given |
 | DRINK | one-time drink offer (skipped if a drink is in the cart) | "no" or a drink is added |
 | NOTE | one-time "any note?" | a note or "no" |
@@ -91,11 +95,83 @@ menu and the question the bot is currently waiting on, not the whole chat.
 The state (cart, stage, flags) is stored as `flow_state` in SQLite.
 Customer-facing texts are fixed templates in German, Turkish and English.
 
+## Restaurants (multi-tenant)
+
+One running bot serves many restaurants. The number a customer writes to
+(Twilio's `To`) decides the restaurant; an unknown or retired number gets a
+403 (the same answer as a bad signature) and nothing is stored. A paused
+restaurant (`admin.py set --slug x active=0`) answers customers with a fixed
+"not taking orders" text, while its owner can still decide open orders. Each
+Twilio `MessageSid` is handled once, so a retried webhook or a double "ja"
+never creates two orders.
+
+| Data | Per restaurant |
+|---|---|
+| `restaurants` | name, owner number and language, time zone, currency, minimum order, opening hours, PDF link, owner template SID, optional Twilio subaccount |
+| `restaurant_senders` | the WhatsApp number(s) routed to it; a number can be moved or retired |
+| `menus` | versioned menu documents (same shape as `menu.json`), one active |
+| `conversations` | keyed by (restaurant, customer): the same person can order at two restaurants |
+| `orders` | own order numbers `#1, #2, …` per restaurant; the internal id is never shown |
+| `content_templates` | cached list-message SIDs (they belong to one Twilio account) |
+| `usage_events` | Claude calls (tokens) and outbound messages, for billing |
+
+Isolation is enforced in one place: all SQL is in `db.py`, and every function
+that touches tenant data takes `restaurant_id` as its first, required argument
+(`tests/test_tenancy.py` checks this and the "A cannot see B" cases). The
+owner's number is an owner only at their own restaurant; elsewhere it is a
+normal customer. An owner of two restaurants answers each from that
+restaurant's chat. Restaurant settings never fall back to environment
+variables or to another restaurant.
+
+**Twilio/Meta:** each restaurant's number needs its own WhatsApp Business
+Account (WABA), and Twilio does not allow several WABAs in one Twilio
+account. Create one Twilio **subaccount per restaurant** (Tech Provider
+flow) and store its SID and auth token with `admin.py set-twilio`. Webhook
+signatures are then checked with that subaccount's token, and messages go out
+with it. In the sandbox all restaurants would share one number, so test one
+restaurant at a time there.
+
+**If the menu changes mid-order** (new menu imported while a customer is
+ordering), removed products leave the cart, and a customer already looking at
+the summary sees the new one before they can confirm.
+
+**Database:** SQLite (WAL) on one server is enough for the first ~20
+restaurants; keep `data/` on a local disk (not a network share) and back it up
+daily (`sqlite3 data/bot.db ".backup backup.db"` or Litestream). Move to
+Postgres when a second app server or the owner panel arrives: only `db.py`
+changes. A database from the single-restaurant version is kept on start
+(`orders` → `legacy_orders`) and copied into a restaurant with
+`admin.py import-legacy-orders` (before the restaurant takes new orders; old
+undecided orders become `archived`, not pending).
+
+### Admin CLI
+
+```bash
+python admin.py add-restaurant --slug lezzet-bochum --sender +4923412345 \
+    --owner-phone +4915112345678 --owner-lang tr --menu menu.json
+python admin.py import-menu --slug lezzet-bochum --menu menu.json     # new menu version
+python admin.py set --slug lezzet-bochum min_order=15 open_time=11:00 close_time=23:00 \
+    owner_template_sid=HX... pdf_url=https://example.com/menu.pdf
+python admin.py set-twilio --slug lezzet-bochum --account-sid AC...  # asks for the token
+python admin.py add-sender --slug lezzet-bochum --sender +4923499999
+python admin.py remove-sender --sender +4923412345
+python admin.py list
+python admin.py usage --slug lezzet-bochum --month 2026-12
+```
+
+`add-restaurant` takes name, currency, minimum order, time zone and hours from
+the menu file once; after that the database is the source of truth
+(`admin.py set`). Menus are checked on import (ids, prices, names,
+categories, campaign rules) and rejected with a list of problems.
+
+The usage report is our own count. Twilio's usage records per subaccount stay
+authoritative for message fees.
+
 ## Menu as list messages
 
 When a new conversation starts, the bot greets the customer (with the menu PDF,
 if configured) and sends a list message with the categories from
-`menu.json` → `categories`. Tapping a category sends a second list with its
+the menu's `categories`. Tapping a category sends a second list with its
 products (name, price, variants). Tapping a product adds one to the cart
 without calling Claude; the usual flow (variant, address, …) continues.
 
@@ -121,11 +197,12 @@ sent again together with the category list.
 
 Twilio downloads the file itself, so it needs a **public https URL**. Two ways:
 
-1. **Served by the bot (simplest):** put the file at `static/menu.pdf`. Flask
-   serves it at `https://<your-domain>/static/menu.pdf`, and the bot builds that
-   URL from `PUBLIC_WEBHOOK_URL`. Nothing else to set.
+1. **Served by the bot (simplest):** put the file at `static/menus/<slug>.pdf`
+   (e.g. `static/menus/lezzet-bochum.pdf`). Flask serves it, and the bot builds
+   the URL from `PUBLIC_WEBHOOK_URL`. Nothing else to set.
 2. **Hosted elsewhere:** upload it anywhere that gives a direct public link
-   (your website, an S3/R2 bucket, Twilio Assets) and set `MENU_PDF_URL` to it.
+   (your website, an S3/R2 bucket, Twilio Assets) and set it with
+   `admin.py set --slug <slug> pdf_url=https://...`.
    The link must return the PDF itself, not a preview page (a normal Google
    Drive share link does not work).
 
@@ -134,7 +211,7 @@ greeting is sent without a PDF.
 
 ## Campaigns
 
-Discounts are rules in `menu.json` → `campaigns`, applied by `campaigns.py`.
+Discounts are rules in the menu's `campaigns`, applied by `campaigns.py`.
 Claude never sees or calculates them, so a customer can't talk a price down.
 The summary shows each discount as its own line, the minimum order is checked
 against the subtotal before discounts, and the order is stored with
@@ -158,7 +235,7 @@ against the subtotal before discounts, and the order is stored with
 Every rule can also have `days` (`mon` … `sun`, restaurant time zone),
 `valid_from` / `valid_until` (`YYYY-MM-DD`, inclusive) and `active: false`.
 Rules apply in file order. Mistakes (unknown item id, bundle price not below
-the regular price, …) are logged at startup. If a discount changes between the
+the regular price, …) stop the menu import. If a discount changes between the
 summary and the customer's "yes" (e.g. a Monday discount at midnight), the bot
 shows the new summary and asks again.
 
@@ -187,9 +264,10 @@ decides.** This is enforced in three layers:
 ## Owner notifications and accept / reject
 
 Every confirmed order is stored with status `new` and triggers a WhatsApp
-message to the restaurant owner (`OWNER_WHATSAPP_NUMBER`) with the order
-number, items, address, note, total and the customer's number, in the owner's
-language (`OWNER_LANG`: `en`, `de` or `tr`).
+message from the restaurant's own number to its owner (`owner_phone`) with the
+order number, items, address, note, total and the customer's number, in the
+owner's language (`owner_lang`: `en`, `de` or `tr`). Order numbers count per
+restaurant.
 
 The owner answers from WhatsApp:
 
@@ -204,10 +282,11 @@ The owner answers from WhatsApp:
 The first number is always the order number, the second the minutes, so
 `kabul 30` means order #30. An order can be decided only once, so a double
 reply never messages the customer twice. If the customer cannot be reached,
-the bot tells the owner to call them. Messages from the owner's number never
-enter the order flow, so **use a different phone to test ordering**.
-Status and ETA are stored in `orders.status`, `orders.eta_minutes` and
-`orders.status_updated_at` (existing databases get these columns on start).
+the bot tells the owner to call them. An owner can only decide orders of the
+restaurant whose chat they write in. Messages from the owner's number to their
+own restaurant never enter the order flow, so **use a different phone to test
+ordering**. Status and ETA are stored in `orders.status`, `orders.eta_minutes`
+and `orders.status_updated_at`.
 
 ### Why a WhatsApp template is needed (24-hour window)
 
@@ -217,8 +296,8 @@ write to the bot every day, so a plain notification would silently fail.
 Outside that window only a message template approved by Meta gets through.
 (Customer replies are fine: a customer has just written to the bot.)
 
-The bot therefore sends the owner notification as a template when
-`OWNER_ORDER_TEMPLATE_SID` is set, and falls back to the free-form summary if
+The bot therefore sends the owner notification as a template when the
+restaurant's `owner_template_sid` is set, and falls back to the free-form summary if
 the template send fails or no template is configured (enough for the sandbox).
 Once the owner answers, a new 24-hour window opens for that conversation.
 
@@ -247,7 +326,9 @@ Once the owner answers, a new 24-hour window opens for that conversation.
    shortens long values, because WhatsApp rejects variables with line breaks.
 4. Submit for WhatsApp approval with category **Utility**. Approval usually
    takes minutes to a day.
-5. Copy the template's **Content SID** (`HX...`) into `OWNER_ORDER_TEMPLATE_SID`.
+5. Copy the template's **Content SID** (`HX...`) into the restaurant:
+   `python admin.py set --slug <slug> owner_template_sid=HX...`. Templates are
+   approved per WABA, so every restaurant needs its own.
 
 Each template message is charged by Meta/Twilio as a utility message.
 
@@ -272,19 +353,25 @@ Fill in `.env`:
 
 | Variable | Where to get it |
 |---|---|
-| `TWILIO_ACCOUNT_SID` | Twilio Console → Account Info → Account SID |
-| `TWILIO_AUTH_TOKEN` | Twilio Console → Account Info → Auth Token |
-| `TWILIO_WHATSAPP_NUMBER` | Sandbox number, format `whatsapp:+14155238886` |
+| `TWILIO_ACCOUNT_SID` | Twilio Console → Account Info → Account SID (main account) |
+| `TWILIO_AUTH_TOKEN` | Twilio Console → Account Info → Auth Token (main account) |
 | `ANTHROPIC_API_KEY` | Anthropic Console → Settings → API Keys |
-| `OWNER_WHATSAPP_NUMBER` | Number that receives order notifications, format `whatsapp:+90XXXXXXXXXX` |
-| `OWNER_LANG` | Owner notification language: `en`, `de`, or `tr` (default `en`) |
-| `OWNER_ORDER_TEMPLATE_SID` | Content SID (`HX...`) of the approved owner template; see "Why a WhatsApp template is needed". Empty = free-form only |
-| `RESTAURANT_TZ` | Time zone for opening hours, e.g. `Europe/Berlin`. Default: `timezone` in `menu.json`, else `Europe/Berlin` |
+| `DB_PATH` | SQLite file, default `data/bot.db` |
 | `PUBLIC_WEBHOOK_URL` | Exact webhook URL entered in Twilio, e.g. `https://xxxx.ngrok-free.app/webhook`. Needed for signature validation behind ngrok or a reverse proxy |
-| `MENU_PDF_URL` | Public https link to the menu PDF; see "Menu PDF in the first message". Empty = `static/menu.pdf` if present, else no PDF |
 | `TWILIO_SIGNATURE_CHECK` | `on` (default) rejects requests without a valid `X-Twilio-Signature` with 403. Set `off` only for local testing |
 
 `.env` is git-ignored; real credentials never enter the repository.
+Restaurant settings (number, owner, hours, template SID, PDF) are not
+environment variables: add the restaurant with the admin CLI (next step).
+
+### 2b. Add your restaurant
+
+```bash
+python admin.py add-restaurant --slug test --sender +14155238886 \
+    --owner-phone +49XXXXXXXXXX --owner-lang tr --menu menu.json
+```
+
+In the sandbox, `--sender` is the sandbox number.
 
 ### 3. Join the Twilio WhatsApp Sandbox
 
@@ -353,15 +440,13 @@ uses its own temporary database.
 
 ## Notes and known limitations
 
-- Conversations and orders are stored in SQLite at `data/bot.db` (created
-  automatically; override with `DB_PATH`). Tables: `conversations`,
-  `orders`, `order_items`. Unit prices in `order_items` are copied from the
+- Restaurants, menus, conversations and orders are stored in SQLite at
+  `data/bot.db` (created automatically; override with `DB_PATH`). Unit prices in `order_items` are copied from the
   menu at order time. Inspect with `sqlite3 data/bot.db "SELECT * FROM orders"`.
 - At most 20 units per order line are accepted.
-- The current architecture assumes **one restaurant per running instance**.
-  Supporting several restaurants from one codebase (multi-tenant) means
-  resolving the business from the incoming Twilio number and keying
-  conversation/menu data by business — not yet implemented.
+- Logs never contain customer phone numbers, only a short hash.
+- Not built yet: owner panel (the admin CLI replaces it for now), per-customer
+  data deletion, a queue/worker for long Twilio calls.
 - All external calls (Twilio, Anthropic) are wrapped in error handling; a
   failure returns a polite message to the customer rather than crashing
   the server.

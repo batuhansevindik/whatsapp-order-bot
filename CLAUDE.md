@@ -11,13 +11,15 @@ Uber Eats. Current target: an MVP that one real restaurant can use daily.
 ## Stack and layout
 
 - Python, Flask, Twilio (WhatsApp), Anthropic SDK, SQLite.
-- `app.py` — Flask `/webhook`: signature check, pre-filter, cancel, hours,
-  calls Claude, runs the flow, saves the order, notifies the owner.
+- `app.py` — Flask `/webhook`: restaurant from `To`, signature check, pre-filter,
+  cancel, hours, calls Claude, runs the flow, saves the order, notifies the owner.
+- `tenants.py` — the `Restaurant` object built per request (settings + active menu).
+- `admin.py` — CLI: add restaurant, numbers, menu import, settings, usage.
 - `order_flow.py` — the order state machine
   (`CART → VARIANT → ADDRESS → DRINK → NOTE → CONFIRM → DONE`). No Flask/Twilio/DB imports.
 - `owner_commands.py` — owner replies (`kabul 12 30`, `red 12`).
-- `db.py` — SQLite (`conversations.flow_state`, `orders`, `order_items`). Path: `DB_PATH`, default `data/bot.db`.
-- `menu.json` — restaurant, currency, minimum order, timezone, hours, items, variants.
+- `db.py` — all SQL (SQLite): restaurants, senders, menus, conversations, orders, usage. Path: `DB_PATH`, default `data/bot.db`.
+- `menu.json` — sample menu; imported into the DB with `admin.py`, not read at runtime.
 - `tests/` — pytest. Claude is a fake client (`tests/conftest.py`), no keys needed.
 
 ## Commands
@@ -44,11 +46,13 @@ python app.py                # local server on :5000 (needs .env)
 5. **Security on the webhook.** Keep the `X-Twilio-Signature` check on
    (`TWILIO_SIGNATURE_CHECK=off` only in tests/local). Keep the injection
    pre-filter before any model call.
-6. **Germany defaults.** Time zone `Europe/Berlin` (`RESTAURANT_TZ` / `menu.json`),
+6. **Germany defaults.** Time zone `Europe/Berlin` (per restaurant),
    currency EUR, store money as numbers and format only for display.
-7. **Multi-tenant is coming.** Today there is one restaurant per deployment.
-   Do not add new global single-restaurant assumptions; new tables and
-   functions should be easy to key by `restaurant_id` later.
+7. **Multi-tenant.** One deployment serves many restaurants, resolved from the
+   Twilio `To` number. Every `db.py` function that touches tenant data takes
+   `restaurant_id` as its first, required argument; no SQL outside `db.py`;
+   no restaurant setting in env vars or module globals. Add an isolation test
+   in `tests/test_tenancy.py` for every new table or query.
 8. **Personal data (DSGVO).** Phone numbers and addresses are personal data.
    Do not log them beyond what the order needs, never commit `.env` or `data/`.
 9. **Cost awareness.** Every outgoing WhatsApp message outside the free tier
