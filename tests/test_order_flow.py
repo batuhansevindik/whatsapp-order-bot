@@ -44,7 +44,7 @@ def test_happy_path_full_order():
     r = run(s, ex(answer="yes"))
     assert s.stage == f.DONE
     order = f.order_for_storage(MENU, s)
-    assert order["total"] == 180.0 and order["customer_note"] == "soğansız"
+    assert order["total"] == 12.5 and order["customer_note"] == "soğansız"
 
 
 def test_drink_question_skipped_when_cart_has_drink():
@@ -59,7 +59,7 @@ def test_drink_added_at_upsell_counts_as_answer():
     run(s, ex(add_items=[{"id": 2, "quantity": 1}], wants_checkout=True), ex(address="X 1"))
     run(s, ex(add_items=[{"id": 9, "quantity": 2}], answer="yes"))
     assert s.stage == f.NOTE
-    assert f.cart_total(MENU, s) == 180 + 70
+    assert f.cart_total(MENU, s) == 12.5 + 6.0
 
 
 def test_variant_is_asked_and_validated_against_menu():
@@ -84,7 +84,7 @@ def test_variant_given_upfront_skips_question():
 def test_minimum_order_blocks_checkout():
     s = f.Session()
     r = run(s, ex(add_items=[{"id": 6, "quantity": 1}], wants_checkout=True))
-    assert s.stage == f.CART and "100.00" in r
+    assert s.stage == f.CART and "12,00 €" in r
     run(s, ex(add_items=[{"id": 2, "quantity": 1}]))
     assert s.stage == f.ADDRESS  # checkout intent remembered
 
@@ -107,7 +107,7 @@ def test_confirm_no_goes_back_and_reconfirms():
     run(s, ex(add_items=[{"id": 5, "quantity": 1}], wants_checkout=True))
     assert s.stage == f.CONFIRM  # address, drink, note already answered
     run(s, ex(answer="yes"))
-    assert s.stage == f.DONE and f.cart_total(MENU, s) == 290
+    assert s.stage == f.DONE and f.cart_total(MENU, s) == 19.0
 
 
 def test_confirm_requires_explicit_yes():

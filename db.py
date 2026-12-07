@@ -36,7 +36,9 @@ CREATE TABLE IF NOT EXISTS orders (
     total             REAL NOT NULL,
     currency          TEXT NOT NULL,
     customer_lang     TEXT NOT NULL,
-    status            TEXT NOT NULL DEFAULT 'new'
+    status            TEXT NOT NULL DEFAULT 'new',  -- new | accepted | rejected
+    eta_minutes       INTEGER,          -- set by the owner when accepting
+    status_updated_at TEXT              -- ISO-8601, UTC
 );
 
 CREATE TABLE IF NOT EXISTS order_items (
@@ -82,6 +84,22 @@ def init_db(path: str = None) -> None:
     with connect() as conn:
         conn.execute("PRAGMA journal_mode = WAL")
         conn.executescript(SCHEMA)
+        _migrate(conn)
+
+
+# Columns added after the first release. CREATE TABLE IF NOT EXISTS does not
+# touch an existing table, so older databases get them via ALTER TABLE.
+_ADDED_ORDER_COLUMNS = {
+    "eta_minutes": "INTEGER",
+    "status_updated_at": "TEXT",
+}
+
+
+def _migrate(conn) -> None:
+    existing = {row["name"] for row in conn.execute("PRAGMA table_info(orders)")}
+    for column, sql_type in _ADDED_ORDER_COLUMNS.items():
+        if column not in existing:
+            conn.execute(f"ALTER TABLE orders ADD COLUMN {column} {sql_type}")
 
 
 # ---------------------------------------------------------------------------
@@ -196,3 +214,39 @@ def get_order(order_id: int) -> dict:
             )
         ]
         return order
+
+
+# ---------------------------------------------------------------------------
+# Order status (owner accept / reject)
+# ---------------------------------------------------------------------------
+
+ORDER_NEW = "new"
+ORDER_ACCEPTED = "accepted"
+ORDER_REJECTED = "rejected"
+
+
+def set_order_status(order_id: int, status: str, eta_minutes: int = None) -> bool:
+    """
+    Move a still-new order to accepted/rejected. Returns False if the order does
+    not exist or was already decided, so a double reply from the owner can never
+    notify the customer twice.
+    """
+    if status not in (ORDER_ACCEPTED, ORDER_REJECTED):
+        raise ValueError(f"Unknown order status: {status}")
+    with connect() as conn:
+        cur = conn.execute(
+            """
+            UPDATE orders SET status = ?, eta_minutes = ?, status_updated_at = ?
+            WHERE id = ? AND status = ?
+            """,
+            (status, eta_minutes, _now().isoformat(timespec="seconds"), order_id, ORDER_NEW),
+        )
+        return cur.rowcount == 1
+
+
+def pending_order_ids() -> list:
+    """Ids of orders the owner has not accepted or rejected yet, oldest first."""
+    with connect() as conn:
+        return [row["id"] for row in conn.execute(
+            "SELECT id FROM orders WHERE status = ? ORDER BY id", (ORDER_NEW,)
+        )]

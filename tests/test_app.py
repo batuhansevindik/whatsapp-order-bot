@@ -38,9 +38,9 @@ def _order(qty, total):
 
 
 def test_quantity_cap():
-    ok, _, _ = app.validate_order(_order(20, 3000.0))
+    ok, _, _ = app.validate_order(_order(20, 150.0))
     assert ok
-    ok, _, err = app.validate_order(_order(1000, 150000.0))
+    ok, _, err = app.validate_order(_order(1000, 7500.0))
     assert not ok and err == "Invalid quantity."
 
 
@@ -65,24 +65,25 @@ def place_order(client, fake):
 
 def test_full_flow_saves_only_after_confirmation(client, fake_claude, open_now):
     summary = place_order(client, fake_claude)
-    assert "Döner (Rindfleisch)" in summary and "300.00" in summary and "ja/nein" in summary
+    assert "Döner (Rindfleisch)" in summary and "15,00 €" in summary and "ja/nein" in summary
     with db.connect() as conn:
         assert conn.execute("SELECT COUNT(*) FROM orders").fetchone()[0] == 0
 
     fake_claude.queue(answer="yes")
     done = send(client, "ja")
-    assert "300.00" in done
+    assert "15,00 €" in done
 
     with db.connect() as conn:
         row = conn.execute("SELECT id FROM orders").fetchone()
     order = db.get_order(row["id"])
     assert order["phone"] == SENDER
-    assert order["total"] == 300.0
+    assert order["total"] == 15.0
     assert order["customer_note"] == "ohne Zwiebeln"
     assert order["delivery_address"] == "Hauptstr. 1, Bochum"
     assert order["customer_lang"] == "de"
+    assert order["currency"] == "EUR" and order["status"] == "new"
     assert order["items"][0]["name"] == "Döner (Rindfleisch)"  # built from the menu
-    assert order["items"][0]["unit_price"] == 150.0
+    assert order["items"][0]["unit_price"] == 7.5
     # Finished orders reset the conversation and flow state.
     assert db.get_flow_state(SENDER) is None
     assert db.get_history(SENDER) == []

@@ -29,6 +29,11 @@ A full order placed in German — the bot auto-detects the language and replies 
 - Suggests a drink once per order if none was included (lightweight upsell).
 - Displays the menu on request ("menü" / "Speisekarte" / "menu").
 - Enforces a configurable minimum order value and restaurant working hours.
+  Hours are checked in the restaurant's time zone (`Europe/Berlin` by default),
+  not the server's, and may cross midnight (e.g. `17:00`–`02:00`).
+- Prices are in euro. Customers see `7,50 €` (German/Turkish) or `€7.50` (English).
+- The restaurant accepts or rejects each order from WhatsApp (`kabul 12 30` /
+  `red 12`); the customer then gets the estimated delivery time or a cancellation.
 - Supports a "cancel" command at any point to reset the current order.
 - Keeps per-customer conversation history in SQLite (last 10 messages), so
   orders can be built across several messages and survive a server restart.
@@ -48,7 +53,10 @@ Twilio  ──────────────►  Flask  (/webhook)
                  4) Claude interprets the message (forced tool use → structured fields)
                  5) order_flow.py state machine updates the cart, picks the next question
                  6) customer said "yes" to the summary? → re-validate prices in code
-                 7) save to SQLite + notify restaurant owner
+                 7) save to SQLite (status "new") + notify restaurant owner
+                            │
+   owner replies "kabul 12 30" ──► status "accepted", ETA sent to customer
+   owner replies "red 12"      ──► status "rejected", customer informed
                             │
                             ▼
                   next question / confirmation back to customer
@@ -95,9 +103,72 @@ decides.** This is enforced in three layers:
    in code from menu prices. The order is only saved after the customer
    explicitly confirms the summary.
 
-## Owner notifications
+## Owner notifications and accept / reject
 
-Every confirmed order triggers a WhatsApp message to the restaurant owner, including the items, delivery address, total, customer note (if any), and the language the customer ordered in — useful context if the owner needs to call the customer back. The notification is sent in the owner's own language, configured via OWNER_LANG (English, German, or Turkish).
+Every confirmed order is stored with status `new` and triggers a WhatsApp
+message to the restaurant owner (`OWNER_WHATSAPP_NUMBER`) with the order
+number, items, address, note, total and the customer's number, in the owner's
+language (`OWNER_LANG`: `en`, `de` or `tr`).
+
+The owner answers from WhatsApp:
+
+| Owner writes | Effect |
+|---|---|
+| `kabul 12 30` / `annehmen 12 30` / `accept 12 30` | Order #12 → `accepted`, ETA 30 min. Customer: "accepted, about 30 minutes". |
+| `kabul 12` | Accepted without an ETA ("accepted and being prepared"). |
+| `kabul` | Accepts the only open order; if several are open, the bot lists them and asks for the number. |
+| `red 12` / `ablehnen 12` / `reject 12` | Order #12 → `rejected`. Customer gets a polite cancellation. |
+| anything else | The bot replies with the command help. |
+
+The first number is always the order number, the second the minutes, so
+`kabul 30` means order #30. An order can be decided only once, so a double
+reply never messages the customer twice. If the customer cannot be reached,
+the bot tells the owner to call them. Messages from the owner's number never
+enter the order flow, so **use a different phone to test ordering**.
+Status and ETA are stored in `orders.status`, `orders.eta_minutes` and
+`orders.status_updated_at` (existing databases get these columns on start).
+
+### Why a WhatsApp template is needed (24-hour window)
+
+WhatsApp only delivers free-form messages to someone who wrote to the
+business number in the last 24 hours. A restaurant owner usually does not
+write to the bot every day, so a plain notification would silently fail.
+Outside that window only a message template approved by Meta gets through.
+(Customer replies are fine: a customer has just written to the bot.)
+
+The bot therefore sends the owner notification as a template when
+`OWNER_ORDER_TEMPLATE_SID` is set, and falls back to the free-form summary if
+the template send fails or no template is configured (enough for the sandbox).
+Once the owner answers, a new 24-hour window opens for that conversation.
+
+**Setup in Twilio (once, with a real WhatsApp sender, not the sandbox):**
+
+1. Twilio Console → **Messaging → Content Template Builder → Create new**.
+2. Name e.g. `new_order_owner`, language = the owner's language, type **Text**.
+3. Body, with exactly these six variables, each used once (example in Turkish):
+
+   ```
+   Yeni sipariş #{{1}}: {{2}}. Toplam: {{3}}. Adres: {{4}}. Not: {{5}}. Müşteri: {{6}}. Onaylamak için "kabul <no> <dakika>", reddetmek için "red <no>" yazın.
+   ```
+
+   English: `New order #{{1}}: {{2}}. Total: {{3}}. Address: {{4}}. Note: {{5}}. Customer: {{6}}. Reply "accept <no> <minutes>" or "reject <no>".`
+
+   | Variable | Content |
+   |---|---|
+   | `{{1}}` | order number |
+   | `{{2}}` | items, e.g. `2x Döner (Rindfleisch); 1x Ayran` |
+   | `{{3}}` | total, e.g. `17,50 €` |
+   | `{{4}}` | delivery address |
+   | `{{5}}` | customer note (`-` if none) |
+   | `{{6}}` | customer phone number |
+
+   Give sample values for each variable. The bot flattens newlines and
+   shortens long values, because WhatsApp rejects variables with line breaks.
+4. Submit for WhatsApp approval with category **Utility**. Approval usually
+   takes minutes to a day.
+5. Copy the template's **Content SID** (`HX...`) into `OWNER_ORDER_TEMPLATE_SID`.
+
+Each template message is charged by Meta/Twilio as a utility message.
 
 ## Setup
 
@@ -126,6 +197,8 @@ Fill in `.env`:
 | `ANTHROPIC_API_KEY` | Anthropic Console → Settings → API Keys |
 | `OWNER_WHATSAPP_NUMBER` | Number that receives order notifications, format `whatsapp:+90XXXXXXXXXX` |
 | `OWNER_LANG` | Owner notification language: `en`, `de`, or `tr` (default `en`) |
+| `OWNER_ORDER_TEMPLATE_SID` | Content SID (`HX...`) of the approved owner template; see "Why a WhatsApp template is needed". Empty = free-form only |
+| `RESTAURANT_TZ` | Time zone for opening hours, e.g. `Europe/Berlin`. Default: `timezone` in `menu.json`, else `Europe/Berlin` |
 | `PUBLIC_WEBHOOK_URL` | Exact webhook URL entered in Twilio, e.g. `https://xxxx.ngrok-free.app/webhook`. Needed for signature validation behind ngrok or a reverse proxy |
 | `TWILIO_SIGNATURE_CHECK` | `on` (default) rejects requests without a valid `X-Twilio-Signature` with 403. Set `off` only for local testing |
 
@@ -184,7 +257,9 @@ uses its own temporary database.
 | Drink upsell | order without a drink, before final confirmation | Bot offers a drink once |
 | Customer note | "ohne Zwiebeln" when asked | Note forwarded to owner, doesn't affect price |
 | Below minimum order | single low-value item | Order rejected with a minimum-order message |
-| Outside working hours | any message outside configured hours | Closed-hours message, Claude not called |
+| Outside working hours | any message outside configured hours (Berlin time) | Closed-hours message, Claude not called |
+| Owner accepts | owner phone: "kabul 12 30" | Customer: order #12 accepted, about 30 minutes |
+| Owner rejects | owner phone: "red 12" | Customer: order #12 cannot be accepted |
 | "cancel" command | "iptal" / "stornieren" / "cancel" at any point | Cart reset, confirmed to customer |
 | Mid-conversation language switch | German message, then a Turkish one | Bot switches language to match the latest message |
 | Unclear order | "bana bir şeyler getir" | Clarifying question returned |

@@ -11,6 +11,7 @@ import re
 import json
 import logging
 from datetime import datetime, timedelta
+from zoneinfo import ZoneInfo
 
 from dotenv import load_dotenv
 from flask import Flask, abort, request
@@ -21,6 +22,7 @@ import anthropic
 
 import db
 import order_flow
+import owner_commands
 
 # ---------------------------------------------------------------------------
 # Setup
@@ -39,6 +41,10 @@ TWILIO_AUTH_TOKEN = os.environ.get("TWILIO_AUTH_TOKEN")
 TWILIO_WHATSAPP_NUMBER = os.environ.get("TWILIO_WHATSAPP_NUMBER")
 ANTHROPIC_API_KEY = os.environ.get("ANTHROPIC_API_KEY")
 OWNER_WHATSAPP_NUMBER = os.environ.get("OWNER_WHATSAPP_NUMBER")
+# Twilio Content template (HX...) for the new-order notification to the owner.
+# WhatsApp only delivers free-form messages within 24 hours of the recipient's
+# last message; outside that window only an approved template gets through.
+OWNER_ORDER_TEMPLATE_SID = os.environ.get("OWNER_ORDER_TEMPLATE_SID", "").strip()
 
 # Webhook security: every request to /webhook must carry a valid
 # X-Twilio-Signature. Set TWILIO_SIGNATURE_CHECK=off ONLY for local tests.
@@ -60,6 +66,11 @@ app = Flask(__name__)
 # Load the menu file once.
 with open(MENU_PATH, "r", encoding="utf-8") as f:
     MENU = json.load(f)
+
+# Opening hours are always checked in the restaurant's own time zone, never the
+# server's (a server in a data centre often runs on UTC).
+RESTAURANT_TZ = ZoneInfo(os.environ.get("RESTAURANT_TZ") or MENU.get("timezone") or "Europe/Berlin")
+CURRENCY = MENU.get("currency", order_flow.DEFAULT_CURRENCY)
 
 # id -> product lookup table (for validation and price calculation).
 MENU_BY_ID = {int(item["id"]): item for item in MENU["items"]}
@@ -267,22 +278,30 @@ def detect_sender_language(sender: str, incoming: str) -> str:
 
 def is_within_working_hours(now: datetime = None) -> bool:
     """
-    Return whether the current local time falls within the menu's working_hours range.
-    Simple open < now < close logic; ranges crossing midnight are not supported.
+    Return whether it is currently within the menu's working_hours, in the
+    restaurant's time zone (RESTAURANT_TZ, default Europe/Berlin).
+    Open from `open` (inclusive) until `close` (exclusive). If close is earlier
+    than open (e.g. 17:00-02:00), the range crosses midnight.
     If working_hours is not defined, always returns True (no restriction).
 
-    The now parameter can be passed for testing; if omitted, datetime.now() is used.
+    `now` can be passed for testing: an aware datetime is converted to the
+    restaurant's zone, a naive one is taken as restaurant-local time.
     """
     working_hours = MENU.get("working_hours")
     if not working_hours:
         return True
 
     if now is None:
-        now = datetime.now()
+        now = datetime.now(RESTAURANT_TZ)
+    elif now.tzinfo is not None:
+        now = now.astimezone(RESTAURANT_TZ)
 
     open_t = datetime.strptime(working_hours["open"], "%H:%M").time()
     close_t = datetime.strptime(working_hours["close"], "%H:%M").time()
-    return open_t < now.time() < close_t
+    t = now.time()
+    if open_t <= close_t:
+        return open_t <= t < close_t
+    return t >= open_t or t < close_t
 
 
 # ---------------------------------------------------------------------------
@@ -386,7 +405,7 @@ def save_order(sender: str, order: dict, total: float, lang: str) -> int:
         delivery_address=order.get("delivery_address", ""),
         customer_note=order.get("customer_note", ""),
         total=total,
-        currency=MENU.get("currency", "TL"),
+        currency=CURRENCY,
         customer_lang=lang,
     )
 
@@ -395,18 +414,54 @@ def save_order(sender: str, order: dict, total: float, lang: str) -> int:
 # 7) Owner notification
 # ---------------------------------------------------------------------------
 
-def notify_owner(sender: str, order: dict, total: float, lang: str = DEFAULT_LANG) -> None:
-    """Send an order summary to the restaurant owner via the Twilio REST client.
+def send_whatsapp(to: str, body: str = None, content_sid: str = None,
+                  content_variables: dict = None) -> bool:
+    """Send one WhatsApp message through the Twilio REST API. Returns True on success."""
+    if not (TWILIO_ACCOUNT_SID and TWILIO_AUTH_TOKEN and TWILIO_WHATSAPP_NUMBER and to):
+        logger.warning("Twilio credentials or recipient missing, message to %s skipped.", to)
+        return False
+    kwargs = {"from_": TWILIO_WHATSAPP_NUMBER, "to": to}
+    if content_sid:
+        kwargs["content_sid"] = content_sid
+        kwargs["content_variables"] = json.dumps(content_variables or {}, ensure_ascii=False)
+    else:
+        kwargs["body"] = body
+    try:
+        TwilioClient(TWILIO_ACCOUNT_SID, TWILIO_AUTH_TOKEN).messages.create(**kwargs)
+        return True
+    except Exception as exc:  # external service failure must not break the flow
+        logger.error("WhatsApp message to %s failed: %s", to, exc)
+        return False
 
-    The notification is written in the owner's configured language (OWNER_LANG);
-    `lang` is the customer's detected language, shown as a "Customer language: ..." line.
+
+def template_value(value, limit: int = 300) -> str:
     """
-    if not (TWILIO_ACCOUNT_SID and TWILIO_AUTH_TOKEN and TWILIO_WHATSAPP_NUMBER and OWNER_WHATSAPP_NUMBER):
-        logger.warning("Twilio/owner credentials missing, notification skipped.")
-        return
+    WhatsApp rejects template variables that are empty or contain newlines,
+    tabs or more than four spaces in a row. Flatten and shorten them.
+    """
+    text = re.sub(r"\s+", " ", str(value or "")).strip()
+    if len(text) > limit:
+        text = text[: limit - 1] + "…"
+    return text or "-"
 
+
+def owner_template_variables(order_id: int, sender: str, order: dict, total: float) -> dict:
+    """Variables for OWNER_ORDER_TEMPLATE_SID; the numbering is documented in the README."""
+    items = "; ".join(f"{i.get('quantity')}x {i.get('name')}" for i in order.get("items", []))
+    return {
+        "1": str(order_id),
+        "2": template_value(items),
+        "3": template_value(order_flow.money(MENU, total, OWNER_LANG)),
+        "4": template_value(order.get("delivery_address")),
+        "5": template_value(order.get("customer_note")),
+        "6": template_value(sender.replace("whatsapp:", "")),
+    }
+
+
+def owner_summary_text(order_id: int, sender: str, order: dict, total: float, lang: str) -> str:
+    """Free-form (multi-line) order summary for the owner, in OWNER_LANG."""
     labels = OWNER_LABELS[OWNER_LANG]
-    lines = [f"{labels['new_order']} ({sender}):"]
+    lines = [f"{labels['new_order']} #{order_id} ({sender.replace('whatsapp:', '')}):"]
     for item in order.get("items", []):
         lines.append(f"- {item.get('quantity')}x {item.get('name')}")
     lines.append(f"{labels['address']}: {order.get('delivery_address', '-')}")
@@ -414,20 +469,95 @@ def notify_owner(sender: str, order: dict, total: float, lang: str = DEFAULT_LAN
     customer_note = (order.get("customer_note") or "").strip()
     if customer_note:
         lines.append(f"{labels['note']}: {customer_note}")
-    lines.append(f"{labels['total']}: {total:.2f} {MENU.get('currency', 'TL')}")
+    lines.append(f"{labels['total']}: {order_flow.money(MENU, total, OWNER_LANG)}")
     customer_lang_name = LANG_NAMES[OWNER_LANG].get(normalize_lang(lang), normalize_lang(lang))
     lines.append(f"{labels['customer_lang']}: {customer_lang_name}")
-    summary = "\n".join(lines)
+    lines.append("")
+    lines.append(owner_commands.owner_text("help", OWNER_LANG))
+    return "\n".join(lines)
 
-    try:
-        client = TwilioClient(TWILIO_ACCOUNT_SID, TWILIO_AUTH_TOKEN)
-        client.messages.create(
-            from_=TWILIO_WHATSAPP_NUMBER,
-            to=OWNER_WHATSAPP_NUMBER,
-            body=summary,
-        )
-    except Exception as exc:  # external service failure must not break the flow
-        logger.error("Failed to notify owner: %s", exc)
+
+def notify_owner(order_id: int, sender: str, order: dict, total: float,
+                 lang: str = DEFAULT_LANG) -> bool:
+    """
+    Tell the restaurant owner about a new order. Returns True if a message went out.
+
+    With OWNER_ORDER_TEMPLATE_SID set, an approved template is sent, which
+    WhatsApp delivers even if the owner has not written to the bot in the last
+    24 hours. If that fails (or no template is configured) a free-form summary
+    is sent, which only arrives inside the 24-hour window.
+    """
+    if OWNER_ORDER_TEMPLATE_SID:
+        if send_whatsapp(OWNER_WHATSAPP_NUMBER, content_sid=OWNER_ORDER_TEMPLATE_SID,
+                         content_variables=owner_template_variables(order_id, sender, order, total)):
+            return True
+        logger.warning("Owner template failed for order %s; trying a free-form message.", order_id)
+    return send_whatsapp(OWNER_WHATSAPP_NUMBER,
+                         body=owner_summary_text(order_id, sender, order, total, lang))
+
+
+# ---------------------------------------------------------------------------
+# 8) Owner replies: accept / reject
+# ---------------------------------------------------------------------------
+
+def _bare_number(number: str) -> str:
+    return re.sub(r"[^\d+]", "", (number or "").replace("whatsapp:", ""))
+
+
+def is_owner(sender: str) -> bool:
+    return bool(OWNER_WHATSAPP_NUMBER) and _bare_number(sender) == _bare_number(OWNER_WHATSAPP_NUMBER)
+
+
+def handle_owner_message(incoming: str) -> str:
+    """Apply an accept/reject command from the owner; return the reply for the owner."""
+    lang = OWNER_LANG
+    command = owner_commands.parse(incoming)
+    if command is None:
+        return owner_commands.owner_text("help", lang)
+    if command["eta"] == "invalid":
+        return owner_commands.owner_text("invalid_eta", lang, max=owner_commands.MAX_ETA_MINUTES)
+
+    order_id = command["order_id"]
+    if order_id is None:
+        pending = db.pending_order_ids()
+        if not pending:
+            return owner_commands.owner_text("no_pending", lang)
+        if len(pending) > 1:
+            return owner_commands.owner_text(
+                "need_id", lang, ids=", ".join(f"#{i}" for i in pending), first=pending[0])
+        order_id = pending[0]
+
+    order = db.get_order(order_id)
+    if order is None:
+        return owner_commands.owner_text("not_found", lang, id=order_id)
+
+    accept = command["action"] == owner_commands.ACCEPT
+    status = db.ORDER_ACCEPTED if accept else db.ORDER_REJECTED
+    eta = command["eta"] if accept else None
+    if not db.set_order_status(order_id, status, eta):
+        current = db.get_order(order_id)["status"]
+        return owner_commands.owner_text(
+            "already_decided", lang, id=order_id,
+            status=owner_commands.owner_text(f"status_{current}", lang))
+
+    # The customer wrote to us minutes ago, so a free-form message is inside the 24h window.
+    customer_lang = normalize_lang(order["customer_lang"])
+    if accept:
+        key = "accepted_eta" if eta else "accepted"
+        customer_msg = owner_commands.customer_text(key, customer_lang, id=order_id, eta=eta)
+        answer = owner_commands.owner_text(
+            "accepted", lang, id=order_id,
+            eta=owner_commands.owner_text("eta_suffix", lang, eta=eta) if eta else "")
+    else:
+        customer_msg = owner_commands.customer_text("rejected", customer_lang, id=order_id)
+        answer = owner_commands.owner_text("rejected", lang, id=order_id)
+
+    logger.info("Order %s %s by owner (eta=%s).", order_id, status, eta)
+    if not send_whatsapp(order["phone"], body=customer_msg):
+        answer += owner_commands.owner_text(
+            "customer_unreachable", lang, phone=order["phone"].replace("whatsapp:", ""))
+    return answer
+
 
 def webhook_url_for_signature() -> str:
     """The URL Twilio signed: PUBLIC_WEBHOOK_URL if set, else rebuilt from the request."""
@@ -475,6 +605,10 @@ def webhook():
 
     incoming = (request.values.get("Body") or "").strip()
     sender = request.values.get("From") or "unknown"
+
+    # Messages from the restaurant owner are accept/reject commands, never orders.
+    if is_owner(sender):
+        return reply(handle_owner_message(incoming))
 
     # Roughly guess the customer's language for messages sent before Claude is
     # called (empty/suspicious/cancel/closed/error). Within an order, Claude's
@@ -534,7 +668,8 @@ def webhook():
 
     order_id = save_order(sender, order, total, session.lang)
     logger.info("Order %s saved (%s).", order_id, sender)
-    notify_owner(sender, order, total, session.lang)
+    if not notify_owner(order_id, sender, order, total, session.lang):
+        logger.error("Owner was NOT notified about order %s.", order_id)
 
     # Order complete: reset this number's conversation and flow state.
     db.clear_history(sender)
