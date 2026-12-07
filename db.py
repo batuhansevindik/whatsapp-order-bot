@@ -131,6 +131,15 @@ CREATE TABLE IF NOT EXISTS usage_events (
 );
 
 CREATE INDEX IF NOT EXISTS idx_usage_restaurant_time ON usage_events(restaurant_id, created_at);
+
+-- Twilio MessageSids already handled, so a retried or replayed webhook is
+-- processed once. Rows older than PROCESSED_TTL are pruned on insert.
+CREATE TABLE IF NOT EXISTS processed_messages (
+    restaurant_id  INTEGER NOT NULL REFERENCES restaurants(id),
+    message_sid    TEXT NOT NULL,
+    created_at     TEXT NOT NULL,
+    PRIMARY KEY (restaurant_id, message_sid)
+);
 """
 
 # Columns a restaurant row may be created/updated with (admin CLI).
@@ -294,7 +303,10 @@ def deactivate_sender(sender: str) -> bool:
 
 
 def restaurant_for_sender(sender: str):
-    """The restaurant row behind an active number of an active restaurant, else None."""
+    """
+    The restaurant row behind an active number, else None. Paused restaurants
+    (active = 0) are returned too: their owner can still decide open orders.
+    """
     number = bare_number(sender)
     if not number:
         return None
@@ -302,7 +314,7 @@ def restaurant_for_sender(sender: str):
         row = conn.execute(
             """
             SELECT r.* FROM restaurant_senders s JOIN restaurants r ON r.id = s.restaurant_id
-            WHERE s.sender = ? AND s.active = 1 AND r.active = 1
+            WHERE s.sender = ? AND s.active = 1
             """,
             (number,),
         ).fetchone()
@@ -395,6 +407,18 @@ def get_flow_state(restaurant_id: int, phone: str):
         return json.loads(row["flow_state"])
 
 
+def claim_conversation(restaurant_id: int, phone: str) -> bool:
+    """
+    Delete the conversation and report whether this call deleted it. Only the
+    request that wins this can save the confirmed order, so two "ja" messages
+    arriving together never create two orders.
+    """
+    with connect() as conn:
+        cur = conn.execute("DELETE FROM conversations WHERE restaurant_id = ? AND phone = ?",
+                           (restaurant_id, phone))
+        return cur.rowcount == 1
+
+
 def save_flow_state(restaurant_id: int, phone: str, state: dict) -> None:
     with connect() as conn:
         conn.execute(
@@ -481,6 +505,7 @@ def get_order(restaurant_id: int, order_no: int) -> dict:
 ORDER_NEW = "new"
 ORDER_ACCEPTED = "accepted"
 ORDER_REJECTED = "rejected"
+ORDER_ARCHIVED = "archived"   # imported from the single-restaurant version, never pending
 
 
 def set_order_status(restaurant_id: int, order_no: int, status: str, eta_minutes: int = None) -> bool:
@@ -512,11 +537,18 @@ def pending_order_nos(restaurant_id: int) -> list:
 
 
 def import_legacy_orders(restaurant_id: int) -> int:
-    """Copy orders of the single-restaurant version (legacy_orders) into this restaurant."""
+    """
+    Copy orders of the single-restaurant version (legacy_orders) into this
+    restaurant, before it takes any new order, so numbering stays in time
+    order. Old orders the owner never decided become "archived", not pending.
+    """
     with connect() as conn:
         tables = {r["name"] for r in conn.execute("SELECT name FROM sqlite_master WHERE type='table'")}
         if "legacy_orders" not in tables:
             return 0
+        if conn.execute("SELECT 1 FROM orders WHERE restaurant_id = ? LIMIT 1",
+                        (restaurant_id,)).fetchone():
+            raise ValueError("restaurant already has orders; import legacy orders first")
         legacy = conn.execute("SELECT * FROM legacy_orders ORDER BY id").fetchall()
         has_items = "legacy_order_items" in tables
         for old in legacy:
@@ -534,7 +566,8 @@ def import_legacy_orders(restaurant_id: int) -> int:
                 (restaurant_id, order_no, old["created_at"], old["phone"],
                  old.get("delivery_address") or "", old.get("customer_note") or "", old["total"],
                  old.get("subtotal"), old.get("discount_total") or 0, old.get("discounts") or "[]",
-                 old["currency"], old["customer_lang"], old.get("status") or ORDER_NEW,
+                 old["currency"], old["customer_lang"],
+                 old["status"] if old.get("status") in (ORDER_ACCEPTED, ORDER_REJECTED) else ORDER_ARCHIVED,
                  old.get("eta_minutes"), old.get("status_updated_at")),
             )
             if has_items:
@@ -577,6 +610,24 @@ def save_content_sid(restaurant_id: int, content_hash: str, sid: str) -> None:
 # ---------------------------------------------------------------------------
 # Usage (billing)
 # ---------------------------------------------------------------------------
+
+PROCESSED_TTL = timedelta(days=2)
+
+
+def mark_processed(restaurant_id: int, message_sid: str) -> bool:
+    """Record a Twilio MessageSid; False if it was handled before (retry or replay)."""
+    if not message_sid:
+        return True
+    with connect() as conn:
+        conn.execute("DELETE FROM processed_messages WHERE created_at < ?",
+                     ((_now() - PROCESSED_TTL).isoformat(timespec="seconds"),))
+        cur = conn.execute(
+            "INSERT OR IGNORE INTO processed_messages (restaurant_id, message_sid, created_at) "
+            "VALUES (?, ?, ?)",
+            (restaurant_id, message_sid, _stamp()),
+        )
+        return cur.rowcount == 1
+
 
 USAGE_CLAUDE = "claude"
 USAGE_OUTBOUND = "outbound"

@@ -43,6 +43,7 @@ class Restaurant:
     twilio_account_sid: Optional[str]
     twilio_auth_token: Optional[str] = field(repr=False)
     menu_version: int
+    active: bool
     menu: dict = field(repr=False, compare=False, hash=False)
 
     @property
@@ -88,7 +89,8 @@ def from_row(row: dict, sender: str) -> Optional["Restaurant"]:
         pdf_url=row.get("pdf_url") or None, owner_template_sid=row.get("owner_template_sid") or None,
         twilio_account_sid=row.get("twilio_account_sid") or None,
         twilio_auth_token=row.get("twilio_auth_token") or None,
-        menu_version=version, menu=build_menu(row, version, document),
+        menu_version=version, active=bool(row["active"]),
+        menu=build_menu(row, version, document),
     )
 
 
@@ -98,6 +100,12 @@ def for_sender(to_number: str) -> Optional[Restaurant]:
     if row is None:
         return None
     return from_row(row, to_number)
+
+
+def ignored_settings(row: dict, menu: dict) -> list:
+    """Setting keys in a menu file that differ from the restaurant's own settings (they are ignored)."""
+    current = build_menu(row, 0, {})
+    return [k for k in SETTING_KEYS if k in menu and menu[k] != current.get(k)]
 
 
 def validate_menu(menu: dict) -> list:

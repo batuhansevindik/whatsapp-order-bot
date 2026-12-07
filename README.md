@@ -98,8 +98,12 @@ Customer-facing texts are fixed templates in German, Turkish and English.
 ## Restaurants (multi-tenant)
 
 One running bot serves many restaurants. The number a customer writes to
-(Twilio's `To`) decides the restaurant; an unknown or deactivated number gets
-no reply and nothing is stored.
+(Twilio's `To`) decides the restaurant; an unknown or retired number gets a
+403 (the same answer as a bad signature) and nothing is stored. A paused
+restaurant (`admin.py set --slug x active=0`) answers customers with a fixed
+"not taking orders" text, while its owner can still decide open orders. Each
+Twilio `MessageSid` is handled once, so a retried webhook or a double "ja"
+never creates two orders.
 
 | Data | Per restaurant |
 |---|---|
@@ -137,7 +141,8 @@ daily (`sqlite3 data/bot.db ".backup backup.db"` or Litestream). Move to
 Postgres when a second app server or the owner panel arrives: only `db.py`
 changes. A database from the single-restaurant version is kept on start
 (`orders` → `legacy_orders`) and copied into a restaurant with
-`admin.py import-legacy-orders`.
+`admin.py import-legacy-orders` (before the restaurant takes new orders; old
+undecided orders become `archived`, not pending).
 
 ### Admin CLI
 

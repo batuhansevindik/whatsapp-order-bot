@@ -179,6 +179,11 @@ MESSAGES = {
         "tr": "Şu anda kapalıyız. Çalışma saatlerimiz {open} - {close} arasındadır.",
         "en": "We are currently closed. Our opening hours are from {open} to {close}.",
     },
+    "paused": {
+        "de": "Wir nehmen derzeit keine Bestellungen über WhatsApp an.",
+        "tr": "Şu anda WhatsApp üzerinden sipariş almıyoruz.",
+        "en": "We are currently not taking orders over WhatsApp.",
+    },
     "welcome": {
         "de": "Willkommen bei {restaurant}! 👋",
         "tr": "{restaurant}'a hoş geldiniz! 👋",
@@ -469,7 +474,10 @@ def send_whatsapp(restaurant: tenants.Restaurant, to: str, body: str = None,
     try:
         TwilioClient(sid, token).messages.create(**kwargs)
     except Exception as exc:  # external service failure must not break the flow
-        logger.error("WhatsApp message (%s) to %s failed: %s", restaurant.slug, mask(to), exc)
+        # Twilio's error text can contain the phone number: log only code/status.
+        logger.error("WhatsApp message (%s) to %s failed: %s code=%s status=%s", restaurant.slug,
+                     mask(to), type(exc).__name__, getattr(exc, "code", None),
+                     getattr(exc, "status", None))
         return False
     db.log_usage(restaurant.id, db.USAGE_OUTBOUND, kind)
     return True
@@ -747,23 +755,33 @@ def webhook():
     # not trusted yet: it only picks whose auth token verifies the signature.
     restaurant = tenants.for_sender(request.values.get("To") or "")
     if restaurant is None:
-        # Unknown / inactive number or a restaurant without a menu. Nothing is
-        # processed and nothing is sent back.
-        logger.warning("Webhook for unknown or inactive number %s ignored.",
+        # Unknown / retired number or a restaurant without a menu. Same 403 as
+        # a bad signature, so unsigned requests cannot probe which numbers exist.
+        logger.warning("Webhook for unknown number %s rejected.",
                        db.bare_number(request.values.get("To") or "") or "-")
-        return str(MessagingResponse())
+        abort(403)
 
     if not is_valid_twilio_request(restaurant):
         logger.warning("Rejected webhook request with invalid Twilio signature (%s).", restaurant.slug)
         abort(403)
+
+    # Twilio retries a webhook that timed out; a replayed request carries the
+    # same MessageSid. Each message is handled once.
+    if not db.mark_processed(restaurant.id, request.values.get("MessageSid") or ""):
+        logger.info("Duplicate MessageSid for %s ignored.", restaurant.slug)
+        return str(MessagingResponse())
 
     incoming = (request.values.get("Body") or "").strip()
     sender = request.values.get("From") or "unknown"
 
     # The owner's messages to their own restaurant are accept/reject commands,
     # never orders. At any other restaurant the same number is a normal customer.
+    # This works while the restaurant is paused too, so open orders can be decided.
     if restaurant.is_owner(sender):
         return reply(restaurant, handle_owner_message(restaurant, incoming))
+
+    if not restaurant.active:
+        return reply(restaurant, msg("paused", detect_simple_language(incoming)))
 
     # Roughly guess the customer's language for messages sent before Claude is
     # called (empty/suspicious/cancel/closed/error). Within an order, Claude's
@@ -866,13 +884,16 @@ def webhook():
         db.clear_history(restaurant.id, sender)
         return reply(restaurant, msg("error", session.lang))
 
+    # Only the request that removes the conversation may save: a double "ja"
+    # sent at the same moment creates one order, not two.
+    if not db.claim_conversation(restaurant.id, sender):
+        logger.info("Confirmation already handled (%s, %s).", restaurant.slug, mask(sender))
+        return str(MessagingResponse())
     order_no = save_order(restaurant, sender, order, total, session.lang)
     logger.info("%s order #%s saved (%s).", restaurant.slug, order_no, mask(sender))
     if not notify_owner(restaurant, order_no, sender, order, total, session.lang):
         logger.error("Owner of %s was NOT notified about order #%s.", restaurant.slug, order_no)
 
-    # Order complete: reset this customer's conversation and flow state.
-    db.clear_history(restaurant.id, sender)
     return reply(restaurant, answer)
 
 

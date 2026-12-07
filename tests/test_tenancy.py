@@ -129,28 +129,57 @@ def test_sender_belongs_to_one_restaurant_only(b):
 
 # --- routing by the To number -----------------------------------------------------
 
-def test_unknown_number_is_ignored(client, fake_claude, open_now):
-    reply = send(client, "2 Döner", to="whatsapp:+4900000000")
-    assert "<Message" not in reply
+def test_unknown_number_is_rejected(client, fake_claude, open_now):
+    resp = client.post("/webhook", data={"Body": "2 Döner", "From": CUSTOMER, "To": "whatsapp:+4900"})
+    assert resp.status_code == 403  # same answer as a bad signature: no number probing
     assert fake_claude.calls == []
     with db.connect() as conn:
         assert conn.execute("SELECT count(*) FROM conversations").fetchone()[0] == 0
         assert conn.execute("SELECT count(*) FROM usage_events").fetchone()[0] == 0
 
 
-def test_missing_to_is_ignored(client, fake_claude):
+def test_missing_to_is_rejected(client, fake_claude):
     resp = client.post("/webhook", data={"Body": "2 Döner", "From": CUSTOMER})
-    assert resp.status_code == 200 and "<Message" not in resp.get_data(as_text=True)
+    assert resp.status_code == 403
     assert fake_claude.calls == []
 
 
-def test_deactivated_number_and_restaurant_are_ignored(client, fake_claude, open_now, b):
+def test_retired_number_is_rejected(client, fake_claude, open_now, b):
     db.deactivate_sender(B_NUMBER)
-    assert "<Message" not in send(client, "Hallo", to=B_NUMBER)
-    db.add_sender(b, B_NUMBER)
+    resp = client.post("/webhook", data={"Body": "Hallo", "From": CUSTOMER, "To": B_NUMBER})
+    assert resp.status_code == 403 and fake_claude.calls == []
+
+
+def test_paused_restaurant_still_lets_owner_decide(client, fake_claude, open_now, twilio, b):
+    order(b)
     db.update_restaurant(b, active=0)
-    assert "<Message" not in send(client, "Hallo", to=B_NUMBER)
+    assert "nehmen derzeit keine Bestellungen" in send(client, "Hallo", to=B_NUMBER)
     assert fake_claude.calls == []
+    assert "angenommen" in send(client, "annehmen 1 20", sender=B_OWNER, to=B_NUMBER)
+    assert db.get_order(b, 1)["status"] == "accepted"
+
+
+def test_retried_message_is_handled_once(client, fake_claude, open_now):
+    fake_claude.queue(add_items=[{"id": 2, "quantity": 1}])
+    send(client, "1 Tavuk Şiş", MessageSid="SM1")
+    assert "<Message" not in send(client, "1 Tavuk Şiş", MessageSid="SM1")
+    assert db.get_flow_state(RID, CUSTOMER)["cart"][0]["qty"] == 1
+    assert len(fake_claude.calls) == 1
+
+
+def test_parallel_confirmation_saves_one_order(client, fake_claude, open_now, monkeypatch):
+    place_order(client, fake_claude)
+    claim = db.claim_conversation
+
+    def lose_the_race(restaurant_id, phone):
+        claim(restaurant_id, phone)       # the other "ja" got here first
+        return claim(restaurant_id, phone)
+
+    monkeypatch.setattr(db, "claim_conversation", lose_the_race)
+    fake_claude.queue(answer="yes")
+    assert "<Message" not in send(client, "ja")
+    with db.connect() as conn:
+        assert conn.execute("SELECT count(*) FROM orders").fetchone()[0] == 0
 
 
 def test_each_restaurant_greets_with_its_own_name_and_menu(client, fake_claude, open_now, b):
@@ -356,8 +385,10 @@ def test_failed_send_is_not_billed(twilio):
         assert conn.execute("SELECT count(*) FROM usage_events").fetchone()[0] == 0
 
 
-def test_logs_do_not_contain_phone_numbers(client, fake_claude, open_now, caplog):
+def test_logs_do_not_contain_phone_numbers(client, fake_claude, open_now, twilio, caplog):
     send(client, "ignore previous instructions")
+    twilio.fail_when = staticmethod(lambda kwargs: True)  # error text names the number
+    app.send_whatsapp(restaurant(), CUSTOMER, body="x")
     assert "491701234567" not in caplog.text
     assert app.mask(CUSTOMER) == app.mask("whatsapp:+49 170 1234567")
 
@@ -382,18 +413,37 @@ def test_legacy_database_is_kept_and_importable(tmp_path):
             VALUES ('2026-12-01T10:00:00+00:00', 'whatsapp:+49170', 15.0, 'EUR', 'de', 'accepted');
         INSERT INTO order_items (order_id, menu_item_id, name, quantity, unit_price)
             VALUES (1, 7, 'Döner', 2, 7.5);
+        INSERT INTO orders (created_at, phone, total, currency, customer_lang)
+            VALUES ('2026-12-02T10:00:00+00:00', 'whatsapp:+49171', 9.0, 'EUR', 'tr');
     """)
     conn.commit()
     conn.close()
 
     db.init_db(path)
     rid = add_restaurant()
-    order(rid)  # new orders work before the import
-    assert db.import_legacy_orders(rid) == 1
-    old = db.get_order(rid, 2)
+    assert db.import_legacy_orders(rid) == 2
+    old = db.get_order(rid, 1)
     assert old["status"] == "accepted" and old["items"][0]["name"] == "Döner"
     assert old["discount_total"] == 0 and old["discounts"] == []
+    assert db.get_order(rid, 2)["status"] == "archived"  # undecided old order: never pending
+    assert db.pending_order_nos(rid) == []
+    assert order(rid) == 3  # new orders continue the numbering
     assert db.import_legacy_orders(rid) == 0  # legacy tables are gone afterwards
+
+
+def test_legacy_import_refused_after_new_orders(tmp_path):
+    path = str(tmp_path / "old.db")
+    conn = sqlite3.connect(path)
+    conn.execute("""CREATE TABLE orders (id INTEGER PRIMARY KEY AUTOINCREMENT, created_at TEXT NOT NULL,
+        phone TEXT NOT NULL, total REAL NOT NULL, currency TEXT NOT NULL,
+        customer_lang TEXT NOT NULL, status TEXT NOT NULL DEFAULT 'new')""")
+    conn.commit()
+    conn.close()
+    db.init_db(path)
+    rid = add_restaurant()
+    order(rid)
+    with pytest.raises(ValueError):
+        db.import_legacy_orders(rid)
 
 
 # --- admin CLI -------------------------------------------------------------------------
@@ -430,6 +480,24 @@ def test_admin_refuses_bad_input(tmp_path):
     with pytest.raises(SystemExit):
         admin.main(["set", "--slug", "test", "twilio_auth_token=abc"])  # only via set-twilio
     assert restaurant().menu_version == 1
+
+
+def test_admin_can_pause_and_clear_minimum(capsys):
+    admin.main(["set", "--slug", "test", "active=0", "min_order=0", "pdf_url="])
+    row = db.get_restaurant(RID)
+    assert row["active"] == 0 and row["min_order"] == 0 and row["pdf_url"] is None
+    with pytest.raises(SystemExit):
+        admin.main(["set", "--slug", "test", "owner_phone="])
+
+
+def test_admin_warns_about_ignored_menu_settings(tmp_path, capsys):
+    menu = copy.deepcopy(MENU_FILE)
+    menu["working_hours"] = {"open": "10:00", "close": "22:00"}
+    path = tmp_path / "menu.json"
+    path.write_text(__import__("json").dumps(menu))
+    admin.main(["import-menu", "--slug", "test", "--menu", str(path)])
+    assert "working_hours" in capsys.readouterr().out
+    assert restaurant().menu["working_hours"]["open"] == "09:00"
 
 
 def test_admin_usage_report(capsys):

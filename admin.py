@@ -25,7 +25,10 @@ from datetime import datetime, timezone
 import db
 import tenants
 
-SETTABLE = [f for f in db.RESTAURANT_FIELDS if f not in ("slug", "twilio_auth_token")]
+SETTABLE = [f for f in db.RESTAURANT_FIELDS
+            if f not in ("slug", "twilio_account_sid", "twilio_auth_token")]
+# Settings that may be cleared with "key=" (NULL in the database).
+NULLABLE = ("open_time", "close_time", "pdf_url", "owner_template_sid")
 TIME_RE = re.compile(r"^([01]\d|2[0-3]):[0-5]\d$")
 
 
@@ -100,8 +103,13 @@ def cmd_add_restaurant(args) -> None:
 
 def cmd_import_menu(args) -> None:
     row = restaurant_or_fail(args.slug)
-    version = db.save_menu(row["id"], load_menu_file(args.menu))
+    menu = load_menu_file(args.menu)
+    version = db.save_menu(row["id"], menu)
     print(f"menu version {version} is now active for {args.slug}")
+    ignored = tenants.ignored_settings(row, menu)
+    if ignored:
+        print(f"warning: {', '.join(ignored)} in the menu file differ from the restaurant's "
+              f"settings and are ignored. Change them with: admin.py set --slug {args.slug} ...")
 
 
 def cmd_set(args) -> None:
@@ -112,14 +120,21 @@ def cmd_set(args) -> None:
         if not sep or key not in SETTABLE:
             fail(f"use key=value with key one of: {', '.join(SETTABLE)}")
         if key == "min_order":
-            value = float(value)
+            try:
+                value = float(value)
+            except ValueError:
+                fail("min_order must be a number")
+            if value < 0:
+                fail("min_order cannot be negative")
         elif key == "active":
             value = 1 if value.lower() in ("1", "true", "yes", "on") else 0
-        fields[key] = value or None
+        elif value == "":
+            if key not in NULLABLE:
+                fail(f"{key} cannot be empty")
+            value = None
+        fields[key] = value
     check_settings(fields)
     check_hours_pair(fields.get("open_time", row["open_time"]), fields.get("close_time", row["close_time"]))
-    if "owner_phone" in fields and not fields["owner_phone"]:
-        fail("owner_phone cannot be empty")
     db.update_restaurant(row["id"], **fields)
     print(f"{args.slug} updated: {', '.join(fields)}")
 
@@ -190,7 +205,10 @@ def cmd_usage(args) -> None:
 
 def cmd_import_legacy(args) -> None:
     row = restaurant_or_fail(args.slug)
-    count = db.import_legacy_orders(row["id"])
+    try:
+        count = db.import_legacy_orders(row["id"])
+    except ValueError as exc:
+        fail(str(exc))
     print(f"{count} old orders copied into {args.slug}")
 
 
