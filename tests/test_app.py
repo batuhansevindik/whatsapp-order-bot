@@ -1,6 +1,6 @@
 import app
 import db
-from conftest import RID, restaurant, send
+from conftest import system_text, RID, restaurant, send
 
 SENDER = "+491701234567"
 
@@ -97,7 +97,7 @@ def test_flow_state_persists_between_messages(client, fake_claude, open_now):
     # The next request tells Claude which question is pending.
     fake_claude.queue(address="Hauptstr. 1")
     send(client, "Hauptstr. 1")
-    assert "delivery address" in fake_claude.calls[1]["system"]
+    assert "delivery address" in system_text(fake_claude.calls[1])
     assert fake_claude.calls[1]["tool_choice"]["name"] == "interpret_message"
 
 

@@ -16,7 +16,7 @@ import admin
 import app
 import db
 from conftest import (CUSTOMER, MENU_FILE, OWNER, RESTAURANT_NUMBER, RESTAURANT_PNID, RID,
-                      add_restaurant, inbound, message_text, restaurant, send)
+                      add_restaurant, inbound, message_text, restaurant, send, system_text)
 from test_app import place_order
 
 B_NUMBER = "+4930123456"
@@ -230,8 +230,8 @@ def test_each_restaurant_greets_with_its_own_name_and_menu(client, fake_claude, 
     assert "Lezzet Durağı" in a_reply and "12,50 €" in a_reply
     assert "Pizza B" in b_reply and "99,00 €" in b_reply and "Lezzet" not in b_reply
     # Claude saw each restaurant's own menu
-    assert "Lezzet Durağı" in fake_claude.calls[0]["system"]
-    assert "Pizza B" in fake_claude.calls[1]["system"]
+    assert "Lezzet Durağı" in system_text(fake_claude.calls[0])
+    assert "Pizza B" in system_text(fake_claude.calls[1])
     assert db.get_flow_state(RID, CUSTOMER)["cart"] == db.get_flow_state(b, CUSTOMER)["cart"]
 
 
@@ -589,3 +589,21 @@ def test_national_or_bogus_numbers_are_refused(number):
 def test_international_numbers_are_accepted():
     assert db.check_international("+49 170 123-4567") == "+491701234567"
     assert db.check_international("49 170 1234567") == "+491701234567"
+
+
+def test_claude_cache_tokens_are_logged(client, fake_claude, open_now, monkeypatch):
+    from types import SimpleNamespace
+    original = fake_claude._create
+
+    def with_cache(**kwargs):
+        response = original(**kwargs)
+        response.usage = SimpleNamespace(input_tokens=40, output_tokens=20,
+                                         cache_read_input_tokens=900, cache_creation_input_tokens=0)
+        return response
+
+    monkeypatch.setattr(fake_claude.messages, "create", with_cache)
+    fake_claude.queue(add_items=[{"id": 2, "quantity": 1}])
+    send(client, "1 Tavuk Şiş")
+    start = datetime.now(timezone.utc) - timedelta(minutes=1)
+    (row,) = [r for r in db.usage_summary(RID, start, start + timedelta(hours=1)) if r["kind"] == "claude"]
+    assert (row["tokens_in"], row["cache_read"], row["cache_write"]) == (40, 900, 0)

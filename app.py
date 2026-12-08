@@ -69,7 +69,10 @@ PUBLIC_BASE_URL = os.environ.get("PUBLIC_BASE_URL", "").strip().rstrip("/")
 # (tests and local debugging; Meta may retry if this takes long).
 INBOX_MODE = os.environ.get("INBOX_MODE", "thread").strip().lower()
 
-CLAUDE_MODEL = "claude-sonnet-4-6"
+# Haiku: the model only fills a small fixed schema, the code decides the rest
+# (CLAUDE.md rule 1), so the cheapest current model is enough. A forced tool
+# call skips thinking on this model, which keeps calls short.
+CLAUDE_MODEL = "claude-haiku-5-5"
 MAX_HISTORY = 10  # customer messages kept per number (only for language detection)
 MAX_QUANTITY_PER_ITEM = order_flow.MAX_QTY_PER_LINE  # blocks prank orders like "1000 Döner"
 # A conversation untouched for this long counts as abandoned and starts fresh.
@@ -360,7 +363,9 @@ def usage_logger(restaurant: tenants.Restaurant):
     def log(usage):
         db.log_usage(restaurant.id, db.USAGE_CLAUDE, CLAUDE_MODEL,
                      tokens_in=getattr(usage, "input_tokens", 0) or 0,
-                     tokens_out=getattr(usage, "output_tokens", 0) or 0)
+                     tokens_out=getattr(usage, "output_tokens", 0) or 0,
+                     cache_read=getattr(usage, "cache_read_input_tokens", 0) or 0,
+                     cache_write=getattr(usage, "cache_creation_input_tokens", 0) or 0)
     return log
 
 
