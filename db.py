@@ -122,7 +122,9 @@ CREATE TABLE IF NOT EXISTS usage_events (
     detail         TEXT NOT NULL DEFAULT '',   -- model name / text | list | buttons | document | template
     quantity       INTEGER NOT NULL DEFAULT 1,
     tokens_in      INTEGER NOT NULL DEFAULT 0,
-    tokens_out     INTEGER NOT NULL DEFAULT 0
+    tokens_out     INTEGER NOT NULL DEFAULT 0,
+    cache_read     INTEGER NOT NULL DEFAULT 0,  -- prompt-cache hits (billed at 0.1x input)
+    cache_write    INTEGER NOT NULL DEFAULT 0   -- prompt-cache writes (billed at 1.25x input)
 );
 
 CREATE INDEX IF NOT EXISTS idx_usage_restaurant_time ON usage_events(restaurant_id, created_at);
@@ -252,6 +254,9 @@ def _migrate_v2(conn) -> None:
     for name in ("owner_template_name", "owner_template_lang", "meta_access_token"):
         if name not in columns("restaurants"):
             conn.execute(f"ALTER TABLE restaurants ADD COLUMN {name} TEXT")
+    for name in ("cache_read", "cache_write"):
+        if name not in columns("usage_events"):
+            conn.execute(f"ALTER TABLE usage_events ADD COLUMN {name} INTEGER NOT NULL DEFAULT 0")
     for name in ("owner_wamid", "owner_notice"):
         if name not in columns("orders"):
             conn.execute(f"ALTER TABLE orders ADD COLUMN {name} TEXT")
@@ -781,12 +786,15 @@ USAGE_OUTBOUND = "outbound"
 
 
 def log_usage(restaurant_id: int, kind: str, detail: str = "", quantity: int = 1,
-              tokens_in: int = 0, tokens_out: int = 0) -> None:
+              tokens_in: int = 0, tokens_out: int = 0, cache_read: int = 0,
+              cache_write: int = 0) -> None:
+    """tokens_in counts uncached input only; cache reads/writes are billed differently."""
     with connect() as conn:
         conn.execute(
-            "INSERT INTO usage_events (restaurant_id, created_at, kind, detail, quantity, tokens_in, tokens_out) "
-            "VALUES (?, ?, ?, ?, ?, ?, ?)",
-            (restaurant_id, _stamp(), kind, detail or "", quantity, tokens_in or 0, tokens_out or 0),
+            "INSERT INTO usage_events (restaurant_id, created_at, kind, detail, quantity, tokens_in, "
+            "tokens_out, cache_read, cache_write) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
+            (restaurant_id, _stamp(), kind, detail or "", quantity, tokens_in or 0, tokens_out or 0,
+             cache_read or 0, cache_write or 0),
         )
 
 
@@ -796,7 +804,8 @@ def usage_summary(restaurant_id: int, start: datetime, end: datetime) -> list:
         rows = conn.execute(
             """
             SELECT kind, detail, sum(quantity) AS quantity, sum(tokens_in) AS tokens_in,
-                   sum(tokens_out) AS tokens_out
+                   sum(tokens_out) AS tokens_out, sum(cache_read) AS cache_read,
+                   sum(cache_write) AS cache_write
             FROM usage_events
             WHERE restaurant_id = ? AND created_at >= ? AND created_at < ?
             GROUP BY kind, detail ORDER BY kind, detail

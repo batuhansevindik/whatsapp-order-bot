@@ -108,6 +108,12 @@ def message_text(payload: dict) -> str:
     return ""
 
 
+def system_text(call: dict) -> str:
+    """The system prompt of a recorded Claude call as one string."""
+    system = call["system"]
+    return system if isinstance(system, str) else "\n\n".join(b["text"] for b in system)
+
+
 class FakeAnthropic:
     """
     Returns queued interpret_message tool calls in order and records every request.

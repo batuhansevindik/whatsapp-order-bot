@@ -94,6 +94,14 @@ Claude only fills a fixed schema per message (items added/removed, variant,
 address, note, yes/no, checkout, menu, off-topic, language). It receives the
 menu and the question the bot is currently waiting on, not the whole chat.
 The state (cart, stage, flags) is stored as `flow_state` in SQLite.
+
+The model is Claude Haiku 5.5 (`claude-haiku-5-5`): it only fills that small
+schema, so the cheapest current model is enough. The tool definition and the
+rules + menu part of the system prompt are a fixed prefix marked for prompt
+caching; the pending question comes after it, so messages of the same
+restaurant within 5 minutes read the menu from the cache (0.1x input price).
+A menu shorter than the model's minimum cacheable length (512 tokens) is
+simply not cached. `admin.py usage` shows cache reads/writes separately.
 Customer-facing texts are fixed templates in German, Turkish and English.
 
 ## Restaurants (multi-tenant)

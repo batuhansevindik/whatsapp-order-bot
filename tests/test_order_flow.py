@@ -4,6 +4,7 @@ import os
 import pytest
 
 import order_flow as f
+from conftest import system_text
 
 MENU_PATH = os.path.join(os.path.dirname(__file__), "..", "menu.json")
 with open(MENU_PATH, encoding="utf-8") as fh:
@@ -176,5 +177,18 @@ def test_extract_forces_tool_use_and_sends_pending_question():
     out = f.extract(client, "m", MENU, s, "Musterstr 1")
     call = client.calls[0]
     assert call["tool_choice"] == {"type": "tool", "name": "interpret_message"}
-    assert "delivery address" in call["system"]
+    assert "delivery address" in system_text(call)
     assert out["add_items"][0]["id"] == 1
+
+
+def test_cached_prefix_is_the_same_for_every_stage():
+    """Only the menu block carries cache_control, and it never contains per-message data."""
+    blocks = {stage: f.extraction_system(MENU, f.Session(stage=stage, cart=[f.CartLine(7, 1)]))
+              for stage in (f.CART, f.VARIANT, f.ADDRESS, f.DRINK, f.NOTE, f.CONFIRM)}
+    cached = {b[0]["text"] for b in blocks.values()}
+    assert len(cached) == 1
+    for system in blocks.values():
+        assert system[0]["cache_control"] == {"type": "ephemeral"}
+        assert "cache_control" not in system[1]
+        assert "pending question" in system[1]["text"]
+        assert "pending question" not in system[0]["text"]

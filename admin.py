@@ -203,7 +203,9 @@ def cmd_usage(args) -> None:
     if not rows:
         print("  nothing recorded")
     for r in rows:
-        tokens = f"  tokens in/out {r['tokens_in']}/{r['tokens_out']}" if r["kind"] == "claude" else ""
+        tokens = (f"  tokens in/out {r['tokens_in']}/{r['tokens_out']}"
+                  f"  cache read/write {r['cache_read']}/{r['cache_write']}") \
+            if r["kind"] == "claude" else ""
         print(f"  {r['kind']:<9} {r['detail']:<20} {r['quantity']:>6}{tokens}")
 
 
