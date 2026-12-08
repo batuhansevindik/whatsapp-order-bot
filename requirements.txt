@@ -1,5 +1,5 @@
 flask
-twilio
+requests
 anthropic
 python-dotenv
 tzdata

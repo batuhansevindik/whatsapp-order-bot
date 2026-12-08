@@ -2,7 +2,7 @@ import app
 import db
 from conftest import RID, restaurant, send
 
-SENDER = "whatsapp:+491701234567"
+SENDER = "+491701234567"
 
 
 # --- pre-filter -------------------------------------------------------------

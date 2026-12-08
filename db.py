@@ -23,7 +23,7 @@ DEFAULT_DB_PATH = os.path.join(os.path.dirname(os.path.abspath(__file__)), "data
 
 _db_path = os.environ.get("DB_PATH") or DEFAULT_DB_PATH
 
-SCHEMA_VERSION = 1
+SCHEMA_VERSION = 2
 
 SCHEMA = """
 CREATE TABLE IF NOT EXISTS restaurants (
@@ -38,19 +38,21 @@ CREATE TABLE IF NOT EXISTS restaurants (
     open_time           TEXT,                      -- "HH:MM"; both NULL = always open
     close_time          TEXT,
     pdf_url             TEXT,                      -- public https link to the menu PDF
-    owner_template_sid  TEXT,                      -- approved Twilio Content SID (HX...)
-    twilio_account_sid  TEXT,                      -- the restaurant's Twilio subaccount (AC...)
-    twilio_auth_token   TEXT,                      -- its auth token (secret; data/ is never committed)
+    owner_template_name TEXT,                      -- approved Meta utility template for new orders
+    owner_template_lang TEXT,                      -- its language code, e.g. "de" or "tr"
+    meta_access_token   TEXT,                      -- optional own token (number in the restaurant's own WABA)
     active              INTEGER NOT NULL DEFAULT 1,
     next_order_no       INTEGER NOT NULL DEFAULT 1,
     created_at          TEXT NOT NULL
 );
 
--- WhatsApp sender numbers that route to a restaurant (Twilio "To").
+-- WhatsApp numbers that route to a restaurant. Meta's webhook names the
+-- number by its phone_number_id; that is the routing key.
 -- Separate table so a restaurant can change or add a number.
 CREATE TABLE IF NOT EXISTS restaurant_senders (
-    sender         TEXT PRIMARY KEY,               -- "+49..." without the whatsapp: prefix
-    restaurant_id  INTEGER NOT NULL REFERENCES restaurants(id),
+    sender           TEXT PRIMARY KEY,             -- "+49..." display number
+    restaurant_id    INTEGER NOT NULL REFERENCES restaurants(id),
+    phone_number_id  TEXT,                         -- Meta Cloud API id of this number
     active         INTEGER NOT NULL DEFAULT 1,
     created_at     TEXT NOT NULL
 );
@@ -107,24 +109,14 @@ CREATE TABLE IF NOT EXISTS order_items (
 
 CREATE INDEX IF NOT EXISTS idx_orders_restaurant_status ON orders(restaurant_id, status);
 
--- Twilio Content resources (list messages) created on demand. A Content SID
--- belongs to one Twilio (sub)account, so the cache is per restaurant.
-CREATE TABLE IF NOT EXISTS content_templates (
-    restaurant_id  INTEGER NOT NULL REFERENCES restaurants(id),
-    content_hash   TEXT NOT NULL,
-    sid            TEXT NOT NULL,
-    created_at     TEXT NOT NULL,
-    PRIMARY KEY (restaurant_id, content_hash)
-);
-
--- What each restaurant uses, for billing. Our own count: Twilio's usage
--- records per subaccount stay the source of truth for message fees.
+-- What each restaurant uses, for billing. Our own count: Meta's billing
+-- per phone number stays the source of truth for message fees.
 CREATE TABLE IF NOT EXISTS usage_events (
     id             INTEGER PRIMARY KEY AUTOINCREMENT,
     restaurant_id  INTEGER NOT NULL REFERENCES restaurants(id),
     created_at     TEXT NOT NULL,
     kind           TEXT NOT NULL,      -- claude | outbound
-    detail         TEXT NOT NULL DEFAULT '',   -- model name / reply | rest | template | list
+    detail         TEXT NOT NULL DEFAULT '',   -- model name / text | list | buttons | document | template
     quantity       INTEGER NOT NULL DEFAULT 1,
     tokens_in      INTEGER NOT NULL DEFAULT 0,
     tokens_out     INTEGER NOT NULL DEFAULT 0
@@ -132,21 +124,31 @@ CREATE TABLE IF NOT EXISTS usage_events (
 
 CREATE INDEX IF NOT EXISTS idx_usage_restaurant_time ON usage_events(restaurant_id, created_at);
 
--- Twilio MessageSids already handled, so a retried or replayed webhook is
--- processed once. Rows older than PROCESSED_TTL are pruned on insert.
-CREATE TABLE IF NOT EXISTS processed_messages (
-    restaurant_id  INTEGER NOT NULL REFERENCES restaurants(id),
-    message_sid    TEXT NOT NULL,
-    created_at     TEXT NOT NULL,
-    PRIMARY KEY (restaurant_id, message_sid)
+-- Incoming WhatsApp messages. The webhook stores each message here and
+-- answers Meta at once; a worker handles them in order. A row is the dedupe
+-- record too (Meta retries a webhook for up to 7 days), so it is kept for
+-- INBOX_TTL; the message itself (payload) is erased once handled.
+CREATE TABLE IF NOT EXISTS inbox (
+    id               INTEGER PRIMARY KEY AUTOINCREMENT,
+    restaurant_id    INTEGER NOT NULL REFERENCES restaurants(id),
+    wamid            TEXT NOT NULL,         -- Meta message id
+    phone_number_id  TEXT NOT NULL,
+    phone            TEXT NOT NULL,         -- customer "+49..."
+    payload          TEXT NOT NULL,         -- JSON of the parsed message; '' once handled
+    status           TEXT NOT NULL DEFAULT 'pending',   -- pending | working | done | failed
+    received_at      TEXT NOT NULL,
+    updated_at       TEXT NOT NULL,
+    UNIQUE (restaurant_id, wamid)
 );
+
+CREATE INDEX IF NOT EXISTS idx_inbox_status ON inbox(status, id);
 """
 
 # Columns a restaurant row may be created/updated with (admin CLI).
 RESTAURANT_FIELDS = (
     "slug", "name", "owner_phone", "owner_lang", "timezone", "currency", "min_order",
-    "open_time", "close_time", "pdf_url", "owner_template_sid", "twilio_account_sid",
-    "twilio_auth_token", "active",
+    "open_time", "close_time", "pdf_url", "owner_template_name", "owner_template_lang",
+    "meta_access_token", "active",
 )
 
 
@@ -159,8 +161,13 @@ def _stamp() -> str:
 
 
 def bare_number(number: str) -> str:
-    """'whatsapp:+49 151 123' -> '+49151123'. Numbers are stored in this form."""
-    return re.sub(r"[^\d+]", "", (number or "").replace("whatsapp:", ""))
+    """
+    '+49 151 123', '49151123' or 'whatsapp:+49151123' -> '+49151123'. Numbers
+    are stored in this form. The Cloud API sends numbers without '+', so
+    every number goes through here before it is compared or stored.
+    """
+    digits = re.sub(r"\D", "", (number or "").replace("whatsapp:", ""))
+    return "+" + digits if digits else ""
 
 
 @contextmanager
@@ -190,6 +197,7 @@ def init_db(path: str = None) -> None:
         conn.execute("PRAGMA journal_mode = WAL")
         _migrate_legacy(conn)
         conn.executescript(SCHEMA)
+        _migrate_v2(conn)
         conn.execute(f"PRAGMA user_version = {SCHEMA_VERSION}")
 
 
@@ -198,7 +206,7 @@ def _migrate_legacy(conn) -> None:
     A database from the single-restaurant version (no restaurant_id) is kept,
     not converted in place: orders and items are renamed to legacy_* so the
     admin CLI can copy them into a restaurant (`admin.py import-legacy-orders`).
-    Conversations (2 h lifetime) and the Content SID cache are dropped.
+    Conversations (2 h lifetime) are dropped.
     """
     tables = {r["name"] for r in conn.execute("SELECT name FROM sqlite_master WHERE type='table'")}
     if "orders" not in tables:
@@ -210,7 +218,24 @@ def _migrate_legacy(conn) -> None:
     if "order_items" in tables:
         conn.execute("ALTER TABLE order_items RENAME TO legacy_order_items")
     conn.execute("DROP TABLE IF EXISTS conversations")
-    conn.execute("DROP TABLE IF EXISTS content_templates")
+
+
+def _migrate_v2(conn) -> None:
+    """
+    Twilio -> Meta Cloud API. Adds the new columns to an existing database;
+    the old Twilio columns and tables stay unused (SQLite cannot drop them
+    cheaply and nothing reads them).
+    """
+    def columns(table):
+        return {r["name"] for r in conn.execute(f"PRAGMA table_info({table})")}
+
+    for name in ("owner_template_name", "owner_template_lang", "meta_access_token"):
+        if name not in columns("restaurants"):
+            conn.execute(f"ALTER TABLE restaurants ADD COLUMN {name} TEXT")
+    if "phone_number_id" not in columns("restaurant_senders"):
+        conn.execute("ALTER TABLE restaurant_senders ADD COLUMN phone_number_id TEXT")
+    conn.execute("CREATE UNIQUE INDEX IF NOT EXISTS idx_senders_phone_number_id "
+                 "ON restaurant_senders(phone_number_id) WHERE phone_number_id IS NOT NULL")
 
 
 # ---------------------------------------------------------------------------
@@ -265,7 +290,8 @@ def list_restaurants() -> list:
         rows = conn.execute(
             """
             SELECT r.id, r.slug, r.name, r.active,
-                   (SELECT group_concat(sender, ', ') FROM restaurant_senders s
+                   (SELECT group_concat(sender || ' [' || coalesce(phone_number_id, 'no id') || ']', ', ')
+                      FROM restaurant_senders s
                      WHERE s.restaurant_id = r.id AND s.active = 1) AS senders,
                    (SELECT max(version) FROM menus m
                      WHERE m.restaurant_id = r.id AND m.is_active = 1) AS menu_version
@@ -275,23 +301,35 @@ def list_restaurants() -> list:
         return [dict(r) for r in rows]
 
 
-def add_sender(restaurant_id: int, sender: str) -> None:
-    """Route a WhatsApp number to this restaurant. A number belongs to one restaurant only."""
+def add_sender(restaurant_id: int, sender: str, phone_number_id: str = None) -> None:
+    """
+    Route a WhatsApp number to this restaurant. A number (and its Meta
+    phone_number_id) belongs to one restaurant only.
+    """
     number = bare_number(sender)
     if not number:
         raise ValueError("sender number is empty")
+    phone_number_id = (phone_number_id or "").strip() or None
     with connect() as conn:
         row = conn.execute("SELECT restaurant_id FROM restaurant_senders WHERE sender = ?",
                            (number,)).fetchone()
         if row and row["restaurant_id"] != restaurant_id:
             raise ValueError(f"{number} already belongs to restaurant {row['restaurant_id']}")
+        if phone_number_id:
+            other = conn.execute(
+                "SELECT restaurant_id, sender FROM restaurant_senders WHERE phone_number_id = ?",
+                (phone_number_id,)).fetchone()
+            if other and other["sender"] != number:
+                raise ValueError(f"phone_number_id {phone_number_id} already belongs to "
+                                 f"{other['sender']} (restaurant {other['restaurant_id']})")
         conn.execute(
             """
-            INSERT INTO restaurant_senders (sender, restaurant_id, active, created_at)
-            VALUES (?, ?, 1, ?)
-            ON CONFLICT(sender) DO UPDATE SET active = 1
+            INSERT INTO restaurant_senders (sender, restaurant_id, phone_number_id, active, created_at)
+            VALUES (?, ?, ?, 1, ?)
+            ON CONFLICT(sender) DO UPDATE SET active = 1,
+                phone_number_id = coalesce(excluded.phone_number_id, phone_number_id)
             """,
-            (number, restaurant_id, _stamp()),
+            (number, restaurant_id, phone_number_id, _stamp()),
         )
 
 
@@ -302,23 +340,35 @@ def deactivate_sender(sender: str) -> bool:
         return cur.rowcount == 1
 
 
-def restaurant_for_sender(sender: str):
+def restaurant_for_phone_number_id(phone_number_id: str):
     """
-    The restaurant row behind an active number, else None. Paused restaurants
-    (active = 0) are returned too: their owner can still decide open orders.
+    The restaurant row behind an active Meta phone_number_id, plus that
+    number as "sender", else None. Paused restaurants (active = 0) are
+    returned too: their owner can still decide open orders.
     """
-    number = bare_number(sender)
-    if not number:
+    if not phone_number_id:
         return None
     with connect() as conn:
         row = conn.execute(
             """
-            SELECT r.* FROM restaurant_senders s JOIN restaurants r ON r.id = s.restaurant_id
-            WHERE s.sender = ? AND s.active = 1
+            SELECT r.*, s.sender AS sender, s.phone_number_id AS phone_number_id
+            FROM restaurant_senders s JOIN restaurants r ON r.id = s.restaurant_id
+            WHERE s.phone_number_id = ? AND s.active = 1
             """,
-            (number,),
+            (str(phone_number_id),),
         ).fetchone()
         return dict(row) if row else None
+
+
+def primary_sender(restaurant_id: int):
+    """(sender, phone_number_id) of the restaurant's first active Cloud API number, or None."""
+    with connect() as conn:
+        row = conn.execute(
+            "SELECT sender, phone_number_id FROM restaurant_senders WHERE restaurant_id = ? "
+            "AND active = 1 AND phone_number_id IS NOT NULL ORDER BY created_at, sender LIMIT 1",
+            (restaurant_id,),
+        ).fetchone()
+        return (row["sender"], row["phone_number_id"]) if row else None
 
 
 # ---------------------------------------------------------------------------
@@ -586,48 +636,82 @@ def import_legacy_orders(restaurant_id: int) -> int:
 
 
 # ---------------------------------------------------------------------------
-# Twilio Content SID cache
+# Inbox: incoming messages, stored by the webhook, handled by the worker
 # ---------------------------------------------------------------------------
 
-def get_content_sid(restaurant_id: int, content_hash: str):
-    with connect() as conn:
-        row = conn.execute(
-            "SELECT sid FROM content_templates WHERE restaurant_id = ? AND content_hash = ?",
-            (restaurant_id, content_hash),
-        ).fetchone()
-        return row["sid"] if row else None
+INBOX_TTL = timedelta(days=8)          # Meta retries a webhook for up to 7 days
+INBOX_STALE = timedelta(minutes=5)     # a "working" row this old was left by a crash
+INBOX_PENDING = "pending"
+INBOX_WORKING = "working"
+INBOX_DONE = "done"
+INBOX_FAILED = "failed"
 
 
-def save_content_sid(restaurant_id: int, content_hash: str, sid: str) -> None:
+def enqueue_inbound(restaurant_id: int, wamid: str, phone_number_id: str, phone: str,
+                    payload: dict) -> bool:
+    """Store an incoming message. False if this wamid was seen before (retry or replay)."""
+    stamp = _stamp()
     with connect() as conn:
-        conn.execute(
-            "INSERT OR REPLACE INTO content_templates (restaurant_id, content_hash, sid, created_at) "
-            "VALUES (?, ?, ?, ?)",
-            (restaurant_id, content_hash, sid, _stamp()),
+        conn.execute("DELETE FROM inbox WHERE received_at < ? AND status IN (?, ?)",
+                     ((_now() - INBOX_TTL).isoformat(timespec="seconds"), INBOX_DONE, INBOX_FAILED))
+        cur = conn.execute(
+            "INSERT OR IGNORE INTO inbox (restaurant_id, wamid, phone_number_id, phone, payload, "
+            "status, received_at, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
+            (restaurant_id, wamid, phone_number_id, bare_number(phone),
+             json.dumps(payload, ensure_ascii=False), INBOX_PENDING, stamp, stamp),
         )
+        return cur.rowcount == 1
+
+
+def claim_inbound():
+    """
+    Take the oldest pending message whose customer has no message in work, so
+    one customer's messages are handled one after the other even with several
+    worker processes. Returns the row as a dict (payload decoded) or None.
+    This is the worker's queue across all restaurants; handling then goes
+    through the row's own restaurant_id.
+    """
+    with connect() as conn:
+        conn.execute("BEGIN IMMEDIATE")
+        conn.execute("UPDATE inbox SET status = ?, updated_at = ? WHERE status = ? AND updated_at < ?",
+                     (INBOX_PENDING, _stamp(), INBOX_WORKING,
+                      (_now() - INBOX_STALE).isoformat(timespec="seconds")))
+        row = conn.execute(
+            """
+            SELECT * FROM inbox i WHERE i.status = ?
+              AND NOT EXISTS (SELECT 1 FROM inbox w WHERE w.status = ?
+                              AND w.restaurant_id = i.restaurant_id AND w.phone = i.phone)
+            ORDER BY i.id LIMIT 1
+            """,
+            (INBOX_PENDING, INBOX_WORKING),
+        ).fetchone()
+        if row is None:
+            return None
+        conn.execute("UPDATE inbox SET status = ?, updated_at = ? WHERE id = ?",
+                     (INBOX_WORKING, _stamp(), row["id"]))
+        item = dict(row)
+        item["payload"] = json.loads(item["payload"])
+        return item
+
+
+def finish_inbound(restaurant_id: int, inbox_id: int, ok: bool = True) -> None:
+    """Mark a message handled (or failed) and erase its content; the row stays for dedupe."""
+    with connect() as conn:
+        conn.execute("UPDATE inbox SET status = ?, payload = '', updated_at = ? "
+                     "WHERE restaurant_id = ? AND id = ?",
+                     (INBOX_DONE if ok else INBOX_FAILED, _stamp(), restaurant_id, inbox_id))
+
+
+def inbox_counts(restaurant_id: int) -> dict:
+    with connect() as conn:
+        rows = conn.execute("SELECT status, count(*) AS n FROM inbox WHERE restaurant_id = ? "
+                            "GROUP BY status", (restaurant_id,)).fetchall()
+        return {r["status"]: r["n"] for r in rows}
 
 
 # ---------------------------------------------------------------------------
 # Usage (billing)
 # ---------------------------------------------------------------------------
-
-PROCESSED_TTL = timedelta(days=2)
-
-
-def mark_processed(restaurant_id: int, message_sid: str) -> bool:
-    """Record a Twilio MessageSid; False if it was handled before (retry or replay)."""
-    if not message_sid:
-        return True
-    with connect() as conn:
-        conn.execute("DELETE FROM processed_messages WHERE created_at < ?",
-                     ((_now() - PROCESSED_TTL).isoformat(timespec="seconds"),))
-        cur = conn.execute(
-            "INSERT OR IGNORE INTO processed_messages (restaurant_id, message_sid, created_at) "
-            "VALUES (?, ?, ?)",
-            (restaurant_id, message_sid, _stamp()),
-        )
-        return cur.rowcount == 1
-
 
 USAGE_CLAUDE = "claude"
 USAGE_OUTBOUND = "outbound"

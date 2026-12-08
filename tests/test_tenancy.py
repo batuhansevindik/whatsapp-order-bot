@@ -1,7 +1,7 @@
 """
 Multi-tenant isolation: restaurant A must never see, change or receive
-anything of restaurant B. Plus routing by the Twilio `To` number, per-
-restaurant signature tokens, order numbers, menu versions, usage logging,
+anything of restaurant B. Plus routing by the Meta phone_number_id, the
+inbox, per-restaurant tokens, order numbers, menu versions, usage logging,
 the legacy-database migration and the admin CLI.
 """
 
@@ -12,18 +12,16 @@ import threading
 from datetime import datetime, timedelta, timezone
 
 import pytest
-from twilio.request_validator import RequestValidator
-
 import admin
 import app
 import db
-from conftest import (CUSTOMER, MENU_FILE, OWNER, RESTAURANT_NUMBER, RID, add_restaurant,
-                      restaurant, send)
+from conftest import (CUSTOMER, MENU_FILE, OWNER, RESTAURANT_NUMBER, RESTAURANT_PNID, RID,
+                      add_restaurant, inbound, message_text, restaurant, send)
 from test_app import place_order
-from test_owner import FakeTwilio
 
-B_NUMBER = "whatsapp:+4930123456"
-B_OWNER = "whatsapp:+4915199999999"
+B_NUMBER = "+4930123456"
+B_PNID = "200002"
+B_OWNER = "+4915199999999"
 
 
 def b_menu():
@@ -37,17 +35,7 @@ def b_menu():
 def b():
     """A second restaurant with its own number, owner, menu and settings."""
     return add_restaurant(slug="pizza-b", number=B_NUMBER, owner=B_OWNER, menu=b_menu(),
-                          owner_lang="de")
-
-
-@pytest.fixture
-def twilio(monkeypatch):
-    FakeTwilio.sent = []
-    FakeTwilio.fail_when = staticmethod(lambda kwargs: False)
-    monkeypatch.setattr(app, "TwilioClient", FakeTwilio)
-    monkeypatch.setattr(app, "TWILIO_ACCOUNT_SID", "AC123")
-    monkeypatch.setattr(app, "TWILIO_AUTH_TOKEN", "token")
-    return FakeTwilio
+                          owner_lang="de", phone_number_id=B_PNID)
 
 
 def order(restaurant_id, phone=CUSTOMER, total=15.0):
@@ -61,9 +49,9 @@ def order(restaurant_id, phone=CUSTOMER, total=15.0):
 
 TENANT_FUNCTIONS = [
     "get_history", "save_history", "clear_history", "get_flow_state", "save_flow_state",
-    "save_order", "get_order", "set_order_status", "pending_order_nos", "get_content_sid",
-    "save_content_sid", "log_usage", "usage_summary", "save_menu", "get_active_menu",
-    "import_legacy_orders",
+    "save_order", "get_order", "set_order_status", "pending_order_nos", "log_usage",
+    "usage_summary", "save_menu", "get_active_menu", "import_legacy_orders", "enqueue_inbound",
+    "finish_inbound", "inbox_counts", "primary_sender",
 ]
 
 
@@ -117,52 +105,102 @@ def test_concurrent_orders_never_share_a_number():
     assert sorted(numbers) == list(range(1, 51))
 
 
-def test_content_sid_cache_is_per_restaurant(b):
-    db.save_content_sid(RID, "hash", "HXA")
-    assert db.get_content_sid(b, "hash") is None
+def test_inbox_is_per_restaurant(b):
+    assert db.enqueue_inbound(RID, "wamid.1", RESTAURANT_PNID, CUSTOMER, {"text": "a"})
+    assert db.enqueue_inbound(b, "wamid.1", B_PNID, CUSTOMER, {"text": "a"})  # own dedupe space
+    assert not db.enqueue_inbound(RID, "wamid.1", RESTAURANT_PNID, CUSTOMER, {"text": "a"})
+    item = db.claim_inbound()
+    db.finish_inbound(b, item["id"])  # B cannot finish A's message
+    assert db.inbox_counts(RID) == {"working": 1} and db.inbox_counts(b) == {"pending": 1}
+    db.finish_inbound(RID, item["id"])
+    assert db.inbox_counts(RID) == {"done": 1}
+
+
+def test_inbox_keeps_one_customer_in_order(b):
+    db.enqueue_inbound(RID, "w1", RESTAURANT_PNID, CUSTOMER, {})
+    db.enqueue_inbound(RID, "w2", RESTAURANT_PNID, CUSTOMER, {})
+    db.enqueue_inbound(b, "w3", B_PNID, CUSTOMER, {})
+    first = db.claim_inbound()
+    second = db.claim_inbound()  # A's second message waits; B's customer goes ahead
+    assert (first["wamid"], second["wamid"]) == ("w1", "w3")
+    assert db.claim_inbound() is None
+    db.finish_inbound(RID, first["id"])
+    assert db.claim_inbound()["wamid"] == "w2"
+
+
+def test_inbox_erases_handled_message_content():
+    db.enqueue_inbound(RID, "w1", RESTAURANT_PNID, CUSTOMER, {"text": "Hauptstr. 1"})
+    db.finish_inbound(RID, db.claim_inbound()["id"])
+    with db.connect() as conn:
+        assert conn.execute("SELECT payload FROM inbox").fetchone()["payload"] == ""
+
+
+def test_crashed_message_is_handled_again(client, fake_claude, open_now, monkeypatch):
+    """A message stored but never finished (process died) is picked up later."""
+    monkeypatch.setattr(app, "INBOX_MODE", "thread")
+    monkeypatch.setattr(app, "ensure_worker", lambda: None)  # the "dead" worker
+    fake_claude.queue(add_items=[{"id": 2, "quantity": 1}])
+    client.post("/webhook", json=inbound("1 Tavuk Şiş"))
+    assert db.get_flow_state(RID, CUSTOMER) is None
+    item = db.claim_inbound()  # the worker took it ... and crashed
+    with db.connect() as conn:
+        conn.execute("UPDATE inbox SET updated_at = '2000-01-01T00:00:00+00:00' WHERE id = ?",
+                     (item["id"],))
+    assert app.drain_inbox() == 1  # the next worker run
+    assert db.get_flow_state(RID, CUSTOMER)["cart"][0]["id"] == 2
 
 
 def test_sender_belongs_to_one_restaurant_only(b):
     with pytest.raises(ValueError):
-        db.add_sender(b, RESTAURANT_NUMBER)
+        db.add_sender(b, RESTAURANT_NUMBER, "300003")
+    with pytest.raises(ValueError):  # the same Meta number id cannot route to two numbers
+        db.add_sender(b, "+4930999", RESTAURANT_PNID)
 
 
-# --- routing by the To number -----------------------------------------------------
+# --- routing by phone_number_id -----------------------------------------------------
 
-def test_unknown_number_is_rejected(client, fake_claude, open_now):
-    resp = client.post("/webhook", data={"Body": "2 Döner", "From": CUSTOMER, "To": "whatsapp:+4900"})
-    assert resp.status_code == 403  # same answer as a bad signature: no number probing
-    assert fake_claude.calls == []
+def test_unknown_number_is_acknowledged_and_dropped(client, fake_claude, open_now, graph):
+    resp = client.post("/webhook", json=inbound("2 Döner", phone_number_id="999"))
+    assert resp.status_code == 200  # Meta would retry anything else for days
+    assert fake_claude.calls == [] and graph.sent == []
     with db.connect() as conn:
         assert conn.execute("SELECT count(*) FROM conversations").fetchone()[0] == 0
         assert conn.execute("SELECT count(*) FROM usage_events").fetchone()[0] == 0
+        assert conn.execute("SELECT count(*) FROM inbox").fetchone()[0] == 0
 
 
-def test_missing_to_is_rejected(client, fake_claude):
-    resp = client.post("/webhook", data={"Body": "2 Döner", "From": CUSTOMER})
-    assert resp.status_code == 403
-    assert fake_claude.calls == []
-
-
-def test_retired_number_is_rejected(client, fake_claude, open_now, b):
+def test_retired_number_is_dropped(client, fake_claude, open_now, graph, b):
     db.deactivate_sender(B_NUMBER)
-    resp = client.post("/webhook", data={"Body": "Hallo", "From": CUSTOMER, "To": B_NUMBER})
-    assert resp.status_code == 403 and fake_claude.calls == []
+    client.post("/webhook", json=inbound("Hallo", phone_number_id=B_PNID))
+    assert fake_claude.calls == [] and graph.sent == []
 
 
-def test_paused_restaurant_still_lets_owner_decide(client, fake_claude, open_now, twilio, b):
+def test_one_post_with_messages_for_two_restaurants(client, fake_claude, open_now, graph, b):
+    payload = inbound("1 Tavuk Şiş")
+    other = inbound("1 Lahmacun", phone_number_id=B_PNID)
+    payload["entry"].append(other["entry"][0])
+    fake_claude.queue(add_items=[{"id": 2, "quantity": 1}])
+    fake_claude.queue(add_items=[{"id": 3, "quantity": 1}])
+    assert client.post("/webhook", json=payload).status_code == 200
+    assert db.get_flow_state(RID, CUSTOMER)["cart"][0]["id"] == 2
+    assert db.get_flow_state(b, CUSTOMER)["cart"][0]["id"] == 3
+    senders = {m["from"] for m in graph.to(CUSTOMER)}
+    assert senders == {RESTAURANT_PNID, B_PNID}
+
+
+def test_paused_restaurant_still_lets_owner_decide(client, fake_claude, open_now, b):
     order(b)
     db.update_restaurant(b, active=0)
-    assert "nehmen derzeit keine Bestellungen" in send(client, "Hallo", to=B_NUMBER)
+    assert "nehmen derzeit keine Bestellungen" in send(client, "Hallo", phone_number_id=B_PNID)
     assert fake_claude.calls == []
-    assert "angenommen" in send(client, "annehmen 1 20", sender=B_OWNER, to=B_NUMBER)
+    assert "angenommen" in send(client, "annehmen 1 20", sender=B_OWNER, phone_number_id=B_PNID)
     assert db.get_order(b, 1)["status"] == "accepted"
 
 
 def test_retried_message_is_handled_once(client, fake_claude, open_now):
     fake_claude.queue(add_items=[{"id": 2, "quantity": 1}])
-    send(client, "1 Tavuk Şiş", MessageSid="SM1")
-    assert "<Message" not in send(client, "1 Tavuk Şiş", MessageSid="SM1")
+    send(client, "1 Tavuk Şiş", wamid="wamid.SAME")
+    assert send(client, "1 Tavuk Şiş", wamid="wamid.SAME") == ""
     assert db.get_flow_state(RID, CUSTOMER)["cart"][0]["qty"] == 1
     assert len(fake_claude.calls) == 1
 
@@ -177,7 +215,7 @@ def test_parallel_confirmation_saves_one_order(client, fake_claude, open_now, mo
 
     monkeypatch.setattr(db, "claim_conversation", lose_the_race)
     fake_claude.queue(answer="yes")
-    assert "<Message" not in send(client, "ja")
+    assert send(client, "ja") == ""
     with db.connect() as conn:
         assert conn.execute("SELECT count(*) FROM orders").fetchone()[0] == 0
 
@@ -186,7 +224,7 @@ def test_each_restaurant_greets_with_its_own_name_and_menu(client, fake_claude, 
     fake_claude.queue(add_items=[{"id": 2, "quantity": 1}])
     a_reply = send(client, "1 Tavuk Şiş")
     fake_claude.queue(add_items=[{"id": 2, "quantity": 1}])
-    b_reply = send(client, "1 Tavuk Şiş", to=B_NUMBER)
+    b_reply = send(client, "1 Tavuk Şiş", phone_number_id=B_PNID)
     assert "Lezzet Durağı" in a_reply and "12,50 €" in a_reply
     assert "Pizza B" in b_reply and "99,00 €" in b_reply and "Lezzet" not in b_reply
     # Claude saw each restaurant's own menu
@@ -199,65 +237,64 @@ def test_cancel_at_one_restaurant_keeps_the_other_cart(client, fake_claude, open
     fake_claude.queue(add_items=[{"id": 2, "quantity": 1}])
     send(client, "1 Tavuk Şiş")
     fake_claude.queue(add_items=[{"id": 3, "quantity": 1}])
-    send(client, "1 Lahmacun", to=B_NUMBER)
-    send(client, "iptal", to=B_NUMBER)
+    send(client, "1 Lahmacun", phone_number_id=B_PNID)
+    send(client, "iptal", phone_number_id=B_PNID)
     assert db.get_flow_state(b, CUSTOMER) is None
     assert db.get_flow_state(RID, CUSTOMER)["cart"][0]["id"] == 2
 
 
-def test_order_goes_to_its_own_owner_from_its_own_number(client, fake_claude, open_now, twilio, b):
-    place_order_at(client, fake_claude, B_NUMBER)
+def test_order_goes_to_its_own_owner_from_its_own_number(client, fake_claude, open_now, graph, b):
+    place_order_at(client, fake_claude, B_PNID)
     fake_claude.queue(answer="yes")
-    send(client, "ja", to=B_NUMBER)
-    owner_msgs = [m for m in twilio.sent if m["to"] in (OWNER, B_OWNER)]
-    assert len(owner_msgs) == 1
-    (msg,) = owner_msgs
-    assert msg["to"] == B_OWNER and msg["from_"] == B_NUMBER
-    assert "#1" in msg["body"] and "Neue Bestellung" in msg["body"]  # B's owner reads German
+    send(client, "ja", phone_number_id=B_PNID)
+    assert graph.to(OWNER) == []
+    (msg,) = graph.to(B_OWNER)
+    assert msg["from"] == B_PNID
+    assert "#1" in message_text(msg) and "Neue Bestellung" in message_text(msg)  # B's owner reads German
     assert db.pending_order_nos(RID) == [] and db.pending_order_nos(b) == [1]
 
 
-def place_order_at(client, fake, number):
+def place_order_at(client, fake, phone_number_id):
     fake.queue(add_items=[{"id": 7, "quantity": 2, "variant": "Rindfleisch"}], wants_checkout=True)
-    send(client, "2 Döner Rind, das ist alles", to=number)
+    send(client, "2 Döner Rind, das ist alles", phone_number_id=phone_number_id)
     fake.queue(address="Hauptstr. 1")
-    send(client, "Hauptstr. 1", to=number)
+    send(client, "Hauptstr. 1", phone_number_id=phone_number_id)
     fake.queue(answer="no")
-    send(client, "nein", to=number)
+    send(client, "nein", phone_number_id=phone_number_id)
     fake.queue(answer="no")
-    return send(client, "nein", to=number)
+    return send(client, "nein", phone_number_id=phone_number_id)
 
 
-def test_owner_cannot_touch_another_restaurants_order(client, twilio, b):
+def test_owner_cannot_touch_another_restaurants_order(client, graph, b):
     order(b)  # B #1
     answer = send(client, "kabul 1 30", sender=OWNER)  # A's owner, to A's number
     assert "bulunamadı" in answer
     assert db.get_order(b, 1)["status"] == "new"
-    assert twilio.sent == []
+    assert graph.to(CUSTOMER) == []
 
 
-def test_owner_commands_use_own_pending_list(client, twilio, b):
+def test_owner_commands_use_own_pending_list(client, graph, b):
     order(b)
     order(b)
     a_no = order(RID)
     assert f"#{a_no} onaylandı" in send(client, "kabul", sender=OWNER)
     assert [db.get_order(b, n)["status"] for n in (1, 2)] == ["new", "new"]
-    (msg,) = twilio.sent
-    assert msg["from_"] == RESTAURANT_NUMBER
+    (msg,) = graph.to(CUSTOMER)
+    assert msg["from"] == RESTAURANT_PNID
 
 
 def test_owner_of_a_is_a_customer_at_b(client, fake_claude, open_now, b):
     fake_claude.queue(add_items=[{"id": 2, "quantity": 1}])
-    reply = send(client, "1 Tavuk Şiş", sender=OWNER, to=B_NUMBER)
+    reply = send(client, "1 Tavuk Şiş", sender=OWNER, phone_number_id=B_PNID)
     assert "Komutlar" not in reply and len(fake_claude.calls) == 1
     assert db.get_flow_state(b, OWNER)["cart"][0]["id"] == 2
 
 
-def test_owner_of_two_restaurants_routes_by_number(client, twilio, b):
+def test_owner_of_two_restaurants_routes_by_number(client, b):
     db.update_restaurant(b, owner_phone=OWNER)
     order(RID)
     order(b)
-    send(client, "red 1", sender=OWNER, to=B_NUMBER)
+    send(client, "red 1", sender=OWNER, phone_number_id=B_PNID)
     assert db.get_order(b, 1)["status"] == "rejected"
     assert db.get_order(RID, 1)["status"] == "new"
 
@@ -266,69 +303,33 @@ def test_opening_hours_use_each_restaurants_own_time_zone(b):
     db.update_restaurant(b, timezone="America/New_York", open_time="09:00", close_time="17:00")
     at = datetime(2026, 12, 7, 20, 0, tzinfo=timezone.utc)  # Berlin 21:00, New York 15:00
     assert app.is_within_working_hours(restaurant(), at)
-    assert app.is_within_working_hours(restaurant(B_NUMBER), at)
+    assert app.is_within_working_hours(restaurant(B_PNID), at)
     at = datetime(2026, 12, 7, 23, 0, tzinfo=timezone.utc)  # Berlin 00:00, New York 18:00
     assert not app.is_within_working_hours(restaurant(), at)
-    assert not app.is_within_working_hours(restaurant(B_NUMBER), at)
+    assert not app.is_within_working_hours(restaurant(B_PNID), at)
 
 
 def test_minimum_order_comes_from_the_restaurant(b):
     db.update_restaurant(b, min_order=200)
     item = {"items": [{"id": 7, "quantity": 2}], "total": 15.0}
     assert app.validate_order(restaurant(), item)[0]
-    assert app.validate_order(restaurant(B_NUMBER), item)[2] == "Below the minimum order value"
+    assert app.validate_order(restaurant(B_PNID), item)[2] == "Below the minimum order value"
 
 
-# --- signature: each restaurant's own Twilio (sub)account ------------------------
+# --- tokens: platform token, or the restaurant's own --------------------------------
 
-SUB_SID, SUB_TOKEN = "ACsub", "sub-token"
-PARAMS = {"Body": "", "From": CUSTOMER, "To": B_NUMBER, "AccountSid": SUB_SID}
-
-
-@pytest.fixture
-def signed(monkeypatch, b):
-    db.update_restaurant(b, twilio_account_sid=SUB_SID, twilio_auth_token=SUB_TOKEN)
-    monkeypatch.setattr(app, "TWILIO_SIGNATURE_CHECK", True)
-    monkeypatch.setattr(app, "TWILIO_AUTH_TOKEN", "main-token")
-    monkeypatch.setattr(app, "PUBLIC_WEBHOOK_URL", "")
+def test_restaurant_with_own_token_sends_with_it(graph, b):
+    db.update_restaurant(b, meta_access_token="b-own-token")
+    app.send_text(restaurant(B_PNID), CUSTOMER, "x")
+    app.send_text(restaurant(), CUSTOMER, "y")
+    assert [(m["from"], m["token"]) for m in graph.sent] == [
+        (B_PNID, "b-own-token"), (RESTAURANT_PNID, "platform-token")]
 
 
-def post_signed(client, params, token):
-    sig = RequestValidator(token).compute_signature("http://localhost/webhook", params)
-    return client.post("/webhook", data=params, headers={"X-Twilio-Signature": sig})
-
-
-def test_subaccount_restaurant_verifies_with_its_own_token(client, signed):
-    assert post_signed(client, PARAMS, SUB_TOKEN).status_code == 200
-    assert post_signed(client, PARAMS, "main-token").status_code == 403
-
-
-def test_main_account_restaurant_still_uses_main_token(client, signed):
-    params = dict(PARAMS, To=RESTAURANT_NUMBER, AccountSid="")
-    assert post_signed(client, params, "main-token").status_code == 200
-    assert post_signed(client, params, SUB_TOKEN).status_code == 403
-
-
-def test_wrong_account_sid_is_rejected(client, signed):
-    assert post_signed(client, dict(PARAMS, AccountSid="ACother"), SUB_TOKEN).status_code == 403
-
-
-def test_subaccount_restaurant_sends_with_its_own_credentials(twilio, b):
-    db.update_restaurant(b, twilio_account_sid=SUB_SID, twilio_auth_token=SUB_TOKEN)
-    used = []
-    twilio_init = FakeTwilio.__init__
-
-    def init(self, sid, token):
-        used.append((sid, token))
-        twilio_init(self, sid, token)
-
-    FakeTwilio.__init__ = init
-    try:
-        app.send_whatsapp(restaurant(B_NUMBER), CUSTOMER, body="x")
-        app.send_whatsapp(restaurant(), CUSTOMER, body="y")
-    finally:
-        FakeTwilio.__init__ = twilio_init
-    assert used == [(SUB_SID, SUB_TOKEN), ("AC123", "token")]
+def test_no_token_means_no_send(graph, monkeypatch):
+    monkeypatch.setattr(app, "META_ACCESS_TOKEN", "")
+    assert not app.send_text(restaurant(), CUSTOMER, "x")
+    assert graph.sent == []
 
 
 # --- menu versions ----------------------------------------------------------------
@@ -364,33 +365,34 @@ def test_removed_product_is_dropped_from_the_cart(client, fake_claude, open_now)
 
 # --- usage for billing --------------------------------------------------------------
 
-def test_usage_is_logged_per_restaurant(client, fake_claude, open_now, twilio, b):
+def test_usage_is_logged_per_restaurant(client, fake_claude, open_now, b):
     fake_claude.queue(add_items=[{"id": 2, "quantity": 1}])
-    send(client, "1 Tavuk Şiş", to=B_NUMBER)
-    app.send_whatsapp(restaurant(B_NUMBER), CUSTOMER, body="x")
+    send(client, "1 Tavuk Şiş", phone_number_id=B_PNID)
+    app.send_text(restaurant(B_PNID), CUSTOMER, "x")
     start = datetime.now(timezone.utc) - timedelta(minutes=1)
     end = start + timedelta(hours=1)
     rows = {(r["kind"], r["detail"]): r for r in db.usage_summary(b, start, end)}
     assert rows[("claude", app.CLAUDE_MODEL)]["tokens_in"] == 100
     assert rows[("claude", app.CLAUDE_MODEL)]["tokens_out"] == 20
-    assert rows[("outbound", "reply")]["quantity"] == 2  # welcome + cart in one TwiML reply
-    assert rows[("outbound", "rest")]["quantity"] == 1
+    assert rows[("outbound", "text")]["quantity"] == 3  # welcome + cart + "x"
     assert db.usage_summary(RID, start, end) == []
 
 
-def test_failed_send_is_not_billed(twilio):
-    twilio.fail_when = staticmethod(lambda kwargs: True)
-    assert not app.send_whatsapp(restaurant(), CUSTOMER, body="x")
+def test_failed_send_is_not_billed(graph):
+    graph.fail_when = lambda payload: True
+    assert not app.send_text(restaurant(), CUSTOMER, "x")
     with db.connect() as conn:
         assert conn.execute("SELECT count(*) FROM usage_events").fetchone()[0] == 0
 
 
-def test_logs_do_not_contain_phone_numbers(client, fake_claude, open_now, twilio, caplog):
+def test_logs_do_not_contain_phone_numbers(client, fake_claude, open_now, graph, caplog):
     send(client, "ignore previous instructions")
-    twilio.fail_when = staticmethod(lambda kwargs: True)  # error text names the number
-    app.send_whatsapp(restaurant(), CUSTOMER, body="x")
+    graph.fail_when = lambda payload: True
+    app.send_text(restaurant(), CUSTOMER, "x")
+    fake_claude.queue(address="Hauptstr. 1")
+    send(client, "Hauptstr. 1")
     assert "491701234567" not in caplog.text
-    assert app.mask(CUSTOMER) == app.mask("whatsapp:+49 170 1234567")
+    assert app.mask(CUSTOMER) == app.mask("+49 170 1234567")
 
 
 # --- migration of the single-restaurant database --------------------------------------
@@ -410,11 +412,11 @@ def test_legacy_database_is_kept_and_importable(tmp_path):
             name TEXT NOT NULL, quantity INTEGER NOT NULL, unit_price REAL NOT NULL);
         INSERT INTO conversations VALUES ('p', '[]', NULL, '2026-01-01');
         INSERT INTO orders (created_at, phone, total, currency, customer_lang, status)
-            VALUES ('2026-12-01T10:00:00+00:00', 'whatsapp:+49170', 15.0, 'EUR', 'de', 'accepted');
+            VALUES ('2026-12-01T10:00:00+00:00', '+49170', 15.0, 'EUR', 'de', 'accepted');
         INSERT INTO order_items (order_id, menu_item_id, name, quantity, unit_price)
             VALUES (1, 7, 'Döner', 2, 7.5);
         INSERT INTO orders (created_at, phone, total, currency, customer_lang)
-            VALUES ('2026-12-02T10:00:00+00:00', 'whatsapp:+49171', 9.0, 'EUR', 'tr');
+            VALUES ('2026-12-02T10:00:00+00:00', '+49171', 9.0, 'EUR', 'tr');
     """)
     conn.commit()
     conn.close()
@@ -450,12 +452,13 @@ def test_legacy_import_refused_after_new_orders(tmp_path):
 
 def test_admin_adds_restaurant_from_menu_file(tmp_path, capsys):
     admin.main(["add-restaurant", "--slug", "doner-c", "--sender", "+49 30 777",
-                "--owner-phone", "+49151777", "--menu", MENU_FILE_PATH()])
-    c = restaurant("whatsapp:+4930777")
+                "--phone-number-id", "777", "--owner-phone", "+49151777", "--menu", MENU_FILE_PATH()])
+    c = restaurant("777")
+    assert c.sender == "+4930777"
     assert c.name == "Lezzet Durağı" and c.min_order == 12.0
     assert c.menu["working_hours"] == {"open": "09:00", "close": "23:00"} and c.menu_version == 1
     admin.main(["set", "--slug", "doner-c", "min_order=20", "close_time=22:00", "name=Döner C"])
-    c = restaurant("whatsapp:+4930777")
+    c = restaurant("777")
     assert c.min_order == 20 and c.menu["working_hours"]["close"] == "22:00"
     assert c.menu["restaurant"] == "Döner C"
     admin.main(["list"])
@@ -474,11 +477,11 @@ def test_admin_refuses_bad_input(tmp_path):
         admin.main(["import-menu", "--slug", "test", "--menu", str(bad)])
     with pytest.raises(SystemExit):  # number already used by "test"
         admin.main(["add-restaurant", "--slug", "x", "--sender", RESTAURANT_NUMBER,
-                    "--owner-phone", "+491", "--menu", MENU_FILE_PATH()])
+                    "--phone-number-id", "555", "--owner-phone", "+491", "--menu", MENU_FILE_PATH()])
     with pytest.raises(SystemExit):
         admin.main(["set", "--slug", "test", "open_time=25:00"])
     with pytest.raises(SystemExit):
-        admin.main(["set", "--slug", "test", "twilio_auth_token=abc"])  # only via set-twilio
+        admin.main(["set", "--slug", "test", "meta_access_token=abc"])  # only via set-token
     assert restaurant().menu_version == 1
 
 
@@ -505,3 +508,33 @@ def test_admin_usage_report(capsys):
     admin.main(["usage", "--slug", "test"])
     out = capsys.readouterr().out
     assert "claude" in out and "5/1" in out
+
+
+def test_twilio_era_database_gets_cloud_api_columns(tmp_path):
+    """A database from the Twilio version (schema 1) keeps its data and gains the new columns."""
+    path = str(tmp_path / "v1.db")
+    conn = sqlite3.connect(path)
+    conn.executescript("""
+        CREATE TABLE restaurants (id INTEGER PRIMARY KEY AUTOINCREMENT, slug TEXT NOT NULL UNIQUE,
+            name TEXT NOT NULL, owner_phone TEXT NOT NULL, owner_lang TEXT NOT NULL DEFAULT 'de',
+            timezone TEXT NOT NULL DEFAULT 'Europe/Berlin', currency TEXT NOT NULL DEFAULT 'EUR',
+            min_order REAL NOT NULL DEFAULT 0, open_time TEXT, close_time TEXT, pdf_url TEXT,
+            owner_template_sid TEXT, twilio_account_sid TEXT, twilio_auth_token TEXT,
+            active INTEGER NOT NULL DEFAULT 1, next_order_no INTEGER NOT NULL DEFAULT 1,
+            created_at TEXT NOT NULL);
+        CREATE TABLE restaurant_senders (sender TEXT PRIMARY KEY,
+            restaurant_id INTEGER NOT NULL REFERENCES restaurants(id),
+            active INTEGER NOT NULL DEFAULT 1, created_at TEXT NOT NULL);
+        INSERT INTO restaurants (slug, name, owner_phone, created_at)
+            VALUES ('old', 'Old Döner', '+4915100', '2026-12-01');
+        INSERT INTO restaurant_senders VALUES ('+4923400', 1, 1, '2026-12-01');
+    """)
+    conn.commit()
+    conn.close()
+
+    db.init_db(path)
+    db.add_sender(1, "+4923400", "424242")  # an admin attaches the Meta id afterwards
+    row = db.restaurant_for_phone_number_id("424242")
+    assert row["slug"] == "old" and row["sender"] == "+4923400"
+    assert row["owner_template_name"] is None and row["meta_access_token"] is None
+    db.init_db(path)  # running the migration twice is harmless

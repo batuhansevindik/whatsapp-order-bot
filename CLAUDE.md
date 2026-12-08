@@ -10,15 +10,17 @@ Uber Eats. Current target: an MVP that one real restaurant can use daily.
 
 ## Stack and layout
 
-- Python, Flask, Twilio (WhatsApp), Anthropic SDK, SQLite.
-- `app.py` — Flask `/webhook`: restaurant from `To`, signature check, pre-filter,
-  cancel, hours, calls Claude, runs the flow, saves the order, notifies the owner.
+- Python, Flask, Meta WhatsApp Cloud API (direct, no Twilio), Anthropic SDK, SQLite.
+- `app.py` — Flask `/webhook`: signature check, stores messages in the inbox, 200 at once;
+  worker: restaurant from `phone_number_id`, pre-filter, cancel, hours, calls Claude,
+  runs the flow, saves the order, notifies the owner.
+- `whatsapp_cloud.py` — Cloud API: webhook parsing, X-Hub-Signature-256, message payloads, send.
 - `tenants.py` — the `Restaurant` object built per request (settings + active menu).
 - `admin.py` — CLI: add restaurant, numbers, menu import, settings, usage.
 - `order_flow.py` — the order state machine
-  (`CART → VARIANT → ADDRESS → DRINK → NOTE → CONFIRM → DONE`). No Flask/Twilio/DB imports.
+  (`CART → VARIANT → ADDRESS → DRINK → NOTE → CONFIRM → DONE`). No Flask/HTTP/DB imports.
 - `owner_commands.py` — owner replies (`kabul 12 30`, `red 12`).
-- `db.py` — all SQL (SQLite): restaurants, senders, menus, conversations, orders, usage. Path: `DB_PATH`, default `data/bot.db`.
+- `db.py` — all SQL (SQLite): restaurants, senders, menus, conversations, orders, inbox, usage. Path: `DB_PATH`, default `data/bot.db`.
 - `menu.json` — sample menu; imported into the DB with `admin.py`, not read at runtime.
 - `tests/` — pytest. Claude is a fake client (`tests/conftest.py`), no keys needed.
 
@@ -43,13 +45,13 @@ python app.py                # local server on :5000 (needs .env)
 4. **Order-only bot.** Meta bans general-purpose AI assistants on the WhatsApp
    Business API (since 2026-01-15). Off-topic requests get a short refusal,
    never an open chat.
-5. **Security on the webhook.** Keep the `X-Twilio-Signature` check on
-   (`TWILIO_SIGNATURE_CHECK=off` only in tests/local). Keep the injection
+5. **Security on the webhook.** Keep the `X-Hub-Signature-256` check on
+   (`META_SIGNATURE_CHECK=off` only in tests/local). Keep the injection
    pre-filter before any model call.
 6. **Germany defaults.** Time zone `Europe/Berlin` (per restaurant),
    currency EUR, store money as numbers and format only for display.
 7. **Multi-tenant.** One deployment serves many restaurants, resolved from the
-   Twilio `To` number. Every `db.py` function that touches tenant data takes
+   Meta `phone_number_id` of each message. Every `db.py` function that touches tenant data takes
    `restaurant_id` as its first, required argument; no SQL outside `db.py`;
    no restaurant setting in env vars or module globals. Add an isolation test
    in `tests/test_tenancy.py` for every new table or query.
@@ -62,7 +64,7 @@ python app.py                # local server on :5000 (needs .env)
 
 - Small PRs, one topic each, with tests for every new state, command or rule.
 - Read the code before changing it; README is user-facing, keep it in sync.
-- Pricing, Meta policy and Twilio rules change: verify with a web search, do
+- Pricing and Meta policy change: verify with a web search, do
   not rely on memory.
 
 ## Agent roles and workflow
@@ -74,7 +76,7 @@ Role definitions live in `.claude/agents/`. Use them by name, e.g.
 |---|---|
 | `architect` | Data model, multi-tenant, scaling, tradeoffs. Writes plans, no code. |
 | `restaurant-owner` | Busy döner shop owner: would I use this, is it better than Lieferando? |
-| `compliance-cost` | Meta/WhatsApp policy, Twilio/Meta pricing, DSGVO, German law. Per-feature cost. |
+| `compliance-cost` | Meta/WhatsApp policy and pricing, DSGVO, German law. Per-feature cost. |
 | `red-team` | Attacks plans and PRs. Must find at least 3 serious problems. No praise. |
 | `qa` | Adversarial customer conversations (mixed TR/DE, mind changes, junk) and edge-case tests. |
 
