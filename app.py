@@ -77,8 +77,13 @@ CONVERSATION_TTL = timedelta(hours=2)
 
 app = Flask(__name__)
 
-# Anthropic client (leave None if no key; checked at call time).
-anthropic_client = anthropic.Anthropic(api_key=ANTHROPIC_API_KEY) if ANTHROPIC_API_KEY else None
+# Anthropic client (leave None if no key; checked at call time). A short
+# timeout: one worker handles messages one by one, so a hanging call must not
+# hold up every restaurant (and must end well before db.INBOX_STALE).
+anthropic_client = anthropic.Anthropic(api_key=ANTHROPIC_API_KEY, timeout=20.0, max_retries=1) \
+    if ANTHROPIC_API_KEY else None
+# A message whose handling raised is tried this many times in total.
+MAX_ATTEMPTS = 3
 
 # Restaurants, menus, conversation state and orders live in SQLite (see
 # db.py). Add restaurants with the admin CLI (admin.py).
@@ -454,11 +459,12 @@ def access_token(restaurant: tenants.Restaurant) -> str:
     return restaurant.meta_access_token or META_ACCESS_TOKEN
 
 
-def send(restaurant: tenants.Restaurant, payload: dict, kind: str) -> bool:
+def send(restaurant: tenants.Restaurant, payload: dict, kind: str):
     """
-    Send one Cloud API message from the restaurant's own number. Returns True
-    on success. Every sent message is logged for billing, by kind
-    (text | list | buttons | document | template).
+    Send one Cloud API message from the restaurant's own number. Returns
+    Meta's message id on success (truthy), None on failure. Every sent
+    message is logged for billing, by kind (text | list | buttons | document
+    | template).
     """
     ok = whatsapp_cloud.post(restaurant.phone_number_id, access_token(restaurant), payload,
                              META_GRAPH_VERSION)
@@ -470,7 +476,7 @@ def send(restaurant: tenants.Restaurant, payload: dict, kind: str) -> bool:
     return ok
 
 
-def send_text(restaurant: tenants.Restaurant, to: str, body: str) -> bool:
+def send_text(restaurant: tenants.Restaurant, to: str, body: str):
     return send(restaurant, whatsapp_cloud.text_payload(to, body), "text")
 
 
@@ -541,12 +547,43 @@ def notify_owner(restaurant: tenants.Restaurant, order_no: int, sender: str, ord
             restaurant.owner_phone, restaurant.owner_template_name,
             restaurant.owner_template_lang or owner_lang(restaurant),
             owner_template_variables(restaurant, order_no, sender, order, total))
-        if send(restaurant, payload, "template"):
+        wamid = send(restaurant, payload, "template")
+        if wamid:
+            db.set_owner_notice(restaurant.id, order_no, "template", wamid)
             return True
         logger.warning("Owner template failed for %s order #%s; trying a free-form message.",
                        restaurant.slug, order_no)
-    return send_text(restaurant, restaurant.owner_phone,
-                     owner_summary_text(restaurant, order_no, sender, order, total, lang))
+    wamid = send_text(restaurant, restaurant.owner_phone,
+                      owner_summary_text(restaurant, order_no, sender, order, total, lang))
+    db.set_owner_notice(restaurant.id, order_no, "text" if wamid else "failed", wamid)
+    return bool(wamid)
+
+
+def handle_failed_delivery(restaurant: tenants.Restaurant, failed: dict) -> None:
+    """
+    Meta accepted an owner notification but could not deliver it (template
+    paused or rejected, owner's 24 h window closed, ...). After a failed
+    template the free-form summary is tried; if that fails too, the order is
+    marked owner_notice='failed' and an error is logged.
+    """
+    order = db.order_for_owner_wamid(restaurant.id, failed["id"])
+    if order is None:
+        return  # a customer message that did not arrive: nothing to recover
+    order_no = order["order_no"]
+    logger.error("Owner notification for %s order #%s failed after sending (code %s).",
+                 restaurant.slug, order_no, failed.get("code"))
+    if order.get("owner_notice") == "template":
+        stored = {"items": [{"name": i["name"], "quantity": i["quantity"]} for i in order["items"]],
+                  "delivery_address": order["delivery_address"],
+                  "customer_note": order["customer_note"], "discounts": order["discounts"]}
+        wamid = send_text(restaurant, restaurant.owner_phone,
+                          owner_summary_text(restaurant, order_no, order["phone"], stored,
+                                             order["total"], order["customer_lang"]))
+        if wamid:
+            db.set_owner_notice(restaurant.id, order_no, "text", wamid)
+            return
+    db.set_owner_notice(restaurant.id, order_no, "failed")
+    logger.error("Owner of %s was NOT reached about order #%s.", restaurant.slug, order_no)
 
 
 # ---------------------------------------------------------------------------
@@ -810,23 +847,38 @@ def handle_message(restaurant: tenants.Restaurant, sender: str, incoming: str,
 # ---------------------------------------------------------------------------
 
 def process_inbound(item: dict) -> None:
-    """Handle one inbox row: resolve its restaurant again, answer, mark it done."""
+    """
+    Handle one inbox row: resolve its restaurant again, answer, mark it done.
+    If handling raises, the row is tried again (MAX_ATTEMPTS in total); after
+    the last attempt the customer gets the fixed error message.
+    """
     message = item["payload"]
     restaurant = tenants.for_phone_number_id(item["phone_number_id"])
     if restaurant is None or restaurant.id != item["restaurant_id"]:
         # The number was removed or moved since the message arrived.
         logger.warning("Inbox message %s dropped: number no longer routed.", item["id"])
-        db.finish_inbound(item["restaurant_id"], item["id"], ok=False)
+        db.finish_inbound(item["restaurant_id"], item["id"], item["claim"], ok=False)
         return
     try:
-        parts = handle_message(restaurant, item["phone"], message.get("text") or "",
-                               message.get("reply_id") or "")
-        deliver(restaurant, item["phone"], parts)
+        if message.get("kind") == "failed_status":
+            handle_failed_delivery(restaurant, message)
+        else:
+            parts = handle_message(restaurant, item["phone"], message.get("text") or "",
+                                   message.get("reply_id") or "")
+            deliver(restaurant, item["phone"], parts)
     except Exception:
-        logger.exception("Handling inbox message %s (%s) failed.", item["id"], restaurant.slug)
-        db.finish_inbound(restaurant.id, item["id"], ok=False)
+        logger.exception("Handling inbox message %s (%s) failed, attempt %s.", item["id"],
+                         restaurant.slug, item["attempts"])
+        if item["attempts"] < MAX_ATTEMPTS:
+            db.retry_inbound(restaurant.id, item["id"], item["claim"])
+            return
+        if db.finish_inbound(restaurant.id, item["id"], item["claim"], ok=False) \
+                and message.get("kind") != "failed_status":
+            send_text(restaurant, item["phone"], msg("error", detect_simple_language(
+                message.get("text") or "")))
         return
-    db.finish_inbound(restaurant.id, item["id"], ok=True)
+    if not db.finish_inbound(restaurant.id, item["id"], item["claim"], ok=True):
+        logger.warning("Inbox message %s was taken over by another worker run.", item["id"])
 
 
 def drain_inbox(limit: int = 1000) -> int:
@@ -859,6 +911,7 @@ def ensure_worker() -> None:
 def _worker_loop() -> None:
     while True:
         try:
+            db.prune_inbox()
             drain_inbox()
         except Exception:
             logger.exception("Inbox worker error.")
@@ -911,6 +964,14 @@ def webhook():
             stored += 1
         else:
             logger.info("Duplicate message for %s ignored.", restaurant.slug)
+
+    for failed in whatsapp_cloud.parse_failed_statuses(payload):
+        # Only owner notifications are followed up (see handle_failed_delivery).
+        restaurant = tenants.for_phone_number_id(failed["phone_number_id"])
+        if restaurant is not None and restaurant.is_owner(failed["to"]) and db.enqueue_inbound(
+                restaurant.id, "status:" + failed["id"], failed["phone_number_id"], failed["to"],
+                {"kind": "failed_status", **failed}):
+            stored += 1
 
     if stored:
         if INBOX_MODE == "sync":

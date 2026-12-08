@@ -92,8 +92,9 @@ def cmd_add_restaurant(args) -> None:
     }
     check_settings(fields)
     check_hours_pair(fields["open_time"], fields["close_time"])
-    restaurant_id = db.create_restaurant(**fields)
     try:
+        db.check_international(args.sender)
+        restaurant_id = db.create_restaurant(**fields)
         db.add_sender(restaurant_id, args.sender, args.phone_number_id)
     except ValueError as exc:
         fail(str(exc))
@@ -136,7 +137,10 @@ def cmd_set(args) -> None:
         fields[key] = value
     check_settings(fields)
     check_hours_pair(fields.get("open_time", row["open_time"]), fields.get("close_time", row["close_time"]))
-    db.update_restaurant(row["id"], **fields)
+    try:
+        db.update_restaurant(row["id"], **fields)
+    except ValueError as exc:
+        fail(str(exc))
     print(f"{args.slug} updated: {', '.join(fields)}")
 
 

@@ -110,9 +110,9 @@ def test_inbox_is_per_restaurant(b):
     assert db.enqueue_inbound(b, "wamid.1", B_PNID, CUSTOMER, {"text": "a"})  # own dedupe space
     assert not db.enqueue_inbound(RID, "wamid.1", RESTAURANT_PNID, CUSTOMER, {"text": "a"})
     item = db.claim_inbound()
-    db.finish_inbound(b, item["id"])  # B cannot finish A's message
+    assert not db.finish_inbound(b, item["id"], item["claim"])  # B cannot finish A's message
     assert db.inbox_counts(RID) == {"working": 1} and db.inbox_counts(b) == {"pending": 1}
-    db.finish_inbound(RID, item["id"])
+    assert db.finish_inbound(RID, item["id"], item["claim"])
     assert db.inbox_counts(RID) == {"done": 1}
 
 
@@ -124,15 +124,17 @@ def test_inbox_keeps_one_customer_in_order(b):
     second = db.claim_inbound()  # A's second message waits; B's customer goes ahead
     assert (first["wamid"], second["wamid"]) == ("w1", "w3")
     assert db.claim_inbound() is None
-    db.finish_inbound(RID, first["id"])
+    db.finish_inbound(RID, first["id"], first["claim"])
     assert db.claim_inbound()["wamid"] == "w2"
 
 
 def test_inbox_erases_handled_message_content():
     db.enqueue_inbound(RID, "w1", RESTAURANT_PNID, CUSTOMER, {"text": "Hauptstr. 1"})
-    db.finish_inbound(RID, db.claim_inbound()["id"])
+    item = db.claim_inbound()
+    db.finish_inbound(RID, item["id"], item["claim"])
     with db.connect() as conn:
-        assert conn.execute("SELECT payload FROM inbox").fetchone()["payload"] == ""
+        row = conn.execute("SELECT payload, phone FROM inbox").fetchone()
+        assert row["payload"] == "" and row["phone"] == ""
 
 
 def test_crashed_message_is_handled_again(client, fake_claude, open_now, monkeypatch):
@@ -538,3 +540,52 @@ def test_twilio_era_database_gets_cloud_api_columns(tmp_path):
     assert row["slug"] == "old" and row["sender"] == "+4923400"
     assert row["owner_template_name"] is None and row["meta_access_token"] is None
     db.init_db(path)  # running the migration twice is harmless
+
+
+def test_stale_worker_cannot_finish_a_taken_over_message():
+    db.enqueue_inbound(RID, "w1", RESTAURANT_PNID, CUSTOMER, {})
+    slow = db.claim_inbound()
+    with db.connect() as conn:
+        conn.execute("UPDATE inbox SET updated_at = '2000-01-01T00:00:00+00:00'")
+    fresh = db.claim_inbound()  # another worker takes it over after INBOX_STALE
+    assert fresh["id"] == slow["id"] and fresh["claim"] != slow["claim"]
+    assert not db.finish_inbound(RID, slow["id"], slow["claim"])
+    assert db.finish_inbound(RID, fresh["id"], fresh["claim"])
+
+
+def test_failing_message_is_retried_then_answered_with_error(client, fake_claude, open_now, graph,
+                                                             monkeypatch):
+    calls = []
+
+    def boom(*a, **k):
+        calls.append(1)
+        raise RuntimeError("database is locked")
+
+    monkeypatch.setattr(app, "handle_message", boom)
+    reply = send(client, "1 Tavuk Şiş")
+    assert len(calls) == app.MAX_ATTEMPTS
+    assert "Bir sorun oluştu" in reply  # the customer is not left without an answer
+    assert db.inbox_counts(RID) == {"failed": 1}
+
+
+def test_inbox_prune_forgets_old_handled_rows():
+    db.enqueue_inbound(RID, "w1", RESTAURANT_PNID, CUSTOMER, {})
+    item = db.claim_inbound()
+    db.finish_inbound(RID, item["id"], item["claim"])
+    with db.connect() as conn:
+        conn.execute("UPDATE inbox SET received_at = '2000-01-01T00:00:00+00:00'")
+    db.prune_inbox()
+    assert db.inbox_counts(RID) == {}
+
+
+@pytest.mark.parametrize("number", ["0170 1234567", "0049170123456", "+0170", "123"])
+def test_national_or_bogus_numbers_are_refused(number):
+    with pytest.raises(ValueError):
+        db.check_international(number)
+    with pytest.raises(ValueError):
+        db.update_restaurant(RID, owner_phone=number)
+
+
+def test_international_numbers_are_accepted():
+    assert db.check_international("+49 170 123-4567") == "+491701234567"
+    assert db.check_international("49 170 1234567") == "+491701234567"

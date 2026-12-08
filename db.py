@@ -16,6 +16,7 @@ import json
 import os
 import re
 import sqlite3
+import uuid
 from contextlib import contextmanager
 from datetime import datetime, timedelta, timezone
 
@@ -95,6 +96,8 @@ CREATE TABLE IF NOT EXISTS orders (
     status            TEXT NOT NULL DEFAULT 'new',  -- new | accepted | rejected
     eta_minutes       INTEGER,          -- set by the owner when accepting
     status_updated_at TEXT,             -- ISO-8601, UTC
+    owner_wamid       TEXT,             -- Meta id of the owner notification
+    owner_notice      TEXT,             -- template | text | failed (how the owner was told)
     UNIQUE (restaurant_id, order_no)
 );
 
@@ -136,6 +139,8 @@ CREATE TABLE IF NOT EXISTS inbox (
     phone            TEXT NOT NULL,         -- customer "+49..."
     payload          TEXT NOT NULL,         -- JSON of the parsed message; '' once handled
     status           TEXT NOT NULL DEFAULT 'pending',   -- pending | working | done | failed
+    attempts         INTEGER NOT NULL DEFAULT 0,
+    claim            TEXT,                  -- token of the worker run that holds the row
     received_at      TEXT NOT NULL,
     updated_at       TEXT NOT NULL,
     UNIQUE (restaurant_id, wamid)
@@ -168,6 +173,21 @@ def bare_number(number: str) -> str:
     """
     digits = re.sub(r"\D", "", (number or "").replace("whatsapp:", ""))
     return "+" + digits if digits else ""
+
+
+def check_international(number: str) -> str:
+    """
+    For numbers an admin types: must be international (+49... or 49...), never
+    national (0170...) or 00-prefixed, which would silently become wrong ids.
+    Returns the stored form.
+    """
+    raw = re.sub(r"[\s\-/().]", "", (number or "").replace("whatsapp:", ""))
+    if not raw or raw.startswith("0") or raw.startswith("+0"):
+        raise ValueError(f"use the international format +49..., not {number!r}")
+    stored = bare_number(raw)
+    if not 8 <= len(stored) <= 16:
+        raise ValueError(f"{number!r} is not a phone number")
+    return stored
 
 
 @contextmanager
@@ -232,6 +252,9 @@ def _migrate_v2(conn) -> None:
     for name in ("owner_template_name", "owner_template_lang", "meta_access_token"):
         if name not in columns("restaurants"):
             conn.execute(f"ALTER TABLE restaurants ADD COLUMN {name} TEXT")
+    for name in ("owner_wamid", "owner_notice"):
+        if name not in columns("orders"):
+            conn.execute(f"ALTER TABLE orders ADD COLUMN {name} TEXT")
     if "phone_number_id" not in columns("restaurant_senders"):
         conn.execute("ALTER TABLE restaurant_senders ADD COLUMN phone_number_id TEXT")
     conn.execute("CREATE UNIQUE INDEX IF NOT EXISTS idx_senders_phone_number_id "
@@ -249,7 +272,7 @@ def create_restaurant(**fields) -> int:
     for required in ("slug", "name", "owner_phone"):
         if not fields.get(required):
             raise ValueError(f"{required} is required")
-    fields["owner_phone"] = bare_number(fields["owner_phone"])
+    fields["owner_phone"] = check_international(fields["owner_phone"])
     fields = {k: v for k, v in fields.items() if v is not None}
     columns = list(fields) + ["created_at"]
     with connect() as conn:
@@ -267,7 +290,7 @@ def update_restaurant(restaurant_id: int, **fields) -> None:
     if not fields:
         return
     if "owner_phone" in fields:
-        fields["owner_phone"] = bare_number(fields["owner_phone"])
+        fields["owner_phone"] = check_international(fields["owner_phone"])
     sets = ", ".join(f"{k} = ?" for k in fields)
     with connect() as conn:
         conn.execute(f"UPDATE restaurants SET {sets} WHERE id = ?", [*fields.values(), restaurant_id])
@@ -306,9 +329,7 @@ def add_sender(restaurant_id: int, sender: str, phone_number_id: str = None) -> 
     Route a WhatsApp number to this restaurant. A number (and its Meta
     phone_number_id) belongs to one restaurant only.
     """
-    number = bare_number(sender)
-    if not number:
-        raise ValueError("sender number is empty")
+    number = check_international(sender)
     phone_number_id = (phone_number_id or "").strip() or None
     with connect() as conn:
         row = conn.execute("SELECT restaurant_id FROM restaurant_senders WHERE sender = ?",
@@ -558,6 +579,22 @@ ORDER_REJECTED = "rejected"
 ORDER_ARCHIVED = "archived"   # imported from the single-restaurant version, never pending
 
 
+def set_owner_notice(restaurant_id: int, order_no: int, notice: str, wamid: str = None) -> None:
+    """Record how the owner was told about an order (template | text | failed)."""
+    with connect() as conn:
+        conn.execute("UPDATE orders SET owner_notice = ?, owner_wamid = coalesce(?, owner_wamid) "
+                     "WHERE restaurant_id = ? AND order_no = ?",
+                     (notice, wamid, restaurant_id, order_no))
+
+
+def order_for_owner_wamid(restaurant_id: int, wamid: str):
+    """The order whose owner notification had this Meta message id, or None."""
+    with connect() as conn:
+        row = conn.execute("SELECT order_no FROM orders WHERE restaurant_id = ? AND owner_wamid = ?",
+                           (restaurant_id, wamid)).fetchone()
+    return get_order(restaurant_id, row["order_no"]) if row else None
+
+
 def set_order_status(restaurant_id: int, order_no: int, status: str, eta_minutes: int = None) -> bool:
     """
     Move a still-new order to accepted/rejected. Returns False if the order does
@@ -647,13 +684,18 @@ INBOX_DONE = "done"
 INBOX_FAILED = "failed"
 
 
+def prune_inbox() -> None:
+    """Forget handled messages after INBOX_TTL (the worker calls this regularly)."""
+    with connect() as conn:
+        conn.execute("DELETE FROM inbox WHERE received_at < ? AND status IN (?, ?)",
+                     ((_now() - INBOX_TTL).isoformat(timespec="seconds"), INBOX_DONE, INBOX_FAILED))
+
+
 def enqueue_inbound(restaurant_id: int, wamid: str, phone_number_id: str, phone: str,
                     payload: dict) -> bool:
     """Store an incoming message. False if this wamid was seen before (retry or replay)."""
     stamp = _stamp()
     with connect() as conn:
-        conn.execute("DELETE FROM inbox WHERE received_at < ? AND status IN (?, ?)",
-                     ((_now() - INBOX_TTL).isoformat(timespec="seconds"), INBOX_DONE, INBOX_FAILED))
         cur = conn.execute(
             "INSERT OR IGNORE INTO inbox (restaurant_id, wamid, phone_number_id, phone, payload, "
             "status, received_at, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
@@ -667,13 +709,14 @@ def claim_inbound():
     """
     Take the oldest pending message whose customer has no message in work, so
     one customer's messages are handled one after the other even with several
-    worker processes. Returns the row as a dict (payload decoded) or None.
-    This is the worker's queue across all restaurants; handling then goes
-    through the row's own restaurant_id.
+    worker processes. Returns the row as a dict (payload decoded, "claim"
+    token set) or None. This is the worker's queue across all restaurants;
+    handling then goes through the row's own restaurant_id.
     """
     with connect() as conn:
         conn.execute("BEGIN IMMEDIATE")
-        conn.execute("UPDATE inbox SET status = ?, updated_at = ? WHERE status = ? AND updated_at < ?",
+        conn.execute("UPDATE inbox SET status = ?, claim = NULL, updated_at = ? "
+                     "WHERE status = ? AND updated_at < ?",
                      (INBOX_PENDING, _stamp(), INBOX_WORKING,
                       (_now() - INBOX_STALE).isoformat(timespec="seconds")))
         row = conn.execute(
@@ -687,19 +730,39 @@ def claim_inbound():
         ).fetchone()
         if row is None:
             return None
-        conn.execute("UPDATE inbox SET status = ?, updated_at = ? WHERE id = ?",
-                     (INBOX_WORKING, _stamp(), row["id"]))
+        claim = uuid.uuid4().hex
+        conn.execute("UPDATE inbox SET status = ?, claim = ?, attempts = attempts + 1, updated_at = ? "
+                     "WHERE id = ?", (INBOX_WORKING, claim, _stamp(), row["id"]))
         item = dict(row)
+        item["claim"] = claim
+        item["attempts"] += 1
         item["payload"] = json.loads(item["payload"])
         return item
 
 
-def finish_inbound(restaurant_id: int, inbox_id: int, ok: bool = True) -> None:
-    """Mark a message handled (or failed) and erase its content; the row stays for dedupe."""
+def finish_inbound(restaurant_id: int, inbox_id: int, claim: str, ok: bool = True) -> bool:
+    """
+    Mark a message handled (or failed) and erase its content and number; the
+    row stays for dedupe. Only the worker run holding `claim` can do this, so
+    a run that lost its row (stale, taken over) changes nothing. Returns True
+    if the row was still ours.
+    """
     with connect() as conn:
-        conn.execute("UPDATE inbox SET status = ?, payload = '', updated_at = ? "
-                     "WHERE restaurant_id = ? AND id = ?",
-                     (INBOX_DONE if ok else INBOX_FAILED, _stamp(), restaurant_id, inbox_id))
+        cur = conn.execute(
+            "UPDATE inbox SET status = ?, payload = '', phone = '', claim = NULL, updated_at = ? "
+            "WHERE restaurant_id = ? AND id = ? AND claim = ?",
+            (INBOX_DONE if ok else INBOX_FAILED, _stamp(), restaurant_id, inbox_id, claim))
+        return cur.rowcount == 1
+
+
+def retry_inbound(restaurant_id: int, inbox_id: int, claim: str) -> bool:
+    """Put a message whose handling raised back in the queue. False if it was not ours."""
+    with connect() as conn:
+        cur = conn.execute(
+            "UPDATE inbox SET status = ?, claim = NULL, updated_at = ? "
+            "WHERE restaurant_id = ? AND id = ? AND claim = ?",
+            (INBOX_PENDING, _stamp(), restaurant_id, inbox_id, claim))
+        return cur.rowcount == 1
 
 
 def inbox_counts(restaurant_id: int) -> dict:

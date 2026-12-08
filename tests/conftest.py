@@ -79,7 +79,7 @@ class FakeGraph:
         if self.fail_when(payload):
             return False
         self.sent.append({"from": phone_number_id, "token": token, **payload})
-        return True
+        return f"wamid.OUT{len(self.sent)}"
 
     def to(self, phone):
         return [m for m in self.sent if m["to"] == whatsapp_cloud.wa_id(phone)]

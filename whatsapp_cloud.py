@@ -112,6 +112,29 @@ def parse_messages(payload: dict, now: Optional[float] = None) -> list:
     return found
 
 
+def parse_failed_statuses(payload: dict) -> list:
+    """
+    "failed" delivery statuses from one webhook POST: {"phone_number_id", "id"
+    (the wamid we sent), "to" (+E.164), "code"}. Other statuses (sent,
+    delivered, read) are ignored.
+    """
+    found = []
+    if not isinstance(payload, dict) or payload.get("object") != "whatsapp_business_account":
+        return found
+    for entry in payload.get("entry") or []:
+        for change in (entry or {}).get("changes") or []:
+            value = (change or {}).get("value") or {}
+            phone_number_id = str((value.get("metadata") or {}).get("phone_number_id") or "")
+            for status in value.get("statuses") or []:
+                if not phone_number_id or (status or {}).get("status") != "failed" or not status.get("id"):
+                    continue
+                errors = status.get("errors") or [{}]
+                found.append({"phone_number_id": phone_number_id, "id": str(status["id"]),
+                              "to": "+" + wa_id(status.get("recipient_id") or ""),
+                              "code": (errors[0] or {}).get("code")})
+    return found
+
+
 def _parse_message(message: dict, phone_number_id: str) -> Optional[dict]:
     try:
         wamid = str(message["id"])
@@ -214,11 +237,16 @@ def template_payload(to: str, name: str, lang: str, body_params: list) -> dict:
     }}
 
 
-def post(phone_number_id: str, token: str, payload: dict, version: str, http=None) -> bool:
-    """Send one message. Returns True on success; errors are logged without personal data."""
+def post(phone_number_id: str, token: str, payload: dict, version: str, http=None) -> Optional[str]:
+    """
+    Send one message. Returns Meta's message id (wamid) on success, None on
+    failure; errors are logged without personal data. Success means Meta
+    accepted the message, not that it was delivered: a later delivery failure
+    arrives as a "failed" status webhook (see parse_failed_statuses).
+    """
     if not (phone_number_id and token):
         logger.warning("Cloud API phone_number_id or token missing; message skipped.")
-        return False
+        return None
     if http is None:
         import requests as http
     try:
@@ -226,7 +254,7 @@ def post(phone_number_id: str, token: str, payload: dict, version: str, http=Non
                          headers={"Authorization": f"Bearer {token}"}, timeout=10)
     except Exception as exc:  # network failure must not break the flow
         logger.error("Cloud API send failed: %s", type(exc).__name__)
-        return False
+        return None
     if resp.status_code >= 300:
         # Meta's error body can echo the recipient number: log only code/type.
         try:
@@ -235,5 +263,8 @@ def post(phone_number_id: str, token: str, payload: dict, version: str, http=Non
             error = {}
         logger.error("Cloud API refused a %s message: status=%s code=%s subcode=%s", payload.get("type"),
                      resp.status_code, error.get("code"), error.get("error_subcode"))
-        return False
-    return True
+        return None
+    try:
+        return str(((resp.json() or {}).get("messages") or [{}])[0].get("id") or "sent")
+    except (ValueError, AttributeError, IndexError):
+        return "sent"

@@ -211,3 +211,46 @@ def test_confirmed_order_notifies_owner_with_order_number(client, graph, fake_cl
     order_id = db.pending_order_nos(RID)[0]
     (msg,) = graph.to(OWNER)
     assert f"#{order_id}" in message_text(msg)
+
+
+# --- owner notification accepted by Meta but not delivered --------------------------
+
+def failed_status(wamid, to=OWNER, code=131047):
+    from conftest import RESTAURANT_PNID
+    return {"object": "whatsapp_business_account", "entry": [{"changes": [{"value": {
+        "metadata": {"phone_number_id": RESTAURANT_PNID},
+        "statuses": [{"id": wamid, "status": "failed", "recipient_id": to.lstrip("+"),
+                      "errors": [{"code": code}]}]}}]}]}
+
+
+def test_failed_template_falls_back_to_free_form(client, graph):
+    db.update_restaurant(RID, owner_template_name="new_order")
+    order_no = make_order()
+    assert app.notify_owner(restaurant(), order_no, CUSTOMER, ORDER, 15.0, "de")
+    template_wamid = db.get_order(RID, order_no)["owner_wamid"]
+    assert db.get_order(RID, order_no)["owner_notice"] == "template"
+
+    client.post("/webhook", json=failed_status(template_wamid))
+    last = graph.to(OWNER)[-1]
+    assert last["type"] == "text" and f"#{order_no}" in last["text"]["body"]
+    assert "ohne Zwiebeln" in last["text"]["body"]
+    assert db.get_order(RID, order_no)["owner_notice"] == "text"
+    # the same status webhook again changes nothing
+    client.post("/webhook", json=failed_status(template_wamid))
+    assert len(graph.to(OWNER)) == 2
+
+
+def test_failed_free_form_marks_owner_unreached(client, graph, caplog):
+    order_no = make_order()
+    app.notify_owner(restaurant(), order_no, CUSTOMER, ORDER, 15.0, "de")
+    wamid = db.get_order(RID, order_no)["owner_wamid"]
+    client.post("/webhook", json=failed_status(wamid))
+    assert db.get_order(RID, order_no)["owner_notice"] == "failed"
+    assert "NOT reached" in caplog.text
+    assert len(graph.to(OWNER)) == 1
+
+
+def test_failed_status_for_customers_and_other_numbers_is_ignored(client, graph):
+    client.post("/webhook", json=failed_status("wamid.X", to=CUSTOMER))
+    with db.connect() as conn:
+        assert conn.execute("SELECT count(*) FROM inbox").fetchone()[0] == 0

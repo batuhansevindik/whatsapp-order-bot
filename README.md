@@ -310,6 +310,13 @@ restaurant's `owner_template_name` is set, and falls back to the free-form summa
 the template send fails or no template is configured (enough while testing).
 Once the owner answers, a new 24-hour window opens for that conversation.
 
+Meta confirms a send right away but may report a delivery failure later (a
+paused template, a closed window). The bot follows these "failed" status
+webhooks for owner notifications: after a failed template it sends the
+free-form summary; if that fails too, the order gets `owner_notice = failed`
+and an error is logged. `orders.owner_notice` shows how each owner was told
+(`template`, `text` or `failed`).
+
 **Setup in WhatsApp Manager (once per WABA):**
 
 1. Meta Business Suite → **WhatsApp Manager → Message templates → Create template**.
