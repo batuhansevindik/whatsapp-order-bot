@@ -149,7 +149,7 @@ def test_owner_gets_buttons_inside_the_24h_window(client, fake_claude, open_now,
     assert db.get_order(RID, order_no)["owner_notice"] == "text"
 
     answer = send(client, "✅ Kabul 30 dk", sender=OWNER, reply_id=f"acc:{order_no}:30")
-    assert f"#{order_no} onaylandı (30 dk)" in answer
+    assert answer == ""  # the tap itself shows in the chat: no extra message
     order = db.get_order(RID, order_no)
     assert order["status"] == "accepted" and order["eta_minutes"] == 30
     assert "30 Minuten" in message_text(last_to(graph))
@@ -188,12 +188,12 @@ def test_failed_buttons_message_falls_back_to_template(client, fake_claude, open
     assert db.get_order(RID, order_no)["owner_notice"] == "template_retry"
 
 
-def test_panel_restaurants_send_no_owner_message(client, fake_claude, open_now, graph):
-    db.update_restaurant(RID, owner_notify="panel")
+def test_panel_setting_still_notifies_owner_until_a_panel_exists(client, fake_claude, open_now,
+                                                                  graph):
+    db.update_restaurant(RID, owner_notify="panel")  # e.g. set by hand in the DB
     order_no = confirm_order(client, fake_claude, graph)
-    assert graph.to(OWNER) == []
-    assert db.get_order(RID, order_no)["owner_notice"] == "panel"
-    assert db.get_order(RID, order_no)["status"] == "new"
+    assert graph.to(OWNER) != []
+    assert db.get_order(RID, order_no)["owner_notice"] in ("text", "template")
 
 
 def test_owner_button_of_another_restaurant_does_nothing(client, graph):
@@ -208,7 +208,87 @@ def test_owner_button_of_another_restaurant_does_nothing(client, graph):
 
 def test_admin_owner_notify_setting():
     import admin
-    admin.main(["set", "--slug", "test", "owner_notify=panel"])
-    assert restaurant().owner_notify == "panel"
+    admin.main(["set", "--slug", "test", "owner_notify=whatsapp"])
+    assert restaurant().owner_notify == "whatsapp"
+    with pytest.raises(SystemExit):  # no panel yet: orders would go unseen
+        admin.main(["set", "--slug", "test", "owner_notify=panel"])
     with pytest.raises(SystemExit):
         admin.main(["set", "--slug", "test", "owner_notify=sms"])
+
+
+# --- red-team review fixes -------------------------------------------------
+
+def test_typed_yes_sent_before_the_new_summary_does_not_confirm(client, fake_claude, open_now,
+                                                                graph):
+    import time
+    from conftest import inbound, post_payload
+    to_summary(client, fake_claude)
+    # "noch eine Tavuk Şiş" and "ja" typed back to back, before the new summary arrived.
+    now = int(time.time())
+    fake_claude.queue(add_items=[{"id": 2, "quantity": 1}])
+    post_payload(client, inbound("noch eine Tavuk Şiş", timestamp=now))
+    fake_claude.queue(answer="yes")
+    post_payload(client, inbound("ja", timestamp=now))
+    assert db.get_order(RID, 1) is None
+    assert "Ihre Bestellung" in message_text(last_to(graph))
+    # A "ja" written after the new summary confirms it, with both lines.
+    fake_claude.queue(answer="yes")
+    send(client, "ja")
+    assert db.get_order(RID, 1)["total"] == 25.0
+
+
+def test_typed_yes_after_the_summary_confirms(client, fake_claude, open_now, graph):
+    to_summary(client, fake_claude)
+    fake_claude.queue(answer="yes")
+    send(client, "ja")
+    assert db.get_order(RID, 1) is not None
+
+
+def test_long_summary_drops_hints_but_keeps_buttons_and_total(client, fake_claude, open_now,
+                                                              graph):
+    to_summary(client, fake_claude)
+    fake_claude.queue(address="Hauptstraße 1, Hinterhaus, " + "sehr lange Wegbeschreibung " * 30)
+    send(client, "neue Adresse")
+    body = last_to(graph)["interactive"]["body"]["text"]
+    assert "Gesamt:" in body and not body.endswith("…")
+
+
+def test_too_long_summary_is_sent_as_text_with_the_total(client, fake_claude, open_now, graph):
+    to_summary(client, fake_claude)
+    fake_claude.queue(address="Hauptstraße 1, Hinterhaus, " + "sehr lange Wegbeschreibung " * 40)
+    send(client, "neue Adresse")
+    summary = last_to(graph)
+    assert summary["type"] == "text" and "Gesamt:" in summary["text"]["body"]
+
+
+def test_variant_titles_are_cut_and_unique():
+    menu = {"items": [{"id": 1, "name": "X", "price": 5, "category": "a",
+                       "variants": ["Hähnchen mit Käse groß", "Hähnchen mit Käse klein"]}]}
+    choice = menu_lists.variant_choice(menu, 1, "Welche?", "de")
+    titles = [b["title"] for b in choice["buttons"]]
+    assert len(set(titles)) == 2 and all(len(t) <= menu_lists.BUTTON_MAX for t in titles)
+    menu["items"][0]["variants"] = [f"V{n}" for n in range(12)]
+    assert menu_lists.variant_choice(menu, 1, "Welche?", "de") == {"body": "Welche?"}
+
+
+def test_text_fallback_of_the_cart_says_how_to_check_out(client, fake_claude, open_now, graph):
+    graph.fail_when = lambda payload: payload["type"] == "interactive"
+    send(client, "Tavuk Şiş", reply_id="item:2")
+    assert "bu kadar" in message_text(last_to(graph))  # first tap: language guess is TR
+
+
+def test_category_pages_keep_the_checkout_row_when_the_cart_has_items(client, fake_claude,
+                                                                      open_now, graph):
+    send(client, "Tavuk Şiş", reply_id="item:2")
+    send(client, "Menü", reply_id="cats:1")
+    assert rows(last_to(graph))[0]["id"] == "checkout"
+
+
+def test_owner_tap_gets_no_extra_message_but_errors_do(client, fake_claude, open_now, graph):
+    send(client, "merhaba", sender=OWNER)
+    order_no = confirm_order(client, fake_claude, graph)
+    before = len(graph.to(OWNER))
+    send(client, "❌", sender=OWNER, reply_id=f"rej:{order_no}")
+    assert len(graph.to(OWNER)) == before
+    answer = send(client, "❌", sender=OWNER, reply_id=f"rej:{order_no}")
+    assert answer  # already decided: the owner is told

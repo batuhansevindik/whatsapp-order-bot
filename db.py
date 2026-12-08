@@ -42,7 +42,7 @@ CREATE TABLE IF NOT EXISTS restaurants (
     owner_template_name TEXT,                      -- approved Meta utility template for new orders
     owner_template_lang TEXT,                      -- its language code, e.g. "de" or "tr"
     meta_access_token   TEXT,                      -- optional own token (number in the restaurant's own WABA)
-    owner_notify        TEXT NOT NULL DEFAULT 'whatsapp',  -- whatsapp | panel (no message per order)
+    owner_notify        TEXT NOT NULL DEFAULT 'whatsapp',  -- whatsapp; panel reserved for the owner panel
     owner_last_inbound_at TEXT,                    -- owner's last message: opens WhatsApp's 24 h window
     active              INTEGER NOT NULL DEFAULT 1,
     next_order_no       INTEGER NOT NULL DEFAULT 1,
@@ -99,7 +99,7 @@ CREATE TABLE IF NOT EXISTS orders (
     eta_minutes       INTEGER,          -- set by the owner when accepting
     status_updated_at TEXT,             -- ISO-8601, UTC
     owner_wamid       TEXT,             -- Meta id of the owner notification
-    owner_notice      TEXT,             -- text | template | text_retry | template_retry | panel | failed
+    owner_notice      TEXT,             -- text | template | text_retry | template_retry | failed
     UNIQUE (restaurant_id, order_no)
 );
 

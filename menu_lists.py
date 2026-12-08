@@ -155,11 +155,19 @@ def variant_choice(menu: dict, item_id: int, body: str, lang: str) -> dict:
     variants, a list for more. Returns {"body", "buttons"} or {"list"}.
     """
     item = next(i for i in menu["items"] if int(i["id"]) == int(item_id))
-    options = [{"id": f"{VARIANT_PREFIX}{item['id']}:{n}", "title": v}
-               for n, v in enumerate(item.get("variants") or [])]
+    variants = item.get("variants") or []
+    if not variants or len(variants) > MAX_ROWS:
+        return {"body": body}  # too many to tap: the question is answered by typing
+    limit = BUTTON_MAX if len(variants) <= MAX_BUTTONS else TITLE_MAX
+    titles = [_cut(v, limit) for v in variants]
+    if len(set(titles)) < len(titles):
+        # Cut titles collide ("... groß" / "... klein"): WhatsApp rejects
+        # duplicate titles, so number them; the body lists the full names.
+        titles = [_cut(f"{n + 1}. {v}", limit) for n, v in enumerate(variants)]
+    options = [{"id": f"{VARIANT_PREFIX}{item['id']}:{n}", "title": t} for n, t in enumerate(titles)]
     if len(options) <= MAX_BUTTONS:
         return {"body": body, "buttons": options}
-    rows = [{"id": o["id"], "item": _cut(o["title"], TITLE_MAX)} for o in options[:MAX_ROWS]]
+    rows = [{"id": o["id"], "item": o["title"]} for o in options]
     return {"list": _spec(body, _t("variant_button", lang), rows)}
 
 

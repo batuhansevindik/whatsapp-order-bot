@@ -17,6 +17,7 @@ import re
 import json
 import logging
 import threading
+import time
 from datetime import datetime, timedelta
 
 from dotenv import load_dotenv
@@ -552,7 +553,8 @@ def notify_owner(restaurant: tenants.Restaurant, order_no: int, sender: str, ord
                  total: float, lang: str = DEFAULT_LANG) -> bool:
     """
     Tell this restaurant's owner about a new order. Returns True if the owner
-    was told (or does not want a message: owner_notify = panel).
+    was told. owner_notify = panel (reserved for the owner panel, refused by
+    admin.py until it exists) is treated as whatsapp, so no order goes unseen.
 
     - Owner wrote to the number within the last 24 h: a free-form message
       with the summary and buttons [accept 30] [accept 45] [reject]. It is a
@@ -563,9 +565,9 @@ def notify_owner(restaurant: tenants.Restaurant, order_no: int, sender: str, ord
     - Without a template, the free-form text is tried anyway (only arrives
       inside the window); a failure shows up in orders.owner_notice.
     """
-    if restaurant.owner_notify == "panel":
-        db.set_owner_notice(restaurant.id, order_no, "panel")
-        return True
+    if restaurant.owner_notify != "whatsapp":
+        logger.warning("owner_notify=%s for %s has no panel yet; notifying over WhatsApp.",
+                       restaurant.owner_notify, restaurant.slug)
     if owner_window_open(restaurant):
         olang = owner_lang(restaurant)
         payload = whatsapp_cloud.buttons_payload(
@@ -636,7 +638,10 @@ def handle_failed_delivery(restaurant: tenants.Restaurant, failed: dict) -> None
 # ---------------------------------------------------------------------------
 
 def handle_owner_message(restaurant: tenants.Restaurant, incoming: str, reply_id: str = "") -> str:
-    """Apply an accept/reject command (typed or tapped) from the owner; return the reply for the owner."""
+    """
+    Apply an accept/reject command (typed or tapped) from the owner; return
+    the reply for the owner ("" = none).
+    """
     lang = owner_lang(restaurant)
     tap = menu_lists.parse_owner_tap(reply_id)
     if tap:
@@ -688,7 +693,10 @@ def handle_owner_message(restaurant: tenants.Restaurant, incoming: str, reply_id
     if not send_text(restaurant, order["phone"], customer_msg):
         answer += owner_commands.owner_text(
             "customer_unreachable", lang, phone=db.bare_number(order["phone"]))
-    return answer
+        return answer
+    # A tapped button already shows in the owner's chat what was chosen, so a
+    # successful tap gets no extra message (one message less per order).
+    return "" if tap else answer
 
 
 
@@ -719,15 +727,22 @@ def welcome_text(restaurant: tenants.Restaurant, lang: str) -> str:
 
 
 def categories_part(restaurant: tenants.Restaurant, lang: str, page: int = 1, greeting: str = "",
-                    pdf: bool = False) -> dict:
-    """The category list; a greeting and the PDF link go into its text, not into extra messages."""
+                    pdf: bool = False, checkout: bool = False) -> dict:
+    """
+    The category list; a greeting and the PDF link go into its text, not into
+    extra messages. With `checkout` (cart not empty) the "complete order" row
+    stays on every page.
+    """
     body = menu_lists.TEXTS["categories_body"].get(lang, menu_lists.TEXTS["categories_body"]["de"])
     if greeting:
         body = greeting + "\n" + body
     if greeting or pdf:
         body += menu_lists.pdf_line(menu_pdf_url(restaurant), lang)
-    return {"list": menu_lists.category_list(restaurant.menu, lang, page, body=body),
-            "fallback": body + "\n\n" + order_flow.format_menu(restaurant.menu, lang)}
+    fallback = body + "\n\n" + order_flow.format_menu(restaurant.menu, lang)
+    if checkout:
+        fallback += order_flow.text("checkout_typed", lang)
+    return {"list": menu_lists.category_list(restaurant.menu, lang, page, body=body, checkout=checkout),
+            "fallback": fallback}
 
 
 def items_part(restaurant: tenants.Restaurant, category: str, lang: str, page: int = 1,
@@ -754,13 +769,17 @@ def reply_part(restaurant: tenants.Restaurant, session: order_flow.Session, answ
         body += menu_lists.pdf_line(menu_pdf_url(restaurant), lang)
     if session.stage == order_flow.CART and session.cart:
         return {"list": menu_lists.category_list(menu, lang, body=body, checkout=True),
-                "fallback": body}
+                "fallback": body + order_flow.text("checkout_typed", lang)}
     if session.stage == order_flow.VARIANT:
         line = order_flow.first_line_missing_variant(menu, session)
         if line:
             choice = menu_lists.variant_choice(menu, line.id, body, lang)
             return {**choice, "fallback": body}
     if session.stage == order_flow.CONFIRM:
+        if len(body) > whatsapp_cloud.BODY_MAX:
+            # Buttons would cut the text; plain text keeps lines and total
+            # (the summary asks for a typed yes/no too).
+            return {"body": body}
         return {"body": body, "fallback": body, "buttons": menu_lists.confirm_buttons(
             lang, order_flow.summary_token(menu, session, now), order_flow.offers_drink(menu, session))}
     return {"body": body}
@@ -812,12 +831,41 @@ def tap_extraction(selection: dict, lang: str) -> dict:
 # 5) Handling one customer message
 # ---------------------------------------------------------------------------
 
+def mark_summary(menu: dict, session: order_flow.Session, now: datetime) -> None:
+    """
+    Remember when a changed summary goes out. A typed "yes" that the customer
+    wrote before this moment was meant for an older summary.
+    """
+    if session.stage != order_flow.CONFIRM:
+        return
+    token = order_flow.summary_token(menu, session, now)
+    if token != session.shown_token:
+        session.shown_token = token
+        session.summary_at = int(time.time())
+
+
+def typed_yes_is_stale(session: order_flow.Session, extraction: dict, sent_at) -> bool:
+    """A bare typed "yes" written before the current summary was sent (or never shown)."""
+    if session.stage != order_flow.CONFIRM or extraction.get("answer") != "yes":
+        return False
+    if extraction.get("add_items") or extraction.get("remove_items") \
+            or extraction.get("address") or extraction.get("note"):
+        return False  # a change: the flow shows the new summary anyway
+    if not session.summary_at:
+        return False
+    if session.summary_at == order_flow.UNSEEN:
+        return True
+    # Same second counts as stale: nobody reads a summary and answers within it.
+    return bool(sent_at) and int(sent_at) <= session.summary_at
+
+
 def handle_message(restaurant: tenants.Restaurant, sender: str, incoming: str,
-                   reply_id: str = "") -> list:
+                   reply_id: str = "", sent_at=None) -> list:
     """
     Handle one incoming message for this restaurant and return the parts to
     send back to `sender` (empty list = no answer). Messages to the owner's
-    customers (accept/reject) are sent from inside.
+    customers (accept/reject) are sent from inside. `sent_at` is the unix time
+    WhatsApp gives for the message.
     """
     incoming = (incoming or "").strip()
 
@@ -874,6 +922,7 @@ def handle_message(restaurant: tenants.Restaurant, sender: str, incoming: str,
     changed = order_flow.reconcile_menu(menu, session, now)
     if changed is not None:
         remember_customer_message(restaurant, sender, incoming)
+        mark_summary(menu, session, now)
         db.save_flow_state(restaurant.id, sender, session.to_dict())
         return [reply_part(restaurant, session, changed, now)]
 
@@ -884,7 +933,8 @@ def handle_message(restaurant: tenants.Restaurant, sender: str, incoming: str,
         remember_customer_message(restaurant, sender, incoming)
         db.save_flow_state(restaurant.id, sender, session.to_dict())
         if selection["kind"] == "categories":
-            return [categories_part(restaurant, session.lang, selection["page"], greeting)]
+            return [categories_part(restaurant, session.lang, selection["page"], greeting,
+                                    checkout=bool(session.cart))]
         return [items_part(restaurant, selection["category"], session.lang, selection["page"],
                            greeting)]
 
@@ -893,6 +943,7 @@ def handle_message(restaurant: tenants.Restaurant, sender: str, incoming: str,
         # The button of an older summary: never confirm what the customer did not see.
         answer = order_flow.stale_confirm(menu, session, now)
         remember_customer_message(restaurant, sender, incoming)
+        mark_summary(menu, session, now)
         db.save_flow_state(restaurant.id, sender, session.to_dict())
         return [reply_part(restaurant, session, answer, now)]
 
@@ -909,11 +960,17 @@ def handle_message(restaurant: tenants.Restaurant, sender: str, incoming: str,
             logger.error("Claude extraction error (%s): %s", restaurant.slug, exc)
             return [{"body": msg("error", session.lang)}]
 
-    # The state machine updates the cart and picks the next question.
-    answer = order_flow.advance(menu, session, extraction, now)
+    if not selection and typed_yes_is_stale(session, extraction, sent_at):
+        # e.g. "noch 3 Döner" and "ja" sent back to back: the "ja" answered
+        # the older summary. Show the current one instead of saving.
+        answer = order_flow.stale_confirm(menu, session, now)
+    else:
+        # The state machine updates the cart and picks the next question.
+        answer = order_flow.advance(menu, session, extraction, now)
     remember_customer_message(restaurant, sender, incoming)
 
     if session.stage != order_flow.DONE:
+        mark_summary(menu, session, now)
         db.save_flow_state(restaurant.id, sender, session.to_dict())
         # Greet in the language Claude just detected, not the first guess.
         greeting = welcome_text(restaurant, session.lang) if is_new else ""
@@ -968,7 +1025,7 @@ def process_inbound(item: dict) -> None:
             handle_failed_delivery(restaurant, message)
         else:
             parts = handle_message(restaurant, item["phone"], message.get("text") or "",
-                                   message.get("reply_id") or "")
+                                   message.get("reply_id") or "", message.get("timestamp"))
             deliver(restaurant, item["phone"], parts)
     except Exception:
         logger.exception("Handling inbox message %s (%s) failed, attempt %s.", item["id"],

@@ -77,6 +77,33 @@ def test_stored_session_of_old_flow_continues_to_summary():
     assert s.stage == f.CONFIRM and "Ihre Bestellung" in r
 
 
+def test_old_flow_yes_shows_summary_before_saving():
+    # "ja" to the old drink question must not confirm an order never summarised.
+    old = {"stage": "DRINK", "cart": [{"id": 2, "qty": 1, "variant": None}], "address": "X 1",
+           "lang": "de"}
+    s = f.Session.from_dict(old)
+    r = f.advance(MENU, s, ex(answer="yes", language="de"))
+    assert s.stage == f.CONFIRM and "Ihre Bestellung" in r
+    f.advance(MENU, s, ex(answer="yes", language="de"))
+    assert s.stage == f.DONE
+
+
+def test_old_flow_note_is_kept():
+    old = {"stage": "NOTE", "cart": [{"id": 2, "qty": 1, "variant": None}], "address": "X 1",
+           "lang": "de"}
+    s = f.Session.from_dict(old)
+    r = f.advance(MENU, s, ex(note="ohne Zwiebeln", language="de"))
+    assert s.note == "ohne Zwiebeln" and "ohne Zwiebeln" in r and s.stage == f.CONFIRM
+
+
+def test_long_summary_keeps_total_and_drops_hints():
+    s = f.Session(stage=f.CONFIRM, checkout_requested=True, address="Straße " * 40, lang="de",
+                  cart=[f.CartLine(id=i["id"], qty=2, variant=(i.get("variants") or [None])[0])
+                        for i in MENU["items"] if i.get("category") != f.DRINK_CATEGORY][:12])
+    r = f.advance(MENU, s, ex(note="x" * 300, language="de"))
+    assert "Gesamt:" in r and len(r) <= 1024
+
+
 def test_summary_token_changes_with_what_the_summary_shows():
     s = f.Session()
     run(s, ex(add_items=[{"id": 2, "quantity": 1}], wants_checkout=True), ex(address="X 1"))

@@ -42,6 +42,12 @@ CONFIRM = "CONFIRM"
 DONE = "DONE"
 # Stages of the older flow that may still be stored in a conversation.
 LEGACY_STAGES = ("DRINK", "NOTE")
+# summary_at of a session whose summary the customer has not seen yet: a typed
+# "yes" is then answered with the summary instead of saving the order.
+UNSEEN = 2 ** 62
+# Longest summary text; optional hints are left out to stay below it, so the
+# lines and the total are never cut (WhatsApp cuts button bodies at 1024).
+SUMMARY_MAX = 900
 
 MAX_QTY_PER_LINE = 20
 DRINK_CATEGORY = "icecek"
@@ -76,6 +82,10 @@ class Session:
     # imports a new menu mid-conversation, stale lines are dropped and a pending
     # summary is shown again before anything can be confirmed.
     menu_version: Optional[int] = None
+    # Token of the summary last sent and when it was sent (unix seconds). A
+    # typed "yes" written before that moment was meant for an older summary.
+    shown_token: str = ""
+    summary_at: Optional[int] = None
 
     def to_dict(self) -> dict:
         return asdict(self)
@@ -88,11 +98,13 @@ class Session:
         data = {k: v for k, v in dict(data).items() if k in known}
         data["cart"] = [CartLine(**line) for line in data.get("cart", [])]
         if data.get("stage") in LEGACY_STAGES:
-            # The old flow asked for a drink or a note after the address. The
-            # next message is handled at CART with checkout already asked
-            # for, which leads straight to the summary.
-            data["stage"] = CART
+            # The old flow asked for a drink or a note after the address
+            # (address and checkout were done). The next message is handled
+            # at the summary: a note or a drink is taken there, and a bare
+            # "yes" first shows the summary the customer has not seen.
+            data["stage"] = CONFIRM
             data["checkout_requested"] = True
+            data["summary_at"] = UNSEEN
         return cls(**data)
 
 
@@ -265,6 +277,12 @@ TEXTS = {
         "de": "Ihr Warenkorb:\n{cart}\n\nNoch etwas? Wählen Sie unten weiter oder tippen Sie auf ✅ Bestellung abschließen.",
         "tr": "Sepetiniz:\n{cart}\n\nBaşka bir şey ister misiniz? Aşağıdan seçin ya da ✅ Siparişi tamamla'ya dokunun.",
         "en": "Your cart:\n{cart}\n\nAnything else? Pick below or tap ✅ Complete order.",
+    },
+    # Added to the cart text when the list (with its checkout row) could not be sent.
+    "checkout_typed": {
+        "de": "\nZum Abschließen schreiben Sie: das ist alles",
+        "tr": "\nSiparişi tamamlamak için yazın: bu kadar",
+        "en": "\nTo complete the order, write: that's all",
     },
     "ask_variant": {
         "de": "Welche Variante möchten Sie für {item}? {options}",
@@ -632,16 +650,23 @@ def _prompt_for(menu: dict, session: Session, now: Optional[datetime] = None) ->
         session.quoted_total = price_cart(menu, session, now)["total"]
         reply = text("summary", lang, cart=format_cart(menu, session, now), address=session.address,
                      note=note, total=format_total(menu, session, now))
+        drink_hint = note_hint = ""
         if offers_drink(menu, session):
             drinks = [i for i in menu["items"] if i.get("category") == DRINK_CATEGORY]
-            reply += text("drink_hint", lang, options=", ".join(
+            drink_hint = text("drink_hint", lang, options=", ".join(
                 f"{d['name']} {money(menu, d['price'], lang)}" for d in drinks))
             hint = campaigns.free_item_hint(menu, session.cart, now)
             if hint:
-                reply += text("free_item_hint", lang, name=campaigns.rule_name(hint, lang))
+                drink_hint += text("free_item_hint", lang, name=campaigns.rule_name(hint, lang))
         if not session.note:
-            reply += text("note_hint", lang)
-        return reply + text("cancel_hint", lang)
+            note_hint = text("note_hint", lang)
+        cancel = text("cancel_hint", lang)
+        # Hints are left out (drink first, then note) rather than letting
+        # WhatsApp cut the summary's lines or total.
+        for extra in (drink_hint + note_hint, note_hint, ""):
+            if len(reply + extra + cancel) <= SUMMARY_MAX:
+                return reply + extra + cancel
+        return reply + cancel
 
     raise ValueError(f"No prompt for stage {stage}")
 
@@ -702,6 +727,11 @@ def advance(menu: dict, session: Session, extraction: dict, now: Optional[dateti
 
     if stage == CONFIRM and not cart_changed and not extraction.get("address") \
             and not extraction.get("note"):
+        if session.summary_at == UNSEEN and answer in ("yes", "no"):
+            # A session of the old flow: "ja"/"nein" answered its drink or
+            # note question, not a summary. Show the summary first.
+            session.summary_at = None
+            return _prompt_for(menu, session, now)
         if answer == "yes":
             if _next_stage(menu, session) == CONFIRM:  # re-check everything
                 total = price_cart(menu, session, now)["total"]

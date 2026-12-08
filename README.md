@@ -90,11 +90,18 @@ CART → VARIANT → ADDRESS → CONFIRM → DONE
 
 **Why so few messages:** Meta gives each number 1,000 free service messages
 per month and charges every further one (about $0.055 in Germany, since
-2026-10-01). A tap-only order takes 6 messages to the customer (greeting +
-categories, products, cart, address question, summary, thank you) plus the
-owner notification and the ETA, against about 12 before. Taps never call
-Claude. The confirm button carries a fingerprint of its summary: tapping the
-button of an older summary shows the current one instead of saving.
+2026-10-01; Meta's pricing docs for the rates, summarised e.g. at
+https://help.zoho.com/portal/en/community/topic/whatsapp-business-platform-pricing-changes-%e2%80%93-effective-october-1-2026,
+checked 2026-12-08; check again before quoting prices). A tap-only order takes
+6 messages to the customer (greeting + categories, products, cart, address
+question, summary, thank you) plus the owner notification and the ETA, against
+about 12 before. An owner's tap gets no extra reply. Taps never call Claude.
+
+A summary is never confirmed unseen: the confirm button carries a fingerprint
+of its summary, and a typed "ja" written before the current summary was sent
+(e.g. "noch 3 Döner" and "ja" back to back) shows the summary again instead of
+saving. A summary too long for buttons (over 1,024 characters) drops the drink
+and note hints, and if still too long goes out as plain text.
 
 Claude only fills a fixed schema per message (items added/removed, variant,
 address, note, yes/no, checkout, menu, off-topic, language). It receives the
@@ -297,9 +304,10 @@ restaurant.
   a free-form message with buttons **[✅ 30 min] [✅ 45 min] [❌ Reject]**:
   one tap decides, and it is a service message (cheaper than a template).
 - Otherwise the approved template is sent (see below).
-- `admin.py set --slug x owner_notify=panel` sends no WhatsApp message per
-  order (for a later web panel); the default is `whatsapp`, so the restaurant
-  needs no tablet or printer.
+- The owner always gets a WhatsApp message per order, so the restaurant needs
+  no tablet or printer. `owner_notify` is reserved for a later web panel
+  (`panel`); `admin.py` refuses `panel` until that panel exists, because
+  orders would otherwise go unseen.
 
 The owner answers from WhatsApp:
 
