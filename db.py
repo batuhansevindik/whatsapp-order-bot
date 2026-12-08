@@ -42,6 +42,8 @@ CREATE TABLE IF NOT EXISTS restaurants (
     owner_template_name TEXT,                      -- approved Meta utility template for new orders
     owner_template_lang TEXT,                      -- its language code, e.g. "de" or "tr"
     meta_access_token   TEXT,                      -- optional own token (number in the restaurant's own WABA)
+    owner_notify        TEXT NOT NULL DEFAULT 'whatsapp',  -- whatsapp | panel (no message per order)
+    owner_last_inbound_at TEXT,                    -- owner's last message: opens WhatsApp's 24 h window
     active              INTEGER NOT NULL DEFAULT 1,
     next_order_no       INTEGER NOT NULL DEFAULT 1,
     created_at          TEXT NOT NULL
@@ -97,7 +99,7 @@ CREATE TABLE IF NOT EXISTS orders (
     eta_minutes       INTEGER,          -- set by the owner when accepting
     status_updated_at TEXT,             -- ISO-8601, UTC
     owner_wamid       TEXT,             -- Meta id of the owner notification
-    owner_notice      TEXT,             -- template | text | failed (how the owner was told)
+    owner_notice      TEXT,             -- text | template | text_retry | template_retry | panel | failed
     UNIQUE (restaurant_id, order_no)
 );
 
@@ -155,7 +157,7 @@ CREATE INDEX IF NOT EXISTS idx_inbox_status ON inbox(status, id);
 RESTAURANT_FIELDS = (
     "slug", "name", "owner_phone", "owner_lang", "timezone", "currency", "min_order",
     "open_time", "close_time", "pdf_url", "owner_template_name", "owner_template_lang",
-    "meta_access_token", "active",
+    "meta_access_token", "owner_notify", "active",
 )
 
 
@@ -251,9 +253,12 @@ def _migrate_v2(conn) -> None:
     def columns(table):
         return {r["name"] for r in conn.execute(f"PRAGMA table_info({table})")}
 
-    for name in ("owner_template_name", "owner_template_lang", "meta_access_token"):
+    for name in ("owner_template_name", "owner_template_lang", "meta_access_token",
+                 "owner_last_inbound_at"):
         if name not in columns("restaurants"):
             conn.execute(f"ALTER TABLE restaurants ADD COLUMN {name} TEXT")
+    if "owner_notify" not in columns("restaurants"):
+        conn.execute("ALTER TABLE restaurants ADD COLUMN owner_notify TEXT NOT NULL DEFAULT 'whatsapp'")
     for name in ("cache_read", "cache_write"):
         if name not in columns("usage_events"):
             conn.execute(f"ALTER TABLE usage_events ADD COLUMN {name} INTEGER NOT NULL DEFAULT 0")
@@ -299,6 +304,13 @@ def update_restaurant(restaurant_id: int, **fields) -> None:
     sets = ", ".join(f"{k} = ?" for k in fields)
     with connect() as conn:
         conn.execute(f"UPDATE restaurants SET {sets} WHERE id = ?", [*fields.values(), restaurant_id])
+
+
+def touch_owner(restaurant_id: int) -> None:
+    """The owner just wrote: WhatsApp lets us send them free-form messages for 24 h."""
+    with connect() as conn:
+        conn.execute("UPDATE restaurants SET owner_last_inbound_at = ? WHERE id = ?",
+                     (_stamp(), restaurant_id))
 
 
 def get_restaurant(restaurant_id: int):

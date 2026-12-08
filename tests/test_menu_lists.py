@@ -82,25 +82,28 @@ def pdf():
     db.update_restaurant(RID, pdf_url="https://bot.example.com/static/menu.pdf")
 
 
-def test_first_message_sends_pdf_and_categories(client, fake_claude, open_now, pdf, graph):
+PDF = "https://bot.example.com/static/menu.pdf"
+
+
+def test_first_message_is_one_list_with_greeting_and_pdf_link(client, fake_claude, open_now, pdf,
+                                                              graph):
     fake_claude.queue(off_topic=True)  # "Hallo"
     send(client, "Hallo")
-    first, second = graph.to(SENDER)
-    assert first["type"] == "document"
-    assert first["document"]["link"] == "https://bot.example.com/static/menu.pdf"
-    assert "Willkommen bei Lezzet Durağı" in first["document"]["caption"]
-    assert "PDF" in first["document"]["caption"]
-    assert second["interactive"]["type"] == "list"
-    assert second["interactive"]["action"]["sections"][0]["rows"][0]["id"] == "cat:ana_yemek"
+    (only,) = graph.to(SENDER)  # one message, not greeting + PDF + list
+    body = only["interactive"]["body"]["text"]
+    assert only["interactive"]["type"] == "list"
+    assert "Willkommen bei Lezzet Durağı" in body and PDF in body
+    assert only["interactive"]["action"]["sections"][0]["rows"][0]["id"] == "cat:ana_yemek"
 
 
-def test_pdf_only_in_first_message(client, fake_claude, open_now, pdf):
+def test_pdf_link_only_in_first_message(client, fake_claude, open_now, pdf, graph):
     fake_claude.queue(add_items=[{"id": 2, "quantity": 1}])
     first = send(client, "1 Tavuk Şiş")
-    assert "[PDF https://bot.example.com/static/menu.pdf]" in first
-    assert "Tavuk Şiş" in first  # the order itself is still answered
+    assert PDF in first and "Willkommen" in first
+    assert "Tavuk Şiş" in first  # the order itself is answered in the same message
+    assert len(graph.to(SENDER)) == 1
     fake_claude.queue(add_items=[{"id": 6, "quantity": 1}])
-    assert "[PDF" not in send(client, "1 Ayran")
+    assert PDF not in send(client, "1 Ayran")
 
 
 def test_pdf_again_after_finished_conversation(client, fake_claude, open_now, pdf):
@@ -108,14 +111,14 @@ def test_pdf_again_after_finished_conversation(client, fake_claude, open_now, pd
     send(client, "1 Tavuk Şiş")
     send(client, "iptal")
     fake_claude.queue(add_items=[{"id": 2, "quantity": 1}])
-    assert "[PDF" in send(client, "1 Tavuk Şiş")
+    assert PDF in send(client, "1 Tavuk Şiş")
 
 
 def test_no_pdf_configured_is_skipped(client, fake_claude, open_now, monkeypatch):
     monkeypatch.setattr(app, "PUBLIC_BASE_URL", "")
     fake_claude.queue(add_items=[{"id": 2, "quantity": 1}])
     r = send(client, "1 Tavuk Şiş")
-    assert "[PDF" not in r and "Willkommen" in r and "PDF" not in r
+    assert "Willkommen" in r and "PDF" not in r
 
 
 def test_static_pdf_url_from_public_base_url(monkeypatch, tmp_path):
@@ -173,9 +176,7 @@ def test_discounted_order_is_stored_with_discount(client, fake_claude, open_now,
                                  {"id": 6, "quantity": 1}], wants_checkout=True)
     send(client, "2 Döner Rind und ein Ayran, das ist alles")
     fake_claude.queue(address="Hauptstr. 1")
-    send(client, "Hauptstr. 1")
-    fake_claude.queue(answer="no")
-    summary = send(client, "nein")
+    summary = send(client, "Hauptstr. 1")
     assert "Döner-Menü" in summary
     fake_claude.queue(answer="yes")
     db.update_restaurant(RID, owner_lang="en")

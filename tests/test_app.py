@@ -56,9 +56,8 @@ def place_order(client, fake):
     fake.queue(wants_checkout=True)
     assert "Lieferadresse" in send(client, "das ist alles")
     fake.queue(address="Hauptstr. 1, Bochum")
-    assert "Getränk" in send(client, "Hauptstr. 1, Bochum")
-    fake.queue(answer="no")
-    assert "Anmerkung" in send(client, "nein")
+    summary = send(client, "Hauptstr. 1, Bochum")
+    assert "Getränk" in summary and "Anmerkung" in summary  # both offered in the summary
     fake.queue(note="ohne Zwiebeln")
     return send(client, "ohne Zwiebeln")
 

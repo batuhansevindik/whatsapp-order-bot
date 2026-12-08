@@ -234,7 +234,7 @@ def test_failed_template_falls_back_to_free_form(client, graph):
     last = graph.to(OWNER)[-1]
     assert last["type"] == "text" and f"#{order_no}" in last["text"]["body"]
     assert "ohne Zwiebeln" in last["text"]["body"]
-    assert db.get_order(RID, order_no)["owner_notice"] == "text"
+    assert db.get_order(RID, order_no)["owner_notice"] == "text_retry"
     # the same status webhook again changes nothing
     client.post("/webhook", json=failed_status(template_wamid))
     assert len(graph.to(OWNER)) == 2

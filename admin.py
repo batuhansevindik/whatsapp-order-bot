@@ -6,6 +6,7 @@ Admin CLI: add restaurants, route numbers, import menus, read usage.
         --owner-phone +4915112345678 --menu menu.json
     python admin.py import-menu --slug lezzet-bochum --menu menu.json
     python admin.py set --slug lezzet-bochum owner_template_name=new_order owner_template_lang=tr
+    python admin.py set --slug lezzet-bochum owner_notify=panel   (no WhatsApp message per order)
     python admin.py set-token --slug lezzet-bochum   (only for a number in the restaurant's own WABA)
     python admin.py add-sender --slug lezzet-bochum --sender +4923499999 --phone-number-id 987...
     python admin.py remove-sender --sender +4923412345
@@ -60,6 +61,8 @@ def check_settings(fields: dict) -> None:
             fail(f"{key} must be HH:MM, got {fields[key]!r}")
     if "owner_lang" in fields and fields["owner_lang"] not in ("de", "tr", "en"):
         fail("owner_lang must be de, tr or en")
+    if "owner_notify" in fields and fields["owner_notify"] not in ("whatsapp", "panel"):
+        fail("owner_notify must be whatsapp or panel")
     if "timezone" in fields:
         from zoneinfo import ZoneInfo
         try:
