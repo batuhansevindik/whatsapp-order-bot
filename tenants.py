@@ -1,10 +1,10 @@
 """
 The restaurant (tenant) a webhook request belongs to.
 
-app.py resolves one Restaurant per request from the Twilio `To` number and
-passes it to everything that used to read a global setting: menu, hours,
-time zone, currency, owner number and language, PDF, template SID, Twilio
-credentials. There is no fallback to environment variables or to "the first
+app.py resolves one Restaurant per incoming message from the Meta
+phone_number_id it was sent to, and passes it to everything that used to
+read a global setting: menu, hours, time zone, currency, owner number and
+language, PDF, owner template, Cloud API number and token. There is no fallback to environment variables or to "the first
 restaurant": a missing setting fails closed.
 
 `Restaurant.menu` has the same shape as menu.json, so order_flow.py,
@@ -30,7 +30,8 @@ class Restaurant:
     id: int
     slug: str
     name: str
-    sender: str                 # "+49..." the customer wrote to (Twilio To)
+    sender: str                 # "+49..." the customer wrote to
+    phone_number_id: str        # Meta Cloud API id of that number (sends go through it)
     owner_phone: str            # "+49..."
     owner_lang: str
     timezone: str
@@ -39,9 +40,9 @@ class Restaurant:
     open_time: Optional[str]
     close_time: Optional[str]
     pdf_url: Optional[str]
-    owner_template_sid: Optional[str]
-    twilio_account_sid: Optional[str]
-    twilio_auth_token: Optional[str] = field(repr=False)
+    owner_template_name: Optional[str]
+    owner_template_lang: Optional[str]
+    meta_access_token: Optional[str] = field(repr=False)   # None = the platform token
     menu_version: int
     active: bool
     menu: dict = field(repr=False, compare=False, hash=False)
@@ -49,10 +50,6 @@ class Restaurant:
     @property
     def tz(self) -> ZoneInfo:
         return ZoneInfo(self.timezone)
-
-    @property
-    def whatsapp_sender(self) -> str:
-        return f"whatsapp:{self.sender}"
 
     @property
     def menu_by_id(self) -> dict:
@@ -75,7 +72,7 @@ def build_menu(row: dict, version: int, document: dict) -> dict:
     return menu
 
 
-def from_row(row: dict, sender: str) -> Optional["Restaurant"]:
+def from_row(row: dict, sender: str, phone_number_id: str) -> Optional["Restaurant"]:
     """Build the Restaurant for a db row; None if it has no active menu."""
     active = db.get_active_menu(row["id"])
     if active is None:
@@ -83,23 +80,25 @@ def from_row(row: dict, sender: str) -> Optional["Restaurant"]:
     version, document = active
     return Restaurant(
         id=row["id"], slug=row["slug"], name=row["name"], sender=db.bare_number(sender),
+        phone_number_id=phone_number_id,
         owner_phone=row["owner_phone"], owner_lang=row["owner_lang"], timezone=row["timezone"],
         currency=row["currency"], min_order=float(row["min_order"] or 0),
         open_time=row.get("open_time"), close_time=row.get("close_time"),
-        pdf_url=row.get("pdf_url") or None, owner_template_sid=row.get("owner_template_sid") or None,
-        twilio_account_sid=row.get("twilio_account_sid") or None,
-        twilio_auth_token=row.get("twilio_auth_token") or None,
+        pdf_url=row.get("pdf_url") or None,
+        owner_template_name=row.get("owner_template_name") or None,
+        owner_template_lang=row.get("owner_template_lang") or None,
+        meta_access_token=row.get("meta_access_token") or None,
         menu_version=version, active=bool(row["active"]),
         menu=build_menu(row, version, document),
     )
 
 
-def for_sender(to_number: str) -> Optional[Restaurant]:
-    """The restaurant behind the WhatsApp number a message was sent to, or None."""
-    row = db.restaurant_for_sender(to_number)
+def for_phone_number_id(phone_number_id: str) -> Optional[Restaurant]:
+    """The restaurant behind the Cloud API number a message was sent to, or None."""
+    row = db.restaurant_for_phone_number_id(phone_number_id)
     if row is None:
         return None
-    return from_row(row, to_number)
+    return from_row(row, row["sender"], row["phone_number_id"])
 
 
 def ignored_settings(row: dict, menu: dict) -> list:

@@ -1,7 +1,7 @@
 # WhatsApp Order Automation Bot
 
-A WhatsApp ordering system for restaurants, built with Twilio, Flask, and the
-Anthropic Claude API. Customers order in natural language ("2 Döner, one with
+A WhatsApp ordering system for restaurants, built on the Meta WhatsApp Cloud
+API, Flask and the Anthropic Claude API. Customers order in natural language ("2 Döner, one with
 chicken, no onions"); Claude interprets the message, but every critical
 decision — price, product validity, totals — is independently recalculated
 and verified in code. The model is treated as an interpreter, never as the
@@ -53,10 +53,11 @@ A full order placed in German — the bot auto-detects the language and replies 
 Customer (WhatsApp)
       │ writes a message
       ▼
-Twilio  ──────────────►  Flask  (/webhook)
+Meta Cloud API  ──────►  Flask  (/webhook)
                             │
-                 0) restaurant from the `To` number, then the Twilio signature
-                    check with that restaurant's (sub)account token
+                 0) X-Hub-Signature-256 check (app secret), each message stored
+                    in the inbox, 200 to Meta at once; a worker then handles
+                    each message: restaurant from its phone_number_id
                  1) security pre-filter (prompt-injection patterns)
                  2) "cancel" command check
                  3) working-hours check
@@ -98,21 +99,31 @@ Customer-facing texts are fixed templates in German, Turkish and English.
 ## Restaurants (multi-tenant)
 
 One running bot serves many restaurants. The number a customer writes to
-(Twilio's `To`) decides the restaurant; an unknown or retired number gets a
-403 (the same answer as a bad signature) and nothing is stored. A paused
-restaurant (`admin.py set --slug x active=0`) answers customers with a fixed
-"not taking orders" text, while its owner can still decide open orders. Each
-Twilio `MessageSid` is handled once, so a retried webhook or a double "ja"
-never creates two orders.
+(Meta's `phone_number_id` in the webhook) decides the restaurant, per message:
+one webhook call can carry messages for several numbers. A message for an
+unknown or retired number is acknowledged (Meta would retry anything but 200
+for days) and dropped; nothing is stored. A paused restaurant
+(`admin.py set --slug x active=0`) answers customers with a fixed "not taking
+orders" text, while its owner can still decide open orders. Each message id
+(`wamid`) is handled once, so a retried webhook or a double "ja" never creates
+two orders.
+
+**Inbox.** The webhook only checks the signature, stores each message in the
+`inbox` table and answers Meta with 200 (Meta expects a fast answer). A
+background worker handles the stored messages in order, one customer at a
+time, and erases a message's content once it is handled; the row stays 8 days
+as the duplicate check. A message whose handling was cut off by a crash or
+restart is picked up again after 5 minutes. Messages older than 24 hours are
+not answered.
 
 | Data | Per restaurant |
 |---|---|
-| `restaurants` | name, owner number and language, time zone, currency, minimum order, opening hours, PDF link, owner template SID, optional Twilio subaccount |
-| `restaurant_senders` | the WhatsApp number(s) routed to it; a number can be moved or retired |
+| `restaurants` | name, owner number and language, time zone, currency, minimum order, opening hours, PDF link, owner template name/language, optional own Meta token |
+| `restaurant_senders` | the WhatsApp number(s) routed to it with their Meta `phone_number_id`; a number can be moved or retired |
 | `menus` | versioned menu documents (same shape as `menu.json`), one active |
 | `conversations` | keyed by (restaurant, customer): the same person can order at two restaurants |
 | `orders` | own order numbers `#1, #2, …` per restaurant; the internal id is never shown |
-| `content_templates` | cached list-message SIDs (they belong to one Twilio account) |
+| `inbox` | incoming messages until handled, then only the id for duplicate checks |
 | `usage_events` | Claude calls (tokens) and outbound messages, for billing |
 
 Isolation is enforced in one place: all SQL is in `db.py`, and every function
@@ -123,13 +134,12 @@ normal customer. An owner of two restaurants answers each from that
 restaurant's chat. Restaurant settings never fall back to environment
 variables or to another restaurant.
 
-**Twilio/Meta:** each restaurant's number needs its own WhatsApp Business
-Account (WABA), and Twilio does not allow several WABAs in one Twilio
-account. Create one Twilio **subaccount per restaurant** (Tech Provider
-flow) and store its SID and auth token with `admin.py set-twilio`. Webhook
-signatures are then checked with that subaccount's token, and messages go out
-with it. In the sandbox all restaurants would share one number, so test one
-restaurant at a time there.
+**Meta numbers:** every restaurant gets its own WhatsApp number (each number
+has its own 1,000 free service messages per month). One Meta app receives the
+webhooks of all numbers. By default all numbers sit in our own Meta business
+and are sent with one System User token (`META_ACCESS_TOKEN`). A restaurant
+whose number lives in its own WhatsApp Business Account (later: onboarding
+through Embedded Signup) gets its own token with `admin.py set-token`.
 
 **If the menu changes mid-order** (new menu imported while a customer is
 ordering), removed products leave the cart, and a customer already looking at
@@ -148,12 +158,13 @@ undecided orders become `archived`, not pending).
 
 ```bash
 python admin.py add-restaurant --slug lezzet-bochum --sender +4923412345 \
+    --phone-number-id 123456789012345 \
     --owner-phone +4915112345678 --owner-lang tr --menu menu.json
 python admin.py import-menu --slug lezzet-bochum --menu menu.json     # new menu version
 python admin.py set --slug lezzet-bochum min_order=15 open_time=11:00 close_time=23:00 \
-    owner_template_sid=HX... pdf_url=https://example.com/menu.pdf
-python admin.py set-twilio --slug lezzet-bochum --account-sid AC...  # asks for the token
-python admin.py add-sender --slug lezzet-bochum --sender +4923499999
+    owner_template_name=new_order owner_template_lang=tr pdf_url=https://example.com/menu.pdf
+python admin.py set-token --slug lezzet-bochum   # only for a number in the restaurant's own WABA
+python admin.py add-sender --slug lezzet-bochum --sender +4923499999 --phone-number-id 98765...
 python admin.py remove-sender --sender +4923412345
 python admin.py list
 python admin.py usage --slug lezzet-bochum --month 2026-12
@@ -164,8 +175,9 @@ the menu file once; after that the database is the source of truth
 (`admin.py set`). Menus are checked on import (ids, prices, names,
 categories, campaign rules) and rejected with a list of problems.
 
-The usage report is our own count. Twilio's usage records per subaccount stay
-authoritative for message fees.
+The usage report is our own count (outbound messages by kind: text, list,
+document, template). Meta's billing in WhatsApp Manager stays authoritative
+for message fees.
 
 ## Menu as list messages
 
@@ -178,13 +190,10 @@ without calling Claude; the usual flow (variant, address, …) continues.
 - WhatsApp allows 10 rows per list, titles up to 24 characters and
   descriptions up to 72. Longer names are shortened; a category with more than
   10 products is split into pages (9 products + "More ▸").
-- List messages are sent through Twilio's Content API (`twilio/list-picker`).
-  The bot creates the Content resources itself the first time a list is needed
-  and caches their `HX…` SIDs in SQLite (`content_templates`). A changed menu
-  simply creates new ones. No Meta approval is needed: lists are only sent as
-  answers inside the 24-hour window.
-- If Twilio isn't configured or a list can't be sent, the same content goes
-  out as plain text.
+- Lists are Cloud API interactive messages built from the active menu on
+  every send; nothing has to be created or approved in advance (they are only
+  sent as answers inside the 24-hour window).
+- If a list can't be sent, the same content goes out as plain text.
 - Customers can always type instead ("2 Döner, 1 Ayran"). Typing the exact
   title of a category or product (e.g. "Getränke", "Ayran") counts as a tap.
 
@@ -195,18 +204,18 @@ conversation is new on first contact, after a finished or cancelled order, and
 after 2 hours of silence. When the customer asks for the menu later, the PDF is
 sent again together with the category list.
 
-Twilio downloads the file itself, so it needs a **public https URL**. Two ways:
+Meta downloads the file itself, so it needs a **public https URL**. Two ways:
 
 1. **Served by the bot (simplest):** put the file at `static/menus/<slug>.pdf`
    (e.g. `static/menus/lezzet-bochum.pdf`). Flask serves it, and the bot builds
-   the URL from `PUBLIC_WEBHOOK_URL`. Nothing else to set.
+   the URL from `PUBLIC_BASE_URL`. Nothing else to set.
 2. **Hosted elsewhere:** upload it anywhere that gives a direct public link
-   (your website, an S3/R2 bucket, Twilio Assets) and set it with
+   (your website, an S3/R2 bucket) and set it with
    `admin.py set --slug <slug> pdf_url=https://...`.
    The link must return the PDF itself, not a preview page (a normal Google
    Drive share link does not work).
 
-Keep the file under 16 MB (Twilio's media limit). With neither option set, the
+Keep the file under 16 MB. With neither option set, the
 greeting is sent without a PDF.
 
 ## Campaigns
@@ -297,14 +306,21 @@ Outside that window only a message template approved by Meta gets through.
 (Customer replies are fine: a customer has just written to the bot.)
 
 The bot therefore sends the owner notification as a template when the
-restaurant's `owner_template_sid` is set, and falls back to the free-form summary if
-the template send fails or no template is configured (enough for the sandbox).
+restaurant's `owner_template_name` is set, and falls back to the free-form summary if
+the template send fails or no template is configured (enough while testing).
 Once the owner answers, a new 24-hour window opens for that conversation.
 
-**Setup in Twilio (once, with a real WhatsApp sender, not the sandbox):**
+Meta confirms a send right away but may report a delivery failure later (a
+paused template, a closed window). The bot follows these "failed" status
+webhooks for owner notifications: after a failed template it sends the
+free-form summary; if that fails too, the order gets `owner_notice = failed`
+and an error is logged. `orders.owner_notice` shows how each owner was told
+(`template`, `text` or `failed`).
 
-1. Twilio Console → **Messaging → Content Template Builder → Create new**.
-2. Name e.g. `new_order_owner`, language = the owner's language, type **Text**.
+**Setup in WhatsApp Manager (once per WABA):**
+
+1. Meta Business Suite → **WhatsApp Manager → Message templates → Create template**.
+2. Category **Utility**, name e.g. `new_order`, language = the owner's language.
 3. Body, with exactly these six variables, each used once (example in Turkish):
 
    ```
@@ -324,13 +340,13 @@ Once the owner answers, a new 24-hour window opens for that conversation.
 
    Give sample values for each variable. The bot flattens newlines and
    shortens long values, because WhatsApp rejects variables with line breaks.
-4. Submit for WhatsApp approval with category **Utility**. Approval usually
-   takes minutes to a day.
-5. Copy the template's **Content SID** (`HX...`) into the restaurant:
-   `python admin.py set --slug <slug> owner_template_sid=HX...`. Templates are
-   approved per WABA, so every restaurant needs its own.
+4. Submit. Approval usually takes minutes to a day.
+5. Store its name and language in the restaurant:
+   `python admin.py set --slug <slug> owner_template_name=new_order owner_template_lang=tr`.
+   Templates belong to a WABA: restaurants in the same WABA can share one.
 
-Each template message is charged by Meta/Twilio as a utility message.
+Each template message is charged by Meta as a utility message (since
+2026-10-01 also inside an open 24-hour window).
 
 ## Setup
 
@@ -353,32 +369,39 @@ Fill in `.env`:
 
 | Variable | Where to get it |
 |---|---|
-| `TWILIO_ACCOUNT_SID` | Twilio Console → Account Info → Account SID (main account) |
-| `TWILIO_AUTH_TOKEN` | Twilio Console → Account Info → Auth Token (main account) |
+| `META_ACCESS_TOKEN` | Business settings → Users → **System users** → generate a token for the app with `whatsapp_business_messaging` and `whatsapp_business_management` (no expiry). For a first test the temporary token on the app's **WhatsApp → API Setup** page works for 24 h |
+| `META_APP_SECRET` | developers.facebook.com → your app → App settings → Basic → **App secret** |
+| `META_VERIFY_TOKEN` | Any random string you choose; enter the same value in the webhook setup (step 5) |
+| `META_GRAPH_VERSION` | Graph API version, default `v26.0` |
+| `META_SIGNATURE_CHECK` | `on` (default) rejects POSTs without a valid `X-Hub-Signature-256` with 403. Set `off` only for local testing |
 | `ANTHROPIC_API_KEY` | Anthropic Console → Settings → API Keys |
 | `DB_PATH` | SQLite file, default `data/bot.db` |
-| `PUBLIC_WEBHOOK_URL` | Exact webhook URL entered in Twilio, e.g. `https://xxxx.ngrok-free.app/webhook`. Needed for signature validation behind ngrok or a reverse proxy |
-| `TWILIO_SIGNATURE_CHECK` | `on` (default) rejects requests without a valid `X-Twilio-Signature` with 403. Set `off` only for local testing |
+| `PUBLIC_BASE_URL` | Public base URL of the app, e.g. `https://bot.example.com`; only needed for PDFs in `static/menus/` |
+| `INBOX_MODE` | `thread` (default): a background worker handles messages. `sync`: handled inside the webhook request (tests, debugging) |
 
 `.env` is git-ignored; real credentials never enter the repository.
-Restaurant settings (number, owner, hours, template SID, PDF) are not
+Restaurant settings (number, owner, hours, template, PDF) are not
 environment variables: add the restaurant with the admin CLI (next step).
 
 ### 2b. Add your restaurant
 
 ```bash
-python admin.py add-restaurant --slug test --sender +14155238886 \
+python admin.py add-restaurant --slug test --sender +1555XXXXXXX \
+    --phone-number-id <Phone number ID from API Setup> \
     --owner-phone +49XXXXXXXXXX --owner-lang tr --menu menu.json
 ```
 
-In the sandbox, `--sender` is the sandbox number.
+### 3. Meta app and test number
 
-### 3. Join the Twilio WhatsApp Sandbox
-
-1. Twilio Console → **Messaging → Try it out → Send a WhatsApp message**.
-2. From your phone, send the displayed `join <word>` code to the sandbox
-   number (`+1 415 523 8886`).
-3. Every phone number used for testing has to do this once.
+1. developers.facebook.com → **Create app** → type **Business** → add the
+   **WhatsApp** product, linked to your business portfolio.
+2. **WhatsApp → API Setup** shows a free **test number** and its **Phone
+   number ID** (use it for `--phone-number-id`). Add up to 5 recipient phone
+   numbers there; each confirms a code once.
+3. For a restaurant's real number: **Add phone number** in the same page or in
+   WhatsApp Manager, verify it by SMS/call, and set the display name (Meta
+   reviews it). The number must not be in use in the WhatsApp app at the same
+   time.
 
 ### 4. Expose the local server with ngrok
 
@@ -389,15 +412,15 @@ ngrok http 5000
 Note the generated `https://xxxx.ngrok-free.app` URL. (For production use,
 this is replaced by a permanent server address — see Limitations below.)
 
-### 5. Configure the Twilio webhook
+### 5. Configure the Meta webhook
 
-Twilio Console → **Sandbox settings** → **When a message comes in**:
+App dashboard → **WhatsApp → Configuration → Webhook → Edit**:
 
-```
-https://xxxx.ngrok-free.app/webhook
-```
+- Callback URL: `https://xxxx.ngrok-free.app/webhook`
+- Verify token: the value of `META_VERIFY_TOKEN`
 
-Method: **HTTP POST**.
+The server must be running (step 6) when you click **Verify and save**. Then,
+under **Webhook fields**, subscribe to **messages**.
 
 ### 6. Run the server
 
@@ -446,13 +469,13 @@ uses its own temporary database.
 - At most 20 units per order line are accepted.
 - Logs never contain customer phone numbers, only a short hash.
 - Not built yet: owner panel (the admin CLI replaces it for now), per-customer
-  data deletion, a queue/worker for long Twilio calls.
-- All external calls (Twilio, Anthropic) are wrapped in error handling; a
+  data deletion.
+- All external calls (Meta, Anthropic) are wrapped in error handling; a
   failure returns a polite message to the customer rather than crashing
   the server.
-- This is a sandbox/demo setup. Moving to a real customer requires a
-  permanent server (instead of ngrok) and a registered WhatsApp Business
-  number (instead of the Twilio sandbox).
+- Moving to a real customer requires a permanent server (instead of ngrok),
+  a System User token, business verification (a new business portfolio can
+  register only 2 numbers) and a payment method in WhatsApp Manager.
 
 ---
 

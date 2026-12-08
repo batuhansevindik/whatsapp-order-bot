@@ -1,42 +1,14 @@
 """Opening hours in Europe/Berlin, EUR formatting, owner template notification,
-and owner accept/reject replies."""
+and owner accept/reject replies. `graph` (conftest) records every Cloud API send."""
 
 from datetime import datetime, timezone
-from types import SimpleNamespace
-
 import pytest
 
 import app
 import db
 import order_flow
 import owner_commands
-from conftest import CUSTOMER, OWNER, RID, restaurant, send
-
-
-class FakeTwilio:
-    """Stands in for twilio.rest.Client; records every messages.create call."""
-
-    sent = []
-    fail_when = staticmethod(lambda kwargs: False)
-
-    def __init__(self, sid, token):
-        self.messages = SimpleNamespace(create=self._create)
-
-    def _create(self, **kwargs):
-        if FakeTwilio.fail_when(kwargs):
-            raise RuntimeError("Twilio error 63016: outside the 24h window")
-        FakeTwilio.sent.append(kwargs)
-        return SimpleNamespace(sid="SM123")
-
-
-@pytest.fixture
-def twilio(monkeypatch):
-    FakeTwilio.sent = []
-    FakeTwilio.fail_when = staticmethod(lambda kwargs: False)
-    monkeypatch.setattr(app, "TwilioClient", FakeTwilio)
-    monkeypatch.setattr(app, "TWILIO_ACCOUNT_SID", "AC123")
-    monkeypatch.setattr(app, "TWILIO_AUTH_TOKEN", "token")
-    return FakeTwilio
+from conftest import CUSTOMER, OWNER, RID, message_text, restaurant, send
 
 
 def make_order(lang="de", phone=CUSTOMER):
@@ -94,34 +66,41 @@ def test_menu_is_in_euro():
 
 # --- owner notification ---------------------------------------------------------
 
-def test_notify_without_template_sends_free_form(twilio):
+def test_notify_without_template_sends_free_form(graph):
     assert app.notify_owner(restaurant(), 12, CUSTOMER, ORDER, 15.0, "de")
-    (msg,) = twilio.sent
-    assert msg["to"] == OWNER and msg["from_"] == "whatsapp:+14155238886"
-    assert "content_sid" not in msg
-    assert "#12" in msg["body"] and "15,00 €" in msg["body"] and "kabul" in msg["body"]
+    (msg,) = graph.sent
+    assert msg["to"] == "4915112345678" and msg["from"] == "100001" and msg["type"] == "text"
+    body = msg["text"]["body"]
+    assert "#12" in body and "15,00 €" in body and "kabul" in body
 
 
-def test_notify_uses_template_when_configured(twilio, monkeypatch):
-    db.update_restaurant(RID, owner_template_sid="HX123")
+def test_notify_uses_template_when_configured(graph):
+    db.update_restaurant(RID, owner_template_name="new_order", owner_template_lang="tr")
     assert app.notify_owner(restaurant(), 12, CUSTOMER, ORDER, 15.0, "de")
-    (msg,) = twilio.sent
-    assert msg["content_sid"] == "HX123" and "body" not in msg
-    variables = app.json.loads(msg["content_variables"])
-    assert variables == {"1": "12", "2": "2x Döner (Rindfleisch)", "3": "15,00 €",
-                         "4": "Hauptstr. 1 Bochum", "5": "-", "6": "+491701234567"}
+    (msg,) = graph.sent
+    assert msg["type"] == "template"
+    assert msg["template"]["name"] == "new_order" and msg["template"]["language"] == {"code": "tr"}
+    params = [p["text"] for p in msg["template"]["components"][0]["parameters"]]
+    assert params == ["12", "2x Döner (Rindfleisch)", "15,00 €", "Hauptstr. 1 Bochum", "-",
+                      "+491701234567"]
 
 
-def test_notify_falls_back_to_free_form_when_template_fails(twilio, monkeypatch):
-    db.update_restaurant(RID, owner_template_sid="HX123")
-    twilio.fail_when = staticmethod(lambda kwargs: "content_sid" in kwargs)
+def test_template_language_defaults_to_owner_language(graph):
+    db.update_restaurant(RID, owner_template_name="new_order")
+    app.notify_owner(restaurant(), 12, CUSTOMER, ORDER, 15.0, "de")
+    assert graph.sent[0]["template"]["language"] == {"code": "tr"}  # owner_lang of the test restaurant
+
+
+def test_notify_falls_back_to_free_form_when_template_fails(graph):
+    db.update_restaurant(RID, owner_template_name="new_order")
+    graph.fail_when = lambda payload: payload["type"] == "template"
     assert app.notify_owner(restaurant(), 12, CUSTOMER, ORDER, 15.0, "de")
-    (msg,) = twilio.sent
-    assert "body" in msg
+    (msg,) = graph.sent
+    assert msg["type"] == "text"
 
 
-def test_notify_reports_total_failure(twilio):
-    twilio.fail_when = staticmethod(lambda kwargs: True)
+def test_notify_reports_total_failure(graph):
+    graph.fail_when = lambda payload: True
     assert not app.notify_owner(restaurant(), 12, CUSTOMER, ORDER, 15.0, "de")
 
 
@@ -157,7 +136,7 @@ def test_parse_rejects_non_commands_and_bad_eta():
 
 # --- owner replies through the webhook -------------------------------------------
 
-def test_owner_accepts_with_eta(client, twilio):
+def test_owner_accepts_with_eta(client, graph):
     order_id = make_order(lang="de")
     answer = send(client, f"kabul {order_id} 30", sender=OWNER)
     assert f"#{order_id} onaylandı (30 dk)" in answer
@@ -165,42 +144,42 @@ def test_owner_accepts_with_eta(client, twilio):
     order = db.get_order(RID, order_id)
     assert order["status"] == "accepted" and order["eta_minutes"] == 30
     assert order["status_updated_at"]
-    (msg,) = twilio.sent
-    assert msg["to"] == CUSTOMER and "30 Minuten" in msg["body"] and f"#{order_id}" in msg["body"]
+    (msg,) = graph.to(CUSTOMER)
+    assert "30 Minuten" in message_text(msg) and f"#{order_id}" in message_text(msg)
 
 
-def test_owner_rejects(client, twilio):
+def test_owner_rejects(client, graph):
     order_id = make_order(lang="tr")
     answer = send(client, f"red {order_id}", sender=OWNER)
     assert "reddedildi" in answer
     assert db.get_order(RID, order_id)["status"] == "rejected"
-    (msg,) = twilio.sent
-    assert "kabul edemiyor" in msg["body"]
+    (msg,) = graph.to(CUSTOMER)
+    assert "kabul edemiyor" in message_text(msg)
 
 
-def test_second_decision_does_not_notify_customer_again(client, twilio):
+def test_second_decision_does_not_notify_customer_again(client, graph):
     order_id = make_order()
     send(client, f"kabul {order_id} 20", sender=OWNER)
     answer = send(client, f"red {order_id}", sender=OWNER)
     assert "zaten onaylanmış" in answer
     assert db.get_order(RID, order_id)["status"] == "accepted"
-    assert len(twilio.sent) == 1
+    assert len(graph.to(CUSTOMER)) == 1
 
 
-def test_owner_without_number_uses_only_pending_order(client, twilio):
+def test_owner_without_number_uses_only_pending_order(client, graph):
     order_id = make_order()
     assert f"#{order_id} onaylandı" in send(client, "kabul", sender=OWNER)
 
 
-def test_owner_without_number_and_several_pending(client, twilio):
+def test_owner_without_number_and_several_pending(client, graph):
     first, second = make_order(), make_order()
     answer = send(client, "kabul", sender=OWNER)
     assert f"#{first}, #{second}" in answer
     assert db.pending_order_nos(RID) == [first, second]
-    assert twilio.sent == []
+    assert graph.to(CUSTOMER) == []
 
 
-def test_owner_edge_cases(client, twilio):
+def test_owner_edge_cases(client, graph):
     assert "Bekleyen sipariş yok" in send(client, "kabul", sender=OWNER)
     assert "bulunamadı" in send(client, "kabul 999 30", sender=OWNER)
     assert "Komutlar" in send(client, "merhaba", sender=OWNER)
@@ -209,26 +188,69 @@ def test_owner_edge_cases(client, twilio):
     assert db.get_order(RID, order_id)["status"] == "new"
 
 
-def test_owner_is_told_when_customer_message_fails(client, twilio):
+def test_owner_is_told_when_customer_message_fails(client, graph):
     order_id = make_order()
-    twilio.fail_when = staticmethod(lambda kwargs: True)
+    graph.fail_when = lambda payload: payload["to"] == "491701234567"
     answer = send(client, f"kabul {order_id} 30", sender=OWNER)
     assert "lütfen arayın: +491701234567" in answer
     assert db.get_order(RID, order_id)["status"] == "accepted"
 
 
-def test_owner_messages_never_reach_order_flow(client, twilio, fake_claude, monkeypatch):
+def test_owner_messages_never_reach_order_flow(client, graph, fake_claude, monkeypatch):
     # Even when closed: the owner can still answer late orders.
     monkeypatch.setattr(app, "is_within_working_hours", lambda restaurant, now=None: False)
-    send(client, "2 Döner", sender="whatsapp:+49 151 12345678")
+    send(client, "2 Döner", sender="+49 151 12345678")
     assert fake_claude.calls == []
 
 
-def test_confirmed_order_notifies_owner_with_order_number(client, twilio, fake_claude, open_now):
+def test_confirmed_order_notifies_owner_with_order_number(client, graph, fake_claude, open_now):
     from test_app import place_order
     place_order(client, fake_claude)
     fake_claude.queue(answer="yes")
     send(client, "ja")
     order_id = db.pending_order_nos(RID)[0]
-    (msg,) = twilio.sent
-    assert msg["to"] == OWNER and f"#{order_id}" in msg["body"]
+    (msg,) = graph.to(OWNER)
+    assert f"#{order_id}" in message_text(msg)
+
+
+# --- owner notification accepted by Meta but not delivered --------------------------
+
+def failed_status(wamid, to=OWNER, code=131047):
+    from conftest import RESTAURANT_PNID
+    return {"object": "whatsapp_business_account", "entry": [{"changes": [{"value": {
+        "metadata": {"phone_number_id": RESTAURANT_PNID},
+        "statuses": [{"id": wamid, "status": "failed", "recipient_id": to.lstrip("+"),
+                      "errors": [{"code": code}]}]}}]}]}
+
+
+def test_failed_template_falls_back_to_free_form(client, graph):
+    db.update_restaurant(RID, owner_template_name="new_order")
+    order_no = make_order()
+    assert app.notify_owner(restaurant(), order_no, CUSTOMER, ORDER, 15.0, "de")
+    template_wamid = db.get_order(RID, order_no)["owner_wamid"]
+    assert db.get_order(RID, order_no)["owner_notice"] == "template"
+
+    client.post("/webhook", json=failed_status(template_wamid))
+    last = graph.to(OWNER)[-1]
+    assert last["type"] == "text" and f"#{order_no}" in last["text"]["body"]
+    assert "ohne Zwiebeln" in last["text"]["body"]
+    assert db.get_order(RID, order_no)["owner_notice"] == "text"
+    # the same status webhook again changes nothing
+    client.post("/webhook", json=failed_status(template_wamid))
+    assert len(graph.to(OWNER)) == 2
+
+
+def test_failed_free_form_marks_owner_unreached(client, graph, caplog):
+    order_no = make_order()
+    app.notify_owner(restaurant(), order_no, CUSTOMER, ORDER, 15.0, "de")
+    wamid = db.get_order(RID, order_no)["owner_wamid"]
+    client.post("/webhook", json=failed_status(wamid))
+    assert db.get_order(RID, order_no)["owner_notice"] == "failed"
+    assert "NOT reached" in caplog.text
+    assert len(graph.to(OWNER)) == 1
+
+
+def test_failed_status_for_customers_and_other_numbers_is_ignored(client, graph):
+    client.post("/webhook", json=failed_status("wamid.X", to=CUSTOMER))
+    with db.connect() as conn:
+        assert conn.execute("SELECT count(*) FROM inbox").fetchone()[0] == 0

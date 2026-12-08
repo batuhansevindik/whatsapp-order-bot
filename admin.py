@@ -2,11 +2,12 @@
 Admin CLI: add restaurants, route numbers, import menus, read usage.
 
     python admin.py add-restaurant --slug lezzet-bochum --name "Lezzet Durağı" \
-        --sender +4923412345 --owner-phone +4915112345678 --menu menu.json
+        --sender +4923412345 --phone-number-id 1234567890 \
+        --owner-phone +4915112345678 --menu menu.json
     python admin.py import-menu --slug lezzet-bochum --menu menu.json
-    python admin.py set --slug lezzet-bochum owner_template_sid=HX... min_order=15
-    python admin.py set-twilio --slug lezzet-bochum --account-sid AC...   (asks for the token)
-    python admin.py add-sender --slug lezzet-bochum --sender +4923499999
+    python admin.py set --slug lezzet-bochum owner_template_name=new_order owner_template_lang=tr
+    python admin.py set-token --slug lezzet-bochum   (only for a number in the restaurant's own WABA)
+    python admin.py add-sender --slug lezzet-bochum --sender +4923499999 --phone-number-id 987...
     python admin.py remove-sender --sender +4923412345
     python admin.py list
     python admin.py usage --slug lezzet-bochum --month 2026-12
@@ -26,9 +27,9 @@ import db
 import tenants
 
 SETTABLE = [f for f in db.RESTAURANT_FIELDS
-            if f not in ("slug", "twilio_account_sid", "twilio_auth_token")]
+            if f not in ("slug", "meta_access_token")]
 # Settings that may be cleared with "key=" (NULL in the database).
-NULLABLE = ("open_time", "close_time", "pdf_url", "owner_template_sid")
+NULLABLE = ("open_time", "close_time", "pdf_url", "owner_template_name", "owner_template_lang")
 TIME_RE = re.compile(r"^([01]\d|2[0-3]):[0-5]\d$")
 
 
@@ -91,9 +92,10 @@ def cmd_add_restaurant(args) -> None:
     }
     check_settings(fields)
     check_hours_pair(fields["open_time"], fields["close_time"])
-    restaurant_id = db.create_restaurant(**fields)
     try:
-        db.add_sender(restaurant_id, args.sender)
+        db.check_international(args.sender)
+        restaurant_id = db.create_restaurant(**fields)
+        db.add_sender(restaurant_id, args.sender, args.phone_number_id)
     except ValueError as exc:
         fail(str(exc))
     version = db.save_menu(restaurant_id, menu)
@@ -135,29 +137,31 @@ def cmd_set(args) -> None:
         fields[key] = value
     check_settings(fields)
     check_hours_pair(fields.get("open_time", row["open_time"]), fields.get("close_time", row["close_time"]))
-    db.update_restaurant(row["id"], **fields)
+    try:
+        db.update_restaurant(row["id"], **fields)
+    except ValueError as exc:
+        fail(str(exc))
     print(f"{args.slug} updated: {', '.join(fields)}")
 
 
-def cmd_set_twilio(args) -> None:
+def cmd_set_token(args) -> None:
+    """A restaurant whose number is in its own WhatsApp Business Account sends with its own token."""
     row = restaurant_or_fail(args.slug)
     if args.clear:
-        db.update_restaurant(row["id"], twilio_account_sid=None, twilio_auth_token=None)
-        print(f"{args.slug} now uses the main Twilio account")
+        db.update_restaurant(row["id"], meta_access_token=None)
+        print(f"{args.slug} now uses the platform token (META_ACCESS_TOKEN)")
         return
-    if not (args.account_sid or "").startswith("AC"):
-        fail("--account-sid must be a Twilio account SID (AC...)")
-    token = getpass.getpass("Auth token of that subaccount: ").strip()
+    token = getpass.getpass("Meta access token for this restaurant's number: ").strip()
     if not token:
         fail("empty token")
-    db.update_restaurant(row["id"], twilio_account_sid=args.account_sid, twilio_auth_token=token)
-    print(f"{args.slug} now uses Twilio subaccount {args.account_sid}")
+    db.update_restaurant(row["id"], meta_access_token=token)
+    print(f"{args.slug} now sends with its own Meta token")
 
 
 def cmd_add_sender(args) -> None:
     row = restaurant_or_fail(args.slug)
     try:
-        db.add_sender(row["id"], args.sender)
+        db.add_sender(row["id"], args.sender, args.phone_number_id)
     except ValueError as exc:
         fail(str(exc))
     print(f"{db.bare_number(args.sender)} -> {args.slug}")
@@ -194,7 +198,7 @@ def cmd_usage(args) -> None:
     month = args.month or datetime.now(timezone.utc).strftime("%Y-%m")
     start, end = month_range(month)
     rows = db.usage_summary(row["id"], start, end)
-    print(f"usage for {args.slug}, {month} (UTC). Twilio's own usage records are authoritative "
+    print(f"usage for {args.slug}, {month} (UTC). Meta's billing (WhatsApp Manager) is authoritative "
           "for message fees.")
     if not rows:
         print("  nothing recorded")
@@ -220,6 +224,8 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--slug", required=True)
     p.add_argument("--name", help="default: 'restaurant' in the menu file")
     p.add_argument("--sender", required=True, help="the restaurant's WhatsApp number, +49...")
+    p.add_argument("--phone-number-id", required=True,
+                   help="Meta Cloud API phone number ID of that number (WhatsApp Manager / API Setup)")
     p.add_argument("--owner-phone", required=True, help="owner's WhatsApp number, +49...")
     p.add_argument("--owner-lang", default="de", choices=("de", "tr", "en"))
     p.add_argument("--menu", required=True, help="menu JSON file (same shape as menu.json)")
@@ -237,15 +243,15 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("pairs", nargs="+", metavar="key=value")
     p.set_defaults(func=cmd_set)
 
-    p = sub.add_parser("set-twilio", help="use a Twilio subaccount for this restaurant")
+    p = sub.add_parser("set-token", help="own Meta token (number in the restaurant's own WABA)")
     p.add_argument("--slug", required=True)
-    p.add_argument("--account-sid")
-    p.add_argument("--clear", action="store_true", help="go back to the main account")
-    p.set_defaults(func=cmd_set_twilio)
+    p.add_argument("--clear", action="store_true", help="go back to the platform token")
+    p.set_defaults(func=cmd_set_token)
 
     p = sub.add_parser("add-sender", help="route another WhatsApp number to a restaurant")
     p.add_argument("--slug", required=True)
     p.add_argument("--sender", required=True)
+    p.add_argument("--phone-number-id", required=True, help="Meta Cloud API phone number ID")
     p.set_defaults(func=cmd_add_sender)
 
     p = sub.add_parser("remove-sender", help="stop routing a WhatsApp number")

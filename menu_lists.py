@@ -1,5 +1,5 @@
 """
-Menu as WhatsApp list messages (Twilio Content type "twilio/list-picker").
+Menu as WhatsApp interactive list messages (Cloud API, sent by whatsapp_cloud.py).
 
 Customers tap instead of typing: first a list of categories, then the products
 of one category with their price. A tapped product goes into the cart without
@@ -9,18 +9,14 @@ WhatsApp limits per list message: 10 rows, row title 24 chars, row description
 72 chars, button 20 chars. A category with more than 10 products is split into
 pages (9 products + a "more" row).
 
-List messages are session messages: they can only be sent inside the 24-hour
+List messages are service messages: they can only be sent inside the 24-hour
 window after the customer's last message (always true here, since we only
-answer). They need no Meta approval, but Twilio requires a Content resource
-(HX... SID) for each distinct list. Those are created on demand through the
-Content API and cached in SQLite by a hash of their JSON, so the same menu
-reuses the same SIDs and a changed menu creates new ones automatically.
+answer). They need no Meta approval and no pre-created content: the list is
+built from the active menu on every send.
 """
 
 from __future__ import annotations
 
-import hashlib
-import json
 import logging
 from typing import Optional
 
@@ -140,8 +136,8 @@ def parse_selection(menu: dict, list_id: str = "", body: str = "") -> Optional[d
     Turn a tapped row into {"kind": "category", "category", "page"},
     {"kind": "item", "id"} or {"kind": "categories", "page"}; None if not a tap.
 
-    Twilio forwards the row id (ListId). If it is missing, the message text is
-    the row title, so an exact title match is accepted as well.
+    The Cloud API sends the tapped row's id. Without an id, a typed message
+    that is exactly a row title is accepted as well.
     """
     list_id = (list_id or "").strip()
     if list_id:
@@ -179,44 +175,3 @@ def _parse_id(menu: dict, list_id: str) -> Optional[dict]:
         page = list_id[5:]
         return {"kind": "categories", "page": int(page) if page.isdigit() and int(page) > 0 else 1}
     return None
-
-
-# ---------------------------------------------------------------------------
-# Twilio Content API
-# ---------------------------------------------------------------------------
-
-def content_payload(spec: dict, lang: str) -> dict:
-    digest = hashlib.sha256(json.dumps(spec, sort_keys=True, ensure_ascii=False).encode()).hexdigest()
-    return {
-        "friendly_name": f"menu_list_{lang}_{digest[:16]}",
-        "language": lang,
-        "types": {"twilio/list-picker": spec},
-    }
-
-
-def content_sid(spec: dict, lang: str, account_sid: str, auth_token: str,
-                cache_get, cache_put, http=None) -> Optional[str]:
-    """
-    Return the HX... SID for this list, creating the Content resource once.
-    `cache_get(hash)` / `cache_put(hash, sid)` persist SIDs (db.py in the app).
-    Returns None on any failure; the caller then sends the text version.
-    """
-    payload = content_payload(spec, lang)
-    key = hashlib.sha256(json.dumps(payload, sort_keys=True, ensure_ascii=False).encode()).hexdigest()
-    cached = cache_get(key)
-    if cached:
-        return cached
-    if http is None:
-        import requests as http  # installed with twilio
-    try:
-        resp = http.post(CONTENT_API_URL, json=payload, auth=(account_sid, auth_token), timeout=10)
-        if resp.status_code >= 300:
-            logger.error("Content API refused the list (%s): %s", resp.status_code, resp.text[:300])
-            return None
-        sid = resp.json().get("sid")
-    except Exception as exc:
-        logger.error("Content API call failed: %s", exc)
-        return None
-    if sid:
-        cache_put(key, sid)
-    return sid
