@@ -60,6 +60,10 @@ def check_settings(fields: dict) -> None:
             fail(f"{key} must be HH:MM, got {fields[key]!r}")
     if "owner_lang" in fields and fields["owner_lang"] not in ("de", "tr", "en"):
         fail("owner_lang must be de, tr or en")
+    if "owner_notify" in fields and fields["owner_notify"] != "whatsapp":
+        # "panel" (no WhatsApp message per order) waits for the owner panel:
+        # without it nobody would see the orders.
+        fail("owner_notify must be whatsapp (panel is not available until the owner panel ships)")
     if "timezone" in fields:
         from zoneinfo import ZoneInfo
         try:

@@ -260,11 +260,7 @@ def place_order_at(client, fake, phone_number_id):
     fake.queue(add_items=[{"id": 7, "quantity": 2, "variant": "Rindfleisch"}], wants_checkout=True)
     send(client, "2 Döner Rind, das ist alles", phone_number_id=phone_number_id)
     fake.queue(address="Hauptstr. 1")
-    send(client, "Hauptstr. 1", phone_number_id=phone_number_id)
-    fake.queue(answer="no")
-    send(client, "nein", phone_number_id=phone_number_id)
-    fake.queue(answer="no")
-    return send(client, "nein", phone_number_id=phone_number_id)
+    return send(client, "Hauptstr. 1", phone_number_id=phone_number_id)
 
 
 def test_owner_cannot_touch_another_restaurants_order(client, graph, b):
@@ -376,7 +372,8 @@ def test_usage_is_logged_per_restaurant(client, fake_claude, open_now, b):
     rows = {(r["kind"], r["detail"]): r for r in db.usage_summary(b, start, end)}
     assert rows[("claude", app.CLAUDE_MODEL)]["tokens_in"] == 100
     assert rows[("claude", app.CLAUDE_MODEL)]["tokens_out"] == 20
-    assert rows[("outbound", "text")]["quantity"] == 3  # welcome + cart + "x"
+    assert rows[("outbound", "list")]["quantity"] == 1  # greeting + cart + menu in one list
+    assert rows[("outbound", "text")]["quantity"] == 1  # "x"
     assert db.usage_summary(RID, start, end) == []
 
 

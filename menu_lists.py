@@ -33,6 +33,15 @@ BODY_MAX = 1024
 
 CATEGORY_PREFIX = "cat:"
 ITEM_PREFIX = "item:"
+VARIANT_PREFIX = "var:"        # var:<item id>:<variant index>
+CONFIRM_PREFIX = "confirm:"    # confirm:<summary token>
+CHECKOUT_ID = "checkout"
+CHANGE_ID = "change"
+DRINKS_ID = "drinks"
+OWNER_ACCEPT_PREFIX = "acc:"   # acc:<order no>:<minutes>
+OWNER_REJECT_PREFIX = "rej:"   # rej:<order no>
+OWNER_ETAS = (30, 45)
+MAX_BUTTONS = 3
 
 TEXTS = {
     "categories_body": {
@@ -53,6 +62,20 @@ TEXTS = {
         "en": "{count} items, from {price}",
     },
     "more_title": {"de": "Weitere ▸", "tr": "Devamı ▸", "en": "More ▸"},
+    "checkout_title": {"de": "✅ Bestellung abschließen", "tr": "✅ Siparişi tamamla", "en": "✅ Complete order"},
+    "checkout_description": {"de": "Weiter zu Adresse und Zusammenfassung",
+                             "tr": "Adres ve özete geç", "en": "Go on to address and summary"},
+    "order_section": {"de": "Bestellung", "tr": "Sipariş", "en": "Order"},
+    "menu_section": {"de": "Speisekarte", "tr": "Menü", "en": "Menu"},
+    "cart_button": {"de": "Weiter", "tr": "Devam", "en": "Continue"},
+    "variant_button": {"de": "Auswählen", "tr": "Seç", "en": "Choose"},
+    "confirm_title": {"de": "✅ Bestellen", "tr": "✅ Onayla", "en": "✅ Confirm"},
+    "drink_title": {"de": "🥤 Getränk dazu", "tr": "🥤 İçecek ekle", "en": "🥤 Add a drink"},
+    "change_title": {"de": "✏️ Ändern", "tr": "✏️ Değiştir", "en": "✏️ Change"},
+    "owner_accept": {"de": "✅ {eta} Min", "tr": "✅ Kabul {eta} dk", "en": "✅ {eta} min"},
+    "owner_reject": {"de": "❌ Ablehnen", "tr": "❌ Reddet", "en": "❌ Reject"},
+    "pdf_link": {"de": "\n📄 Speisekarte als PDF: {url}", "tr": "\n📄 Menü (PDF): {url}",
+                 "en": "\n📄 Menu as PDF: {url}"},
     "more_description": {"de": "Seite {page}", "tr": "Sayfa {page}", "en": "Page {page}"},
 }
 
@@ -67,11 +90,11 @@ def _cut(value: str, limit: int) -> str:
     return value if len(value) <= limit else value[: limit - 1] + "…"
 
 
-def _paginate(rows: list, page: int, more_id: str, lang: str) -> list:
-    """At most MAX_ROWS rows; a longer list shows 9 rows plus a "more" row per page."""
-    if len(rows) <= MAX_ROWS:
+def _paginate(rows: list, page: int, more_id: str, lang: str, max_rows: int = MAX_ROWS) -> list:
+    """At most max_rows rows; a longer list shows max_rows-1 rows plus a "more" row per page."""
+    if len(rows) <= max_rows:
         return rows
-    per_page = MAX_ROWS - 1
+    per_page = max_rows - 1
     start = (page - 1) * per_page
     chunk = rows[start:start + per_page]
     if start + per_page < len(rows):
@@ -84,7 +107,15 @@ def _spec(body: str, button: str, rows: list) -> dict:
     return {"body": _cut(body, BODY_MAX), "button": _cut(button, BUTTON_MAX), "items": rows}
 
 
-def category_list(menu: dict, lang: str, page: int = 1) -> dict:
+def category_list(menu: dict, lang: str, page: int = 1, body: str = None,
+                  checkout: bool = False) -> dict:
+    """
+    Categories as a list message. `body` replaces the default text (a greeting
+    or the cart is put there, so no extra message is needed). With
+    `checkout`, a first section holds the "complete order" row: the answer to
+    a product tap is then one message with the cart, the way to check out and
+    the way to add more.
+    """
     rows = []
     for cat in order_flow.menu_categories(menu):
         items = [i for i in menu["items"] if i.get("category") == cat]
@@ -95,8 +126,79 @@ def category_list(menu: dict, lang: str, page: int = 1) -> dict:
             "description": _cut(_t("category_description", lang, count=len(items),
                                    price=order_flow.money(menu, cheapest, lang)), DESCRIPTION_MAX),
         })
-    rows = _paginate(rows, page, "cats", lang)
-    return _spec(_t("categories_body", lang), _t("categories_button", lang), rows)
+    body = body if body is not None else _t("categories_body", lang)
+    if not checkout:
+        return _spec(body, _t("categories_button", lang), _paginate(rows, page, "cats", lang))
+    rows = _paginate(rows, page, "cats", lang, MAX_ROWS - 1)
+    return {"body": _cut_body(body), "button": _cut(_t("cart_button", lang), BUTTON_MAX), "sections": [
+        {"title": _t("order_section", lang), "rows": [{
+            "id": CHECKOUT_ID, "title": _t("checkout_title", lang),
+            "description": _t("checkout_description", lang)}]},
+        {"title": _t("menu_section", lang),
+         "rows": [{"id": r["id"], "title": r["item"], "description": r.get("description", "")}
+                  for r in rows]},
+    ]}
+
+
+def _cut_body(body: str) -> str:
+    body = str(body or "").strip()
+    return body if len(body) <= BODY_MAX else body[: BODY_MAX - 1] + "…"
+
+
+def pdf_line(url: str, lang: str) -> str:
+    return _t("pdf_link", lang, url=url) if url else ""
+
+
+def variant_choice(menu: dict, item_id: int, body: str, lang: str) -> dict:
+    """
+    The variant question with its options as taps: reply buttons for up to 3
+    variants, a list for more. Returns {"body", "buttons"} or {"list"}.
+    """
+    item = next(i for i in menu["items"] if int(i["id"]) == int(item_id))
+    variants = item.get("variants") or []
+    if not variants or len(variants) > MAX_ROWS:
+        return {"body": body}  # too many to tap: the question is answered by typing
+    limit = BUTTON_MAX if len(variants) <= MAX_BUTTONS else TITLE_MAX
+    titles = [_cut(v, limit) for v in variants]
+    if len(set(titles)) < len(titles):
+        # Cut titles collide ("... groß" / "... klein"): WhatsApp rejects
+        # duplicate titles, so number them; the body lists the full names.
+        titles = [_cut(f"{n + 1}. {v}", limit) for n, v in enumerate(variants)]
+    options = [{"id": f"{VARIANT_PREFIX}{item['id']}:{n}", "title": t} for n, t in enumerate(titles)]
+    if len(options) <= MAX_BUTTONS:
+        return {"body": body, "buttons": options}
+    rows = [{"id": o["id"], "item": o["title"]} for o in options]
+    return {"list": _spec(body, _t("variant_button", lang), rows)}
+
+
+def confirm_buttons(lang: str, token: str, offer_drink: bool) -> list:
+    """Buttons under the summary. The confirm id carries the summary's token."""
+    buttons = [{"id": f"{CONFIRM_PREFIX}{token}", "title": _t("confirm_title", lang)}]
+    if offer_drink:
+        buttons.append({"id": DRINKS_ID, "title": _t("drink_title", lang)})
+    buttons.append({"id": CHANGE_ID, "title": _t("change_title", lang)})
+    return buttons
+
+
+def owner_buttons(order_no: int, lang: str) -> list:
+    """Accept with an ETA, or reject, for one order (the order number is in every id)."""
+    return [{"id": f"{OWNER_ACCEPT_PREFIX}{order_no}:{eta}", "title": _t("owner_accept", lang, eta=eta)}
+            for eta in OWNER_ETAS] + \
+        [{"id": f"{OWNER_REJECT_PREFIX}{order_no}", "title": _t("owner_reject", lang)}]
+
+
+def parse_owner_tap(reply_id: str):
+    """('accept', order_no, eta) / ('reject', order_no, None) for an owner button id, else None."""
+    reply_id = reply_id or ""
+    try:
+        if reply_id.startswith(OWNER_ACCEPT_PREFIX):
+            order_no, eta = reply_id[len(OWNER_ACCEPT_PREFIX):].split(":")
+            return "accept", int(order_no), int(eta)
+        if reply_id.startswith(OWNER_REJECT_PREFIX):
+            return "reject", int(reply_id[len(OWNER_REJECT_PREFIX):]), None
+    except ValueError:
+        return None
+    return None
 
 
 def item_list(menu: dict, category: str, lang: str, page: int = 1) -> Optional[dict]:
@@ -133,8 +235,10 @@ def category_text(menu: dict, category: str, lang: str) -> str:
 
 def parse_selection(menu: dict, list_id: str = "", body: str = "") -> Optional[dict]:
     """
-    Turn a tapped row into {"kind": "category", "category", "page"},
-    {"kind": "item", "id"} or {"kind": "categories", "page"}; None if not a tap.
+    Turn a tapped row or button into {"kind": "category", "category", "page"},
+    {"kind": "item", "id"}, {"kind": "categories", "page"}, {"kind": "checkout"},
+    {"kind": "variant", "variant"}, {"kind": "confirm", "token"} or
+    {"kind": "change"}; None if not a tap.
 
     The Cloud API sends the tapped row's id. Without an id, a typed message
     that is exactly a row title is accepted as well.
@@ -156,6 +260,26 @@ def parse_selection(menu: dict, list_id: str = "", body: str = "") -> Optional[d
 
 
 def _parse_id(menu: dict, list_id: str) -> Optional[dict]:
+    if list_id == CHECKOUT_ID:
+        return {"kind": "checkout"}
+    if list_id == CHANGE_ID:
+        return {"kind": "change"}
+    if list_id == DRINKS_ID:
+        if order_flow.DRINK_CATEGORY in order_flow.menu_categories(menu):
+            return {"kind": "category", "category": order_flow.DRINK_CATEGORY, "page": 1}
+        return None
+    if list_id.startswith(CONFIRM_PREFIX):
+        return {"kind": "confirm", "token": list_id[len(CONFIRM_PREFIX):]}
+    if list_id.startswith(VARIANT_PREFIX):
+        try:
+            item_id, index = (int(x) for x in list_id[len(VARIANT_PREFIX):].split(":"))
+        except ValueError:
+            return None
+        item = next((i for i in menu["items"] if int(i["id"]) == item_id), None)
+        variants = (item or {}).get("variants") or []
+        if 0 <= index < len(variants):
+            return {"kind": "variant", "id": item_id, "variant": variants[index]}
+        return None
     if list_id.startswith(ITEM_PREFIX):
         try:
             item_id = int(list_id[len(ITEM_PREFIX):])

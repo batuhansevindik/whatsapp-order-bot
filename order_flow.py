@@ -11,10 +11,13 @@ Stages (the question the bot is currently waiting on):
     CART     -> collecting products; leaves when the customer says "that's all"
     VARIANT  -> a product with variants needs a choice (e.g. Döner: beef/chicken)
     ADDRESS  -> delivery address missing
-    DRINK    -> one-time drink upsell (only if no drink in cart)
-    NOTE     -> one-time "any note?" question
-    CONFIRM  -> full summary shown, waiting for yes/no
+    CONFIRM  -> full summary shown, waiting for yes/no. The customer can also
+                add a kitchen note or a drink here; the summary is shown again.
     DONE     -> order confirmed; caller saves it and resets the session
+
+Every bot message costs money (Meta charges service messages beyond 1,000 per
+number and month), so the drink offer and the note question are part of the
+summary instead of two questions of their own.
 
 This module has no Flask/Twilio/storage dependency: a session is a plain
 dataclass that serialises to/from a dict, so it can live in memory or SQLite.
@@ -22,7 +25,7 @@ dataclass that serialises to/from a dict, so it can live in memory or SQLite.
 
 from __future__ import annotations
 
-from dataclasses import dataclass, field, asdict
+from dataclasses import dataclass, field, fields, asdict
 from datetime import datetime
 from typing import Optional
 
@@ -35,10 +38,16 @@ import campaigns
 CART = "CART"
 VARIANT = "VARIANT"
 ADDRESS = "ADDRESS"
-DRINK = "DRINK"
-NOTE = "NOTE"
 CONFIRM = "CONFIRM"
 DONE = "DONE"
+# Stages of the older flow that may still be stored in a conversation.
+LEGACY_STAGES = ("DRINK", "NOTE")
+# summary_at of a session whose summary the customer has not seen yet: a typed
+# "yes" is then answered with the summary instead of saving the order.
+UNSEEN = 2 ** 62
+# Longest summary text; optional hints are left out to stay below it, so the
+# lines and the total are never cut (WhatsApp cuts button bodies at 1024).
+SUMMARY_MAX = 900
 
 MAX_QTY_PER_LINE = 20
 DRINK_CATEGORY = "icecek"
@@ -64,8 +73,6 @@ class Session:
     address: str = ""
     note: str = ""
     checkout_requested: bool = False
-    drink_offered: bool = False
-    note_answered: bool = False
     cancel_hint_shown: bool = False
     lang: str = DEFAULT_LANG
     # Total shown in the last summary. If campaigns change it before "yes"
@@ -75,6 +82,10 @@ class Session:
     # imports a new menu mid-conversation, stale lines are dropped and a pending
     # summary is shown again before anything can be confirmed.
     menu_version: Optional[int] = None
+    # Token of the summary last sent and when it was sent (unix seconds). A
+    # typed "yes" written before that moment was meant for an older summary.
+    shown_token: str = ""
+    summary_at: Optional[int] = None
 
     def to_dict(self) -> dict:
         return asdict(self)
@@ -83,8 +94,17 @@ class Session:
     def from_dict(cls, data: Optional[dict]) -> "Session":
         if not data:
             return cls()
-        data = dict(data)
+        known = {f.name for f in fields(cls)}
+        data = {k: v for k, v in dict(data).items() if k in known}
         data["cart"] = [CartLine(**line) for line in data.get("cart", [])]
+        if data.get("stage") in LEGACY_STAGES:
+            # The old flow asked for a drink or a note after the address
+            # (address and checkout were done). The next message is handled
+            # at the summary: a note or a drink is taken there, and a bare
+            # "yes" first shows the summary the customer has not seen.
+            data["stage"] = CONFIRM
+            data["checkout_requested"] = True
+            data["summary_at"] = UNSEEN
         return cls(**data)
 
 
@@ -136,7 +156,8 @@ EXTRACTION_TOOL = {
             },
             "note": {
                 "type": ["string", "null"],
-                "description": "Only when the bot asked for a note: the customer's note verbatim; else null.",
+                "description": "A note for the kitchen (e.g. 'no onions', 'extra spicy') when the "
+                               "pending question is the order summary: the note verbatim; else null.",
             },
             "answer": {
                 "type": "string",
@@ -163,9 +184,8 @@ PENDING_QUESTION = {
     CART: "What would you like to order? (or: anything else?)",
     VARIANT: "Which variant would you like for the item listed below?",
     ADDRESS: "What is your delivery address?",
-    DRINK: "Would you like a drink with that? (yes/no, or names a drink)",
-    NOTE: "Any note for the kitchen, e.g. no onions? (no = no note)",
-    CONFIRM: "Here is your order summary. Confirm? (yes/no)",
+    CONFIRM: "Here is your order summary. Confirm? (yes/no). The customer may instead add a "
+             "note for the kitchen (e.g. no onions), add a drink or other items, or change the address.",
 }
 
 
@@ -254,9 +274,15 @@ TEXTS = {
         "en": "What would you like to order? Type 'menu' to see the menu.",
     },
     "cart_ack": {
-        "de": "Ihr Warenkorb:\n{cart}\n\nNoch etwas? Wenn das alles ist, schreiben Sie 'das ist alles'.",
-        "tr": "Sepetiniz:\n{cart}\n\nBaşka bir şey ister misiniz? Bu kadarsa 'bu kadar' yazın.",
-        "en": "Your cart:\n{cart}\n\nAnything else? If that's all, type 'that's all'.",
+        "de": "Ihr Warenkorb:\n{cart}\n\nNoch etwas? Wählen Sie unten weiter oder tippen Sie auf ✅ Bestellung abschließen.",
+        "tr": "Sepetiniz:\n{cart}\n\nBaşka bir şey ister misiniz? Aşağıdan seçin ya da ✅ Siparişi tamamla'ya dokunun.",
+        "en": "Your cart:\n{cart}\n\nAnything else? Pick below or tap ✅ Complete order.",
+    },
+    # Added to the cart text when the list (with its checkout row) could not be sent.
+    "checkout_typed": {
+        "de": "\nZum Abschließen schreiben Sie: das ist alles",
+        "tr": "\nSiparişi tamamlamak için yazın: bu kadar",
+        "en": "\nTo complete the order, write: that's all",
     },
     "ask_variant": {
         "de": "Welche Variante möchten Sie für {item}? {options}",
@@ -273,20 +299,25 @@ TEXTS = {
         "tr": "Teslimat adresinizi öğrenebilir miyim?",
         "en": "Could you please tell me your delivery address?",
     },
-    "ask_drink": {
-        "de": "Möchten Sie ein Getränk dazu? {options}",
-        "tr": "Yanında içecek ister misiniz? {options}",
-        "en": "Would you like a drink with that? {options}",
-    },
-    "ask_note": {
-        "de": "Möchten Sie eine Anmerkung hinzufügen? (z.B. ohne Zwiebeln) Sonst schreiben Sie 'nein'.",
-        "tr": "Eklemek istediğiniz bir not var mı? (örn. soğansız) Yoksa 'hayır' yazın.",
-        "en": "Would you like to add a note? (e.g. no onions) Otherwise type 'no'.",
-    },
     "summary": {
         "de": "Ihre Bestellung:\n{cart}\nAdresse: {address}{note}\nGesamt: {total}\n\nBestätigen Sie die Bestellung? (ja/nein)",
         "tr": "Siparişiniz:\n{cart}\nAdres: {address}{note}\nToplam: {total}\n\nSiparişi onaylıyor musunuz? (evet/hayır)",
         "en": "Your order:\n{cart}\nAddress: {address}{note}\nTotal: {total}\n\nDo you confirm the order? (yes/no)",
+    },
+    "note_hint": {
+        "de": "\n✍️ Anmerkung für die Küche (z.B. ohne Zwiebeln)? Einfach schreiben.",
+        "tr": "\n✍️ Mutfağa not (örn. soğansız)? Yazmanız yeterli.",
+        "en": "\n✍️ A note for the kitchen (e.g. no onions)? Just type it.",
+    },
+    "drink_hint": {
+        "de": "\n🥤 Ein Getränk dazu? {options}",
+        "tr": "\n🥤 Yanına içecek? {options}",
+        "en": "\n🥤 A drink with that? {options}",
+    },
+    "stale_confirm": {
+        "de": "Ihre Bestellung hat sich seitdem geändert. Bitte bestätigen Sie die aktuelle Fassung:\n\n",
+        "tr": "Siparişiniz o zamandan beri değişti. Lütfen güncel halini onaylayın:\n\n",
+        "en": "Your order has changed since then. Please confirm the current version:\n\n",
     },
     "subtotal_label": {"de": "Zwischensumme", "tr": "Ara toplam", "en": "Subtotal"},
     "prices_changed": {
@@ -443,6 +474,33 @@ def first_line_missing_variant(menu: dict, session: Session) -> Optional[CartLin
     return None
 
 
+def offers_drink(menu: dict, session: Session) -> bool:
+    """The summary offers a drink when the menu has drinks and the cart has none."""
+    return not has_drink(menu, session) and any(
+        i.get("category") == DRINK_CATEGORY for i in menu["items"])
+
+
+def summary_token(menu: dict, session: Session, now: Optional[datetime] = None) -> str:
+    """
+    Short fingerprint of what a summary shows (lines, address, note, total).
+    The confirm button carries it, so tapping the button of an older summary
+    never confirms a cart the customer has not seen.
+    """
+    import hashlib
+    priced = price_cart(menu, session, now)
+    shown = repr(([(l.id, l.qty, l.variant) for l in session.cart], session.address,
+                  session.note, round(priced["total"], 2)))
+    return hashlib.sha256(shown.encode()).hexdigest()[:10]
+
+
+def stale_confirm(menu: dict, session: Session, now: Optional[datetime] = None) -> str:
+    """A confirm tap from an older summary: show the current one instead of saving."""
+    if now is None:
+        now = campaigns.restaurant_now(menu)
+    session.stage = _next_stage(menu, session)
+    return text("stale_confirm", session.lang) + _prompt_for(menu, session, now)
+
+
 def has_drink(menu: dict, session: Session) -> bool:
     index = _menu_index(menu)
     return any(index[line.id].get("category") == DRINK_CATEGORY for line in session.cart)
@@ -558,10 +616,6 @@ def _next_stage(menu: dict, session: Session) -> str:
         return CART
     if not session.address:
         return ADDRESS
-    if not session.drink_offered and not has_drink(menu, session):
-        return DRINK
-    if not session.note_answered:
-        return NOTE
     return CONFIRM
 
 
@@ -591,23 +645,28 @@ def _prompt_for(menu: dict, session: Session, now: Optional[datetime] = None) ->
     if stage == ADDRESS:
         return text("ask_address", lang)
 
-    if stage == DRINK:
-        drinks = [i for i in menu["items"] if i.get("category") == DRINK_CATEGORY]
-        options = ", ".join(f"{d['name']} ({money(menu, d['price'], lang)})" for d in drinks)
-        reply = text("ask_drink", lang, options=options)
-        hint = campaigns.free_item_hint(menu, session.cart, now)
-        if hint:
-            reply += text("free_item_hint", lang, name=campaigns.rule_name(hint, lang))
-        return reply
-
-    if stage == NOTE:
-        return text("ask_note", lang)
-
     if stage == CONFIRM:
         note = text("note_label", lang) + session.note if session.note else ""
         session.quoted_total = price_cart(menu, session, now)["total"]
-        return text("summary", lang, cart=format_cart(menu, session, now), address=session.address,
-                    note=note, total=format_total(menu, session, now)) + text("cancel_hint", lang)
+        reply = text("summary", lang, cart=format_cart(menu, session, now), address=session.address,
+                     note=note, total=format_total(menu, session, now))
+        drink_hint = note_hint = ""
+        if offers_drink(menu, session):
+            drinks = [i for i in menu["items"] if i.get("category") == DRINK_CATEGORY]
+            drink_hint = text("drink_hint", lang, options=", ".join(
+                f"{d['name']} {money(menu, d['price'], lang)}" for d in drinks))
+            hint = campaigns.free_item_hint(menu, session.cart, now)
+            if hint:
+                drink_hint += text("free_item_hint", lang, name=campaigns.rule_name(hint, lang))
+        if not session.note:
+            note_hint = text("note_hint", lang)
+        cancel = text("cancel_hint", lang)
+        # Hints are left out (drink first, then note) rather than letting
+        # WhatsApp cut the summary's lines or total.
+        for extra in (drink_hint + note_hint, note_hint, ""):
+            if len(reply + extra + cancel) <= SUMMARY_MAX:
+                return reply + extra + cancel
+        return reply + cancel
 
     raise ValueError(f"No prompt for stage {stage}")
 
@@ -662,20 +721,17 @@ def advance(menu: dict, session: Session, extraction: dict, now: Optional[dateti
     if extraction.get("address"):
         session.address = extraction["address"].strip()
 
-    if stage == DRINK:
-        # Either they said no, or they added a drink; either way, never ask again.
-        if answer == "no" or cart_changed:
-            session.drink_offered = True
+    if stage == CONFIRM and extraction.get("note"):
+        # A note typed at the summary; the summary is shown again with it.
+        session.note = extraction["note"].strip()[:300]
 
-    if stage == NOTE:
-        if extraction.get("note"):
-            session.note = extraction["note"].strip()
-            session.note_answered = True
-        elif answer == "no":
-            session.note = ""
-            session.note_answered = True
-
-    if stage == CONFIRM and not cart_changed and not extraction.get("address"):
+    if stage == CONFIRM and not cart_changed and not extraction.get("address") \
+            and not extraction.get("note"):
+        if session.summary_at == UNSEEN and answer in ("yes", "no"):
+            # A session of the old flow: "ja"/"nein" answered its drink or
+            # note question, not a summary. Show the summary first.
+            session.summary_at = None
+            return _prompt_for(menu, session, now)
         if answer == "yes":
             if _next_stage(menu, session) == CONFIRM:  # re-check everything
                 total = price_cart(menu, session, now)["total"]
@@ -692,10 +748,10 @@ def advance(menu: dict, session: Session, extraction: dict, now: Optional[dateti
             return text("confirm_yes_no", session.lang)
 
     # After a "no" at CONFIRM, the customer may name a new address/note directly.
-    if stage == CART and extraction.get("note") and session.note_answered:
-        session.note = extraction["note"].strip()
+    if stage == CART and extraction.get("note") and session.address:
+        session.note = extraction["note"].strip()[:300]
     if stage == CART and not cart_changed and (extraction.get("address") or extraction.get("note")) \
-            and session.note_answered and session.address:
+            and session.address:
         session.checkout_requested = True
 
     session.stage = _next_stage(menu, session)

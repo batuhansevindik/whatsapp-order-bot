@@ -34,13 +34,11 @@ def test_happy_path_full_order():
     assert s.stage == f.ADDRESS
 
     r = run(s, ex(address="Musterstr. 1, Bochum"))
-    assert s.stage == f.DRINK and "Ayran" in r
+    # Straight to the summary: drink offer and note hint are part of it.
+    assert s.stage == f.CONFIRM and "Ayran" in r and "soğansız" in r
 
-    run(s, ex(answer="no"))
-    assert s.stage == f.NOTE and s.drink_offered
-
-    run(s, ex(note="soğansız"))
-    assert s.stage == f.CONFIRM
+    r = run(s, ex(note="soğansız"))
+    assert s.stage == f.CONFIRM and "Not: soğansız" in r and "Mutfağa not" not in r
 
     r = run(s, ex(answer="yes"))
     assert s.stage == f.DONE
@@ -48,19 +46,73 @@ def test_happy_path_full_order():
     assert order["total"] == 12.5 and order["customer_note"] == "soğansız"
 
 
-def test_drink_question_skipped_when_cart_has_drink():
+def test_no_drink_offer_when_cart_has_drink():
     s = f.Session()
-    run(s, ex(add_items=[{"id": 2, "quantity": 1}, {"id": 6, "quantity": 1}], wants_checkout=True),
-        ex(address="X 1"))
-    assert s.stage == f.NOTE
+    r = run(s, ex(add_items=[{"id": 2, "quantity": 1}, {"id": 6, "quantity": 1}], wants_checkout=True),
+            ex(address="X 1"))
+    assert s.stage == f.CONFIRM and "🥤" not in r and not f.offers_drink(MENU, s)
 
 
-def test_drink_added_at_upsell_counts_as_answer():
+def test_drink_added_at_summary_shows_summary_again_without_confirming():
     s = f.Session()
     run(s, ex(add_items=[{"id": 2, "quantity": 1}], wants_checkout=True), ex(address="X 1"))
-    run(s, ex(add_items=[{"id": 9, "quantity": 2}], answer="yes"))
-    assert s.stage == f.NOTE
+    r = run(s, ex(add_items=[{"id": 9, "quantity": 2}], answer="yes"))
+    assert s.stage == f.CONFIRM and "2x Kola" in r and "Siparişiniz" in r
     assert f.cart_total(MENU, s) == 12.5 + 6.0
+
+
+def test_note_needs_no_extra_question_and_can_be_changed():
+    s = f.Session()
+    run(s, ex(add_items=[{"id": 2, "quantity": 1}], wants_checkout=True), ex(address="X 1"))
+    run(s, ex(note="acılı"))
+    r = run(s, ex(note="soğansız"))
+    assert s.note == "soğansız" and "Not: soğansız" in r and s.stage == f.CONFIRM
+
+
+def test_stored_session_of_old_flow_continues_to_summary():
+    old = {"stage": "NOTE", "cart": [{"id": 2, "qty": 1, "variant": None}], "address": "X 1",
+           "drink_offered": True, "note_answered": False, "lang": "de"}
+    s = f.Session.from_dict(old)
+    r = f.advance(MENU, s, ex(answer="no", language="de"))
+    assert s.stage == f.CONFIRM and "Ihre Bestellung" in r
+
+
+def test_old_flow_yes_shows_summary_before_saving():
+    # "ja" to the old drink question must not confirm an order never summarised.
+    old = {"stage": "DRINK", "cart": [{"id": 2, "qty": 1, "variant": None}], "address": "X 1",
+           "lang": "de"}
+    s = f.Session.from_dict(old)
+    r = f.advance(MENU, s, ex(answer="yes", language="de"))
+    assert s.stage == f.CONFIRM and "Ihre Bestellung" in r
+    f.advance(MENU, s, ex(answer="yes", language="de"))
+    assert s.stage == f.DONE
+
+
+def test_old_flow_note_is_kept():
+    old = {"stage": "NOTE", "cart": [{"id": 2, "qty": 1, "variant": None}], "address": "X 1",
+           "lang": "de"}
+    s = f.Session.from_dict(old)
+    r = f.advance(MENU, s, ex(note="ohne Zwiebeln", language="de"))
+    assert s.note == "ohne Zwiebeln" and "ohne Zwiebeln" in r and s.stage == f.CONFIRM
+
+
+def test_long_summary_keeps_total_and_drops_hints():
+    s = f.Session(stage=f.CONFIRM, checkout_requested=True, address="Straße " * 40, lang="de",
+                  cart=[f.CartLine(id=i["id"], qty=2, variant=(i.get("variants") or [None])[0])
+                        for i in MENU["items"] if i.get("category") != f.DRINK_CATEGORY][:12])
+    r = f.advance(MENU, s, ex(note="x" * 300, language="de"))
+    assert "Gesamt:" in r and len(r) <= 1024
+
+
+def test_summary_token_changes_with_what_the_summary_shows():
+    s = f.Session()
+    run(s, ex(add_items=[{"id": 2, "quantity": 1}], wants_checkout=True), ex(address="X 1"))
+    token = f.summary_token(MENU, s)
+    assert token == f.summary_token(MENU, s)
+    run(s, ex(add_items=[{"id": 6, "quantity": 1}]))
+    assert f.summary_token(MENU, s) != token
+    r = f.stale_confirm(MENU, s)
+    assert s.stage == f.CONFIRM and "güncel" in r
 
 
 def test_variant_is_asked_and_validated_against_menu():
@@ -101,28 +153,26 @@ def test_unknown_item_and_quantity_limit():
 def test_confirm_no_goes_back_and_reconfirms():
     s = f.Session()
     run(s, ex(add_items=[{"id": 2, "quantity": 1}], wants_checkout=True), ex(address="A 1"),
-        ex(answer="no"), ex(answer="no"))
+    )
     assert s.stage == f.CONFIRM
     run(s, ex(answer="no"))
     assert s.stage == f.CART
     run(s, ex(add_items=[{"id": 5, "quantity": 1}], wants_checkout=True))
-    assert s.stage == f.CONFIRM  # address, drink, note already answered
+    assert s.stage == f.CONFIRM  # the address is already known
     run(s, ex(answer="yes"))
     assert s.stage == f.DONE and f.cart_total(MENU, s) == 19.0
 
 
 def test_confirm_requires_explicit_yes():
     s = f.Session()
-    run(s, ex(add_items=[{"id": 2, "quantity": 1}], wants_checkout=True), ex(address="A 1"),
-        ex(answer="no"), ex(answer="no"))
+    run(s, ex(add_items=[{"id": 2, "quantity": 1}], wants_checkout=True), ex(address="A 1"))
     r = run(s, ex())
     assert s.stage == f.CONFIRM and "evet" in r
 
 
 def test_address_change_at_confirm_reshows_summary():
     s = f.Session()
-    run(s, ex(add_items=[{"id": 2, "quantity": 1}], wants_checkout=True), ex(address="A 1"),
-        ex(answer="no"), ex(answer="no"))
+    run(s, ex(add_items=[{"id": 2, "quantity": 1}], wants_checkout=True), ex(address="A 1"))
     r = run(s, ex(address="B 2"))
     assert s.stage == f.CONFIRM and "B 2" in r
 
@@ -184,7 +234,7 @@ def test_extract_forces_tool_use_and_sends_pending_question():
 def test_cached_prefix_is_the_same_for_every_stage():
     """Only the menu block carries cache_control, and it never contains per-message data."""
     blocks = {stage: f.extraction_system(MENU, f.Session(stage=stage, cart=[f.CartLine(7, 1)]))
-              for stage in (f.CART, f.VARIANT, f.ADDRESS, f.DRINK, f.NOTE, f.CONFIRM)}
+              for stage in (f.CART, f.VARIANT, f.ADDRESS, f.CONFIRM)}
     cached = {b[0]["text"] for b in blocks.values()}
     assert len(cached) == 1
     for system in blocks.values():

@@ -23,14 +23,14 @@ A full order placed in German — the bot auto-detects the language and replies 
   the bot detects whichever language the customer is writing in and replies
   in that language, including mid-conversation language switches. No
   language-selection prompt is ever shown to the customer.
-- Asks clarifying questions when needed: delivery address, product variant
-  (e.g. beef vs. chicken for Döner/Dürüm), and an optional customer note
-  ("no onions", "extra spicy") that is forwarded to the restaurant as-is.
-- Suggests a drink once per order if none was included (lightweight upsell).
+- Asks only what it needs: product variant (buttons, e.g. beef vs. chicken),
+  delivery address. The summary offers a drink (if none is in the cart) and
+  takes an optional kitchen note ("no onions") typed right there, so neither
+  costs an extra message.
 - Shows the menu as tappable WhatsApp list messages: categories first, then the
   products of a category with their price. A tapped product goes straight into
   the cart; typing the order in free text keeps working.
-- Sends the restaurant's menu PDF with the first message of every new
+- Links the restaurant's menu PDF in the first message of every new
   conversation (and again when the customer asks for the menu).
 - Campaigns such as "2 Döner + Ayran for 15 €", "free drink from 25 €" or
   "Monday 10 % off", calculated in code and shown as separate lines in the summary.
@@ -78,17 +78,30 @@ Meta Cloud API  ──────►  Flask  (/webhook)
 The order steps live in code (`order_flow.py`), not in the prompt:
 
 ```
-CART → VARIANT → ADDRESS → DRINK → NOTE → CONFIRM → DONE
+CART → VARIANT → ADDRESS → CONFIRM → DONE
 ```
 
-| Stage | Bot asks | Leaves when |
+| Stage | Bot sends (one message) | Leaves when |
 |---|---|---|
-| CART | "What would you like? … say 'that's all'" | customer signals checkout and the minimum order is met |
-| VARIANT | e.g. "Rindfleisch / Hähnchenfleisch?" | a variant that exists in the menu is chosen |
-| ADDRESS | delivery address | an address is given |
-| DRINK | one-time drink offer (skipped if a drink is in the cart) | "no" or a drink is added |
-| NOTE | one-time "any note?" | a note or "no" |
-| CONFIRM | full summary: items, address, note, total | "yes" → order saved; "no" → back to CART |
+| CART | cart + list: "✅ Complete order" row and the categories | customer taps checkout / says "that's all" and the minimum order is met |
+| VARIANT | question with a button per variant (list if more than 3) | a variant that exists in the menu is chosen |
+| ADDRESS | delivery address question | an address is given |
+| CONFIRM | summary (items, address, note, total, drink offer, note hint) with buttons [✅ Confirm] [🥤 Add a drink] [✏️ Change] | confirm → order saved; change → back to CART; a typed note, a drink or a new address shows the summary again |
+
+**Why so few messages:** Meta gives each number 1,000 free service messages
+per month and charges every further one (about $0.055 in Germany, since
+2026-10-01; Meta's pricing docs for the rates, summarised e.g. at
+https://help.zoho.com/portal/en/community/topic/whatsapp-business-platform-pricing-changes-%e2%80%93-effective-october-1-2026,
+checked 2026-12-08; check again before quoting prices). A tap-only order takes
+6 messages to the customer (greeting + categories, products, cart, address
+question, summary, thank you) plus the owner notification and the ETA, against
+about 12 before. An owner's tap gets no extra reply. Taps never call Claude.
+
+A summary is never confirmed unseen: the confirm button carries a fingerprint
+of its summary, and a typed "ja" written before the current summary was sent
+(e.g. "noch 3 Döner" and "ja" back to back) shows the summary again instead of
+saving. A summary too long for buttons (over 1,024 characters) drops the drink
+and note hints, and if still too long goes out as plain text.
 
 Claude only fills a fixed schema per message (items added/removed, variant,
 address, note, yes/no, checkout, menu, off-topic, language). It receives the
@@ -205,14 +218,15 @@ without calling Claude; the usual flow (variant, address, …) continues.
 - Customers can always type instead ("2 Döner, 1 Ayran"). Typing the exact
   title of a category or product (e.g. "Getränke", "Ayran") counts as a tap.
 
-## Menu PDF in the first message
+## Menu PDF link in the first message
 
-The first reply of every new conversation carries the menu as a PDF. A
-conversation is new on first contact, after a finished or cancelled order, and
-after 2 hours of silence. When the customer asks for the menu later, the PDF is
-sent again together with the category list.
+The first reply of every new conversation links the menu PDF inside the same
+message (greeting + link + categories or the cart), instead of sending the
+file as an extra message. A conversation is new on first contact, after a
+finished or cancelled order, and after 2 hours of silence. When the customer
+asks for the menu later, the link comes again with the category list.
 
-Meta downloads the file itself, so it needs a **public https URL**. Two ways:
+The link must be a **public https URL**. Two ways:
 
 1. **Served by the bot (simplest):** put the file at `static/menus/<slug>.pdf`
    (e.g. `static/menus/lezzet-bochum.pdf`). Flask serves it, and the bot builds
@@ -286,6 +300,15 @@ order number, items, address, note, total and the customer's number, in the
 owner's language (`owner_lang`: `en`, `de` or `tr`). Order numbers count per
 restaurant.
 
+- If the owner wrote to the number in the last 24 hours, the notification is
+  a free-form message with buttons **[✅ 30 min] [✅ 45 min] [❌ Reject]**:
+  one tap decides, and it is a service message (cheaper than a template).
+- Otherwise the approved template is sent (see below).
+- The owner always gets a WhatsApp message per order, so the restaurant needs
+  no tablet or printer. `owner_notify` is reserved for a later web panel
+  (`panel`); `admin.py` refuses `panel` until that panel exists, because
+  orders would otherwise go unseen.
+
 The owner answers from WhatsApp:
 
 | Owner writes | Effect |
@@ -297,7 +320,7 @@ The owner answers from WhatsApp:
 | anything else | The bot replies with the command help. |
 
 The first number is always the order number, the second the minutes, so
-`kabul 30` means order #30. An order can be decided only once, so a double
+`kabul 30` means order #30. The buttons carry the order number too. An order can be decided only once, so a double
 reply never messages the customer twice. If the customer cannot be reached,
 the bot tells the owner to call them. An owner can only decide orders of the
 restaurant whose chat they write in. Messages from the owner's number to their
@@ -454,11 +477,11 @@ uses its own temporary database.
 | First message | "Hallo" | Greeting with the menu PDF, then the category list |
 | Tap ordering | tap "Getränke", then "Ayran" | Drinks list, then Ayran in the cart (no Claude call) |
 | Bundle campaign | "2 Döner Rind, 1 Ayran" | Summary shows "Döner-Menü … -2,50 €", total 15,00 € |
-| Normal order (TR) | "2 Adana Kebap ve 1 Ayran, adres: Atatürk Cad. No:5" | Variant, note and summary asked; saved only after "evet" |
+| Normal order (TR) | "2 Adana Kebap ve 1 Ayran, adres: Atatürk Cad. No:5" | Summary with buttons; saved only after ✅ / "evet" |
 | Normal order (DE) | "Ich möchte 2 Döner mit Rindfleisch" | Same flow, reply in German |
 | Variant question | "2 Döner" | Bot asks beef vs. chicken, in the customer's language |
-| Drink upsell | order without a drink, before final confirmation | Bot offers a drink once |
-| Customer note | "ohne Zwiebeln" when asked | Note forwarded to owner, doesn't affect price |
+| Drink upsell | order without a drink | Summary offers drinks and a 🥤 button |
+| Customer note | "ohne Zwiebeln" typed at the summary | Summary shown again with the note; forwarded to owner |
 | Below minimum order | single low-value item | Order rejected with a minimum-order message |
 | Outside working hours | any message outside configured hours (Berlin time) | Closed-hours message, Claude not called |
 | Owner accepts | owner phone: "kabul 12 30" | Customer: order #12 accepted, about 30 minutes |

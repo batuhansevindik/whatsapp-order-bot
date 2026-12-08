@@ -43,6 +43,8 @@ class Restaurant:
     owner_template_name: Optional[str]
     owner_template_lang: Optional[str]
     meta_access_token: Optional[str] = field(repr=False)   # None = the platform token
+    owner_notify: str                                       # whatsapp | panel
+    owner_last_inbound_at: Optional[str]                    # ISO-8601 UTC
     menu_version: int
     active: bool
     menu: dict = field(repr=False, compare=False, hash=False)
@@ -88,6 +90,8 @@ def from_row(row: dict, sender: str, phone_number_id: str) -> Optional["Restaura
         owner_template_name=row.get("owner_template_name") or None,
         owner_template_lang=row.get("owner_template_lang") or None,
         meta_access_token=row.get("meta_access_token") or None,
+        owner_notify=row.get("owner_notify") or "whatsapp",
+        owner_last_inbound_at=row.get("owner_last_inbound_at") or None,
         menu_version=version, active=bool(row["active"]),
         menu=build_menu(row, version, document),
     )

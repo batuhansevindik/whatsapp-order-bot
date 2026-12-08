@@ -175,12 +175,17 @@ def client():
 
 
 _wamids = itertools.count(1)
+_last_timestamp = 0
 
 
 def inbound(body="", sender=CUSTOMER, phone_number_id=RESTAURANT_PNID, reply_id="", wamid=None,
             timestamp=None, kind=None):
     """A Meta webhook payload with one customer message."""
-    timestamp = int(time.time()) if timestamp is None else timestamp
+    if timestamp is None:
+        # Each message a second after the one before, like a person typing;
+        # a "yes" in the same second as a summary would count as stale.
+        global _last_timestamp
+        _last_timestamp = timestamp = max(int(time.time()) + 1, _last_timestamp + 1)
     message = {"from": whatsapp_cloud.wa_id(sender), "id": wamid or f"wamid.T{next(_wamids)}",
                "timestamp": str(timestamp)}
     if reply_id:

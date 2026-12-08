@@ -132,9 +132,9 @@ def to_summary(menu, now):
     s = f.Session()
     for e in (ex(add_items=[{"id": 7, "quantity": 2, "variant": "Rindfleisch"},
                             {"id": 6, "quantity": 1}], wants_checkout=True),
-              ex(address="Hauptstr. 1")):
+              ):
         f.advance(menu, s, e, now)
-    return s, f.advance(menu, s, ex(answer="no"), now)
+    return s, f.advance(menu, s, ex(address="Hauptstr. 1"), now)
 
 
 def test_summary_shows_discount_line_and_total():
@@ -166,8 +166,8 @@ def test_changed_price_before_yes_shows_summary_again():
     assert s.stage == f.DONE
 
 
-def test_drink_question_mentions_free_drink():
+def test_summary_drink_offer_mentions_free_drink():
     s = f.Session()
     f.advance(MENU, s, ex(add_items=[{"id": 2, "quantity": 2}], wants_checkout=True), TUESDAY)
     r = f.advance(MENU, s, ex(address="Hauptstr. 1"), TUESDAY)
-    assert s.stage == f.DRINK and "Gratis-Getränk" in r
+    assert s.stage == f.CONFIRM and "Gratis-Getränk" in r
