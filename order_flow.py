@@ -31,6 +31,7 @@ from dataclasses import dataclass, field, fields, asdict
 from datetime import datetime
 from typing import Optional
 
+import allergens
 import campaigns
 
 # ---------------------------------------------------------------------------
@@ -102,6 +103,9 @@ class Session:
     # cart, or asked for and refused. Told to the customer once (sold_out_notice).
     sold_out_removed: list = field(default_factory=list)
     sold_out_refused: list = field(default_factory=list)
+    # Products whose allergens the message being handled asks about, next to
+    # something else ([] = the whole menu, None = no question).
+    allergens_asked: Optional[list] = None
 
     def to_dict(self) -> dict:
         return asdict(self)
@@ -203,6 +207,14 @@ EXTRACTION_TOOL = {
                 "type": "boolean",
                 "description": "True only if an order was already sent and the customer wants to place ANOTHER "
                                "one (e.g. 'I'd like to order again'), not change the sent one.",
+            },
+            "allergen_question": {
+                "type": ["array", "null"],
+                "items": {"type": "integer"},
+                "description": "Only if the customer ASKS about allergens or ingredients that can cause an "
+                               "allergy (e.g. 'is there milk in the Ayran?', 'what is without nuts?'): ids of the "
+                               "products asked about, or [] for the whole menu. Else null. Such a question is "
+                               "not off_topic. An allergy the customer HAS goes into 'note'.",
             },
             "off_topic": {
                 "type": "boolean",
@@ -891,6 +903,10 @@ def _prompt_for(menu: dict, session: Session, now: Optional[datetime] = None) ->
 
     if stage == CONFIRM:
         note = text("note_label", lang) + session.note if session.note else ""
+        warning = allergens.warning([index[i] for i in dict.fromkeys(line.id for line in session.cart)],
+                                    [part for part in note_parts(session.note) if is_allergy(part)], lang)
+        if warning:
+            note += "\n" + warning
         session.quoted_total = price_cart(menu, session, now)["total"]
         session.summary_at = None  # this summary goes out now; the caller stamps the time
         reply = text("summary", lang, cart=format_cart(menu, session, now), address=session.address,
@@ -914,6 +930,22 @@ def _prompt_for(menu: dict, session: Session, now: Optional[datetime] = None) ->
         return reply + cancel
 
     raise ValueError(f"No prompt for stage {stage}")
+
+
+def allergen_question(menu: dict, extraction: dict) -> Optional[list]:
+    """The known products an allergen question is about ([] = the whole menu); None if it is no question."""
+    asked = extraction.get("allergen_question")
+    if not isinstance(asked, list):
+        return None
+    index = _menu_index(menu)
+    return [i for i in dict.fromkeys(asked) if isinstance(i, int) and i in index]
+
+
+def question_only(extraction: dict) -> bool:
+    """Is there nothing to do for the order in this message?"""
+    return not any(extraction.get(k) for k in (
+        "add_items", "remove_items", "variant_choice", "note", "remove_notes", "address",
+        "wants_checkout", "wants_menu", "new_order"))
 
 
 def menu_only(extraction: dict) -> bool:

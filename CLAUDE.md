@@ -21,6 +21,7 @@ Uber Eats. Current target: an MVP that one real restaurant can use daily.
   (`CART → VARIANT → ADDRESS → CONFIRM → DONE`). No Flask/HTTP/DB imports.
 - `opening_hours.py` — when orders are taken: hours per weekday, closed days, pauses. Pure date logic; a shift
   belongs to the day it starts on.
+- `allergens.py` — allergen codes and names, the "Allergene" keyword, the list and the warning. Pure.
 - `owner_commands.py` — owner replies (`kabul 12 30`, `red 12`) and the customer's cancel command.
 - `db.py` — all SQL (SQLite): restaurants, senders, menus, conversations, orders, inbox, usage. Path: `DB_PATH`, default `data/bot.db`.
 - `menu.json` — sample menu; imported into the DB with `admin.py`, not read at runtime.
@@ -45,6 +46,8 @@ python app.py                # local server on :5000 (needs .env)
    (`menu["unavailable"]`) stays out of the prompt: the code refuses it, the cache stays valid.
 3. **Customer-facing text is fixed templates** (TR/DE/EN). The model never
    writes free text to the customer.
+   Allergens: every answer comes from the menu data. Missing data is said to be missing,
+   never "none", and no text calls a product safe.
 4. **Order-only bot.** Meta bans general-purpose AI assistants on the WhatsApp
    Business API (since 2026-01-15). Off-topic requests get a short refusal,
    never an open chat.

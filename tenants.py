@@ -17,6 +17,7 @@ from dataclasses import dataclass, field
 from typing import Optional
 from zoneinfo import ZoneInfo
 
+import allergens
 import campaigns
 import db
 import opening_hours
@@ -152,5 +153,6 @@ def validate_menu(menu: dict) -> list:
             problems.append(f"item {item_id} has no name")
         if not item.get("category"):
             problems.append(f"item {item_id} has no category")
+        problems.extend(f"item {item_id}: {p}" for p in allergens.problems(item))
     problems.extend(campaigns.validate_rules(menu))
     return problems

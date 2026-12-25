@@ -24,6 +24,7 @@ from dotenv import load_dotenv
 from flask import Flask, abort, request
 import anthropic
 
+import allergens
 import db
 import menu_lists
 import opening_hours
@@ -839,6 +840,11 @@ def amend_sent_order(restaurant: tenants.Restaurant, order: dict, extraction: di
     reply = owner_commands.customer_text("change_sent", lang, id=order_no, details=details)
     if order["status"] == db.ORDER_ACCEPTED:
         reply += owner_commands.customer_text("change_late", lang)
+    stated = [n for n in order_flow.note_list(extraction) if order_flow.is_allergy(n)]
+    if stated:  # what they ordered may contain it
+        menu_items = restaurant.menu_by_id
+        products = [menu_items.get(i["menu_item_id"]) or {"name": i["name"]} for i in order["items"]]
+        reply += "\n" + allergens.warning([p for n, p in enumerate(products) if p not in products[:n]], stated, lang)
     return reply
 
 
@@ -1034,7 +1040,7 @@ def menu_pdf_url(restaurant: tenants.Restaurant):
 
 def welcome_text(restaurant: tenants.Restaurant, lang: str) -> str:
     """Greeting of a new conversation. It is put in front of the first answer, never sent alone."""
-    return msg("welcome", lang, restaurant=restaurant.name)
+    return msg("welcome", lang, restaurant=restaurant.name) + "\n" + allergens.keyword_hint(lang)
 
 
 def categories_part(restaurant: tenants.Restaurant, lang: str, page: int = 1, greeting: str = "",
@@ -1275,6 +1281,12 @@ def handle_message(restaurant: tenants.Restaurant, sender: str, incoming: str,
     if cancel_lang:
         return [{"body": handle_cancel(restaurant, sender, cancel_lang)}]
 
+    # "Allergene" / "alerjen" / "allergens": the list, at any point and also when
+    # closed. Read-only, so the cart, the pending question and the summary stay.
+    keyword_lang = None if reply_id else allergens.parse_keyword(incoming)
+    if keyword_lang:
+        return [{"body": t} for t in menu_lists.allergen_texts(restaurant.menu, keyword_lang)]
+
     # Working-hours check — if closed, reject without calling Claude, except for
     # an order still open: "Nussallergie!" just after closing must reach the kitchen.
     if not is_within_working_hours(restaurant):
@@ -1311,7 +1323,11 @@ def handle_message(restaurant: tenants.Restaurant, sender: str, incoming: str,
         and not db.get_history(restaurant.id, sender)
     session = load_session(restaurant, sender, lang)
     order_flow.drop_sold_out(restaurant.menu, session)
+    session.allergens_asked = None
     parts = handle_order_message(restaurant, sender, session, incoming, reply_id, sent_at, is_new)
+    if session.allergens_asked is not None:
+        *before, last = menu_lists.allergen_texts(restaurant.menu, session.lang, session.allergens_asked)
+        parts = [{"body": t} for t in before] + add_notice(parts, last + "\n\n")
     return add_notice(parts, order_flow.sold_out_notice(restaurant.menu, session))
 
 
@@ -1380,6 +1396,18 @@ def handle_order_message(restaurant: tenants.Restaurant, sender: str, session: o
             logger.error("Claude extraction error (%s): %s", restaurant.slug, exc)
             return [{"body": msg("error", session.lang)}]
         extraction = order_flow.refuse_sold_out(menu, session, extraction)
+        asked = order_flow.allergen_question(menu, extraction)
+        if asked is not None:
+            # "ja, ist da Milch drin?" waits for the answer, it confirms nothing.
+            extraction = {**extraction, "answer": "none", "off_topic": False}
+            if order_flow.question_only(extraction) and not session.sold_out_refused:
+                if extraction.get("language") in SUPPORTED_LANGS:
+                    session.lang = extraction["language"]
+                remember_customer_message(restaurant, sender, incoming)
+                if not is_new:
+                    db.save_flow_state(restaurant.id, sender, session.to_dict())
+                return [{"body": t} for t in menu_lists.allergen_texts(menu, session.lang, asked)]
+            session.allergens_asked = asked
         if sent:
             started = is_another_order(session)
             lang = extraction.get("language") if extraction.get("language") in SUPPORTED_LANGS else session.lang
