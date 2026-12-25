@@ -95,6 +95,7 @@ def _paginate(rows: list, page: int, more_id: str, lang: str, max_rows: int = MA
     if len(rows) <= max_rows:
         return rows
     per_page = max_rows - 1
+    page = min(page, (len(rows) + per_page - 1) // per_page)  # an old "more" row of a longer list
     start = (page - 1) * per_page
     chunk = rows[start:start + per_page]
     if start + per_page < len(rows):
@@ -269,7 +270,7 @@ def _parse_id(menu: dict, list_id: str) -> Optional[dict]:
     if list_id == DRINKS_ID:
         if order_flow.DRINK_CATEGORY in order_flow.menu_categories(menu):
             return {"kind": "category", "category": order_flow.DRINK_CATEGORY, "page": 1}
-        return None
+        return {"kind": "categories", "page": 1}  # an old button: no drinks left
     if list_id.startswith(CONFIRM_PREFIX):
         return {"kind": "confirm", "token": list_id[len(CONFIRM_PREFIX):]}
     if list_id.startswith(VARIANT_PREFIX):

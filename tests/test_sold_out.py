@@ -12,7 +12,7 @@ import menu_lists
 import order_flow
 from conftest import CUSTOMER, MENU_FILE, RID, restaurant, send
 from opening_hours import Schedule
-from test_after_order import to_summary
+from test_after_order import place, to_summary
 from test_qa_opening_hours import confirm_id, order_count
 
 BERLIN = ZoneInfo("Europe/Berlin")
@@ -154,6 +154,50 @@ def test_waiting_for_a_variant_of_it(client, fake_claude):
     say(client, fake_claude, "2 Döner", add_items=[{"id": DONER, "quantity": 2}])
     db.set_unavailable(RID, DONER)
     assert "entfernt: Döner" in send(client, "Rindfleisch", reply_id=f"var:{DONER}:0") and cart() == []
+
+
+def test_sold_out_while_claude_reads_the_ja(client, fake_claude, monkeypatch):
+    """Marked between loading the menu and saving the order."""
+    import app
+    with_ayran(client, fake_claude)
+    interpret = app.interpret
+
+    def slow(*args):
+        db.set_unavailable(RID, AYRAN)
+        return interpret(*args)
+    monkeypatch.setattr(app, "interpret", slow)
+    reply = say(client, fake_claude, "ja", answer="yes")
+    assert "entfernt: Ayran" in reply and "Gesamt: 25,00" in reply and order_count() == 0
+    say(client, fake_claude, "ja", answer="yes")
+    assert db.get_order(RID, 1)["total"] == 25.0
+
+
+@pytest.mark.parametrize("change, column, value", [
+    ({"address": "Hauptstr. 9"}, "delivery_address", "Hauptstr. 9"),
+    ({"note": ["bei Müller klingeln"]}, "customer_note", "bei Müller klingeln")])
+def test_change_of_the_sent_order_next_to_a_refused_product(client, fake_claude, change, column, value):
+    place(client, fake_claude)
+    db.set_unavailable(RID, AYRAN)
+    reply = say(client, fake_claude, "please change it, and one more ayran", language="en",
+                add_items=[{"id": AYRAN, "quantity": 1}], **change)
+    assert reply.startswith("Sorry, not available right now: Ayran.")
+    assert value in db.get_order(RID, 1)[column]
+
+
+def test_allergy_next_to_a_refused_product_is_for_both_orders(client, fake_claude):
+    place(client, fake_claude)
+    db.set_unavailable(RID, AYRAN)
+    say(client, fake_claude, "noch ein Ayran, Nussallergie!", note=["Nussallergie"],
+        add_items=[{"id": AYRAN, "quantity": 1}])
+    assert db.get_order(RID, 1)["customer_note"] == "Nussallergie"
+    assert "Nussallergie" in send(client, "Kola", reply_id=f"item:{KOLA}")
+
+
+def test_everything_sold_out_sends_no_empty_list(client, fake_claude, graph):
+    for item in MENU_FILE["items"]:
+        db.set_unavailable(RID, item["id"])
+    assert "alles ausverkauft" in say(client, fake_claude, "Hallo", wants_menu=True)
+    assert graph.to(CUSTOMER)[-1]["type"] == "text"
 
 
 def test_back_on_sale(client, fake_claude):

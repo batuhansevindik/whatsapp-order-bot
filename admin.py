@@ -121,6 +121,8 @@ def cmd_import_menu(args) -> None:
     menu = load_menu_file(args.menu)
     version = db.save_menu(row["id"], menu)
     print(f"menu version {version} is now active for {args.slug}")
+    if db.get_unavailable(row["id"]):
+        print(f"note: some products are still marked as sold out, see: admin.py items --slug {args.slug}")
     ignored = tenants.ignored_settings(row, menu)
     if ignored:
         print(f"warning: {', '.join(ignored)} in the menu file differ from the restaurant's "

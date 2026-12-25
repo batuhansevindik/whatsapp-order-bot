@@ -1044,6 +1044,9 @@ def categories_part(restaurant: tenants.Restaurant, lang: str, page: int = 1, gr
     extra messages. With `checkout` (cart not empty) the "complete order" row
     stays on every page.
     """
+    if not order_flow.sellable_items(restaurant.menu):
+        # A list without rows is not a valid message.
+        return {"body": (greeting + "\n" if greeting else "") + order_flow.text("all_sold_out", lang)}
     body = menu_lists.TEXTS["categories_body"].get(lang, menu_lists.TEXTS["categories_body"]["de"])
     if greeting:
         body = greeting + "\n" + body
@@ -1153,10 +1156,10 @@ def mark_summary(menu: dict, session: order_flow.Session, now: datetime) -> None
     Remember when a changed summary goes out. A typed "yes" that the customer
     wrote before this moment was meant for an older summary.
     """
-    if session.stage != order_flow.CONFIRM:
-        return
+    if session.stage != order_flow.CONFIRM or session.summary_at == order_flow.UNSEEN:
+        return  # UNSEEN: this answer did not show the current summary
     token = order_flow.summary_token(menu, session, now)
-    if token != session.shown_token:
+    if token != session.shown_token or session.summary_at is None:
         session.shown_token = token
         session.summary_at = int(time.time())
 
@@ -1216,7 +1219,9 @@ def apply_to_sent_order(restaurant: tenants.Restaurant, sent: dict, session: ord
       the message is about that one. Only an allergy goes to both: the kitchen
       is cooking for the same person.
     """
-    products = [i for i in extraction.get("add_items") or [] if i.get("id") in restaurant.menu_by_id]
+    # A sold-out product starts no other order: a note next to it is about this one.
+    products = [i for i in extraction.get("add_items") or [] if i.get("id") in restaurant.menu_by_id
+                and i["id"] not in restaurant.menu["unavailable"]]
     another = bool(is_another_order(session) or extraction.get("new_order") or (products and not closed))
     if not another:
         if not any(extraction.get(k) for k in ("note", "remove_notes", "address", "remove_items")):
@@ -1374,6 +1379,7 @@ def handle_order_message(restaurant: tenants.Restaurant, sender: str, session: o
         except Exception as exc:
             logger.error("Claude extraction error (%s): %s", restaurant.slug, exc)
             return [{"body": msg("error", session.lang)}]
+        extraction = order_flow.refuse_sold_out(menu, session, extraction)
         if sent:
             started = is_another_order(session)
             lang = extraction.get("language") if extraction.get("language") in SUPPORTED_LANGS else session.lang
@@ -1382,6 +1388,12 @@ def handle_order_message(restaurant: tenants.Restaurant, sender: str, session: o
                 if extraction.get("wants_menu"):
                     answer += owner_commands.customer_text("new_order_hint", lang)
                 remember_customer_message(restaurant, sender, incoming)
+                session.lang = lang  # for the sold-out notice
+                allergies = [n for n in order_flow.note_list(extraction) if order_flow.is_allergy(n)]
+                if session.sold_out_refused and allergies:
+                    # They wanted to order more: the allergy is for that order too.
+                    order_flow.update_note(session, {"note": allergies}, incoming)
+                    db.save_flow_state(restaurant.id, sender, session.to_dict())
                 return [{"body": answer}]
             lead = [{"body": answer}] if answer else []
             if not started:  # numbers and removals were about the sent order
@@ -1396,6 +1408,16 @@ def handle_order_message(restaurant: tenants.Restaurant, sender: str, session: o
         # The state machine updates the cart and picks the next question.
         answer = order_flow.advance(menu, session, extraction, now, message=incoming)
     remember_customer_message(restaurant, sender, incoming)
+
+    if session.stage == order_flow.DONE:
+        # Interpreting the "ja" takes seconds: did something sell out meanwhile?
+        menu["unavailable"] = list(db.get_unavailable(restaurant.id))
+        session.stage = order_flow.CONFIRM
+        order_flow.drop_sold_out(menu, session)
+        if session.sold_out_removed:
+            answer = order_flow.stale_confirm(menu, session, now)
+        else:
+            session.stage = order_flow.DONE
 
     if session.stage != order_flow.DONE:
         mark_summary(menu, session, now)

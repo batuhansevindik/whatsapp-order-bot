@@ -229,7 +229,8 @@ restaurant off until someone switches it on again.
 A sold-out product disappears from the lists. Customers who type its name are
 told that it is not available; if it is already in a cart, it is taken out and
 the customer sees a new summary before ordering. "Today" ends with the current
-shift (at 02:00 with hours 17:00–02:00). Orders already sent are not changed.
+shift (at 02:00 with hours 17:00–02:00); marked after closing, it covers the
+next shift of that calendar day. The command prints the exact end. Orders already sent are not changed.
 
 The usage report is our own count (outbound messages by kind: text, list,
 document, template). Meta's billing in WhatsApp Manager stays authoritative

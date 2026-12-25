@@ -427,6 +427,11 @@ TEXTS = {
         "tr": "Şu an maalesef yok: {items}.\n",
         "en": "Sorry, not available right now: {items}.\n",
     },
+    "all_sold_out": {
+        "de": "Im Moment ist leider alles ausverkauft. Bitte versuchen Sie es später noch einmal.",
+        "tr": "Şu an maalesef tüm ürünler tükendi. Lütfen daha sonra tekrar deneyin.",
+        "en": "Sorry, everything is sold out right now. Please try again later.",
+    },
     "menu_header": {"de": "Unsere Speisekarte:", "tr": "Menümüz:", "en": "Our menu:"},
     "cancel_hint": {
         "de": "\n(Um Ihren Warenkorb zu leeren, schreiben Sie 'stornieren'.)",
@@ -643,6 +648,10 @@ def drop_sold_out(menu: dict, session: Session) -> None:
     session.sold_out_removed = sorted({line.id for line in session.cart} & gone)
     if not session.sold_out_removed:
         return
+    index = _menu_index(menu)
+    asked = next((line for line in session.cart if index.get(line.id, {}).get("variants") and not line.variant), None)
+    if session.stage == VARIANT and asked and asked.id in gone:
+        session.stage = CART  # "Rindfleisch" was the answer for this product, not for the next one
     session.cart = [line for line in session.cart if line.id not in gone]
     if session.pending_remove and session.pending_remove["id"] in gone:
         session.pending_remove = None
@@ -651,6 +660,8 @@ def drop_sold_out(menu: dict, session: Session) -> None:
     if not session.cart:
         session.stage = CART
         session.checkout_requested = False
+        # Still this order: what the customer writes next is not about one already sent.
+        session.new_order = True
 
 
 def refuse_sold_out(menu: dict, session: Session, extraction: dict) -> dict:
@@ -881,6 +892,7 @@ def _prompt_for(menu: dict, session: Session, now: Optional[datetime] = None) ->
     if stage == CONFIRM:
         note = text("note_label", lang) + session.note if session.note else ""
         session.quoted_total = price_cart(menu, session, now)["total"]
+        session.summary_at = None  # this summary goes out now; the caller stamps the time
         reply = text("summary", lang, cart=format_cart(menu, session, now), address=session.address,
                      note=note, total=format_total(menu, session, now))
         drink_hint = note_hint = ""
@@ -989,10 +1001,11 @@ def advance(menu: dict, session: Session, extraction: dict, now: Optional[dateti
 
     if stage == CONFIRM and not cart_changed and not extraction.get("address") \
             and not note_changed:
-        if session.summary_at == UNSEEN and answer in ("yes", "no"):
+        if session.summary_at == UNSEEN:
             # A session of the old flow ("ja" answered its drink or note
-            # question), or a message was refused meanwhile. Show the summary first.
-            session.summary_at = None
+            # question), a message was refused meanwhile, or a product sold
+            # out. Show the summary first, if the cart still allows one.
+            session.stage = _next_stage(menu, session)
             return _prompt_for(menu, session, now)
         if answer == "yes":
             if _next_stage(menu, session) == CONFIRM:  # re-check everything
