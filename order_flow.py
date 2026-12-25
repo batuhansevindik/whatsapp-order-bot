@@ -208,6 +208,12 @@ EXTRACTION_TOOL = {
                 "description": "True only if an order was already sent and the customer wants to place ANOTHER "
                                "one (e.g. 'I'd like to order again'), not change the sent one.",
             },
+            "states_allergy": {
+                "type": "boolean",
+                "description": "True if the customer says that they or someone eating with them has an allergy or "
+                               "intolerance or cannot eat something, however it is worded or misspelled. False for "
+                               "a mere question, a dislike, or when they take an allergy back.",
+            },
             "allergen_question": {
                 "type": ["array", "null"],
                 "items": {"type": "integer"},
@@ -775,19 +781,16 @@ def add_note(session: Session, note: str) -> None:
     # Allergies come first, so a note that is too long is never cut there.
     parts = note_parts(session.note) + [note]
     joined = "; ".join(sorted(parts, key=lambda part: not is_allergy(part)))
-    session.note = joined if len(joined) <= NOTE_MAX else joined[: NOTE_MAX - 1] + "…"
+    if len(joined) > NOTE_MAX:
+        # An allergen named only in the part that is cut off stays readable.
+        cut = joined[: NOTE_MAX - 1]
+        lost = set().union(*(allergens.mentioned(p) for p in parts if is_allergy(p))) - allergens.mentioned(cut)
+        named = f" … ({allergens.short_names(lost, session.lang)})" if lost else ""
+        joined = cut[: len(cut) - len(named)] + named + "…"
+    session.note = joined
 
 
-# A note that may be about an allergy or intolerance (DE/TR/EN).
-_ALLERGY_RE = re.compile(
-    r"allerg|alerj|intoleran|unverträg|vertrag\w* kein|zöliak|çölyak|c(?:o)?eliac|gluten|la[ck]to[sz]|"
-    r"ana(?:ph|f)[yi]l|nuss|nüss|fıstı[kğ]|fındı[kğ]|nuts?\b|sesam|susam|soja|soya|\bsoy\b|shellfish|"
-    r"schalentier|\bmilch\b|\bmilk\b|sütsüz|yiyemem|yiyemiyor|(?:can.?t|cannot) eat|darf (?:kein|nicht)",
-    re.IGNORECASE)
-
-
-def is_allergy(text: str) -> bool:
-    return bool(_ALLERGY_RE.search(text or ""))
+is_allergy = allergens.is_allergy
 
 
 def note_list(extraction: dict) -> list:
@@ -932,13 +935,25 @@ def _prompt_for(menu: dict, session: Session, now: Optional[datetime] = None) ->
     raise ValueError(f"No prompt for stage {stage}")
 
 
+def with_stated_allergy(extraction: dict, message: str) -> dict:
+    """
+    Make sure an allergy the model noticed is in the notes and recognisable as
+    one, for the kitchen and for the warning, also if it is misspelled.
+    """
+    notes = note_list(extraction)
+    if not extraction.get("states_allergy") or any(is_allergy(n) for n in notes) \
+            or (not notes and extraction.get("remove_notes")):
+        return extraction
+    return {**extraction, "note": ["Allergie: " + ", ".join(notes or [message])]}
+
+
 def allergen_question(menu: dict, extraction: dict) -> Optional[list]:
     """The known products an allergen question is about ([] = the whole menu); None if it is no question."""
     asked = extraction.get("allergen_question")
     if not isinstance(asked, list):
         return None
     index = _menu_index(menu)
-    return [i for i in dict.fromkeys(asked) if isinstance(i, int) and i in index]
+    return list(dict.fromkeys(i for i in asked if isinstance(i, int) and i in index))
 
 
 def question_only(extraction: dict) -> bool:

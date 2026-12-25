@@ -284,7 +284,8 @@ variants of a product differ, enter the allergens of all of them.
 - For a question in free text, Claude only says which products it is about.
 - A note such as "Nussallergie" goes to the kitchen as before. The summary then
   names the products in the cart that contain it and those without
-  information. If the bot does not recognise the allergy, it says so.
+  information. It also says what was checked, because a note can name more than
+  the bot understands, and says so if it recognises nothing.
 - The bot never says that a product is safe; it always refers to the restaurant.
 
 `menu.json` has no allergens on purpose: its products are examples. The restaurant

@@ -11,6 +11,7 @@ import db
 import menu_lists
 import order_flow
 import tenants
+import whatsapp_cloud
 from conftest import CUSTOMER, MENU_FILE, OWNER, RID, restaurant, send
 from test_after_order import place, texts, to_summary
 from test_qa_opening_hours import confirm_id, order_count
@@ -126,7 +127,7 @@ def test_sold_out_products_are_not_listed(client, fake_claude):
 def test_long_menu_is_split_and_nothing_is_lost():
     menu = {"items": [{"id": n, "name": f"Gericht Nummer {n}", "price": 5, "category": "c",
                        "allergens": ["wheat", "milk", "sulphites"]} for n in range(1, 121)]}
-    found = menu_lists.allergen_texts(menu, "de")
+    found = whatsapp_cloud.split_text(menu_lists.allergen_text(menu, "de"))
     assert 1 < len(found) <= 3 and all(len(t) <= 4096 for t in found)
     assert all(f"Nummer {n}:" in "\n".join(found) for n in range(1, 121))
 
@@ -190,6 +191,54 @@ def test_unknown_allergy_is_said_to_be_unchecked(client, fake_claude):
     assert "otomatik kontrol edemiyorum: çilek alerjisi" in reply
 
 
+def test_warning_says_what_was_checked(client, fake_claude):
+    to_summary(client, fake_claude)
+    reply = say(client, fake_claude, "Nuss- und Erdbeerallergie", note=["Nuss- und Erdbeerallergie"])
+    assert "Geprüft nur auf: Schalenfrüchte, Erdnüsse. Anderes habe ich nicht geprüft." in reply
+
+
+@pytest.mark.parametrize("notes", [[], ["yumurtaya karsi alrjm var"]])
+def test_allergy_only_the_model_recognises_is_kept_for_kitchen_and_warning(client, fake_claude, notes):
+    to_summary(client, fake_claude)
+    reply = say(client, fake_claude, "yumurtaya karsi alrjm var", note=notes, states_allergy=True)
+    assert "Geprüft nur auf: Eier." in reply
+    say(client, fake_claude, "ja", answer="yes")
+    assert db.get_order(RID, 1)["customer_note"] == "Allergie: yumurtaya karsi alrjm var"
+
+
+def test_allergy_about_an_order_of_an_older_menu_is_not_checked_against_the_new_one(client, fake_claude):
+    place(client, fake_claude)
+    db.save_menu(RID, menu_with({**DATA, TAVUK: []}))
+    reply = say(client, fake_claude, "Milchallergie", note=["Milchallergie"])
+    assert "Keine Allergen-Angaben: Tavuk Şiş" in reply
+
+
+def test_keyword_when_everything_is_sold_out(client, fake_claude):
+    for item in MENU_FILE["items"]:
+        db.set_unavailable(RID, item["id"])
+    assert "Ayran: Milch" in send(client, "allergene")
+
+
+@pytest.mark.parametrize("note", [
+    "Eier vertrage ich nicht", "Ich bin alergisch gegen Fisch", "yumurta alergim var", "allerjim var yumurtaya",
+    "colyak hastasiyim", "sut dokunuyor", "Zoeliakie", "I can't have eggs", "kann keinen Fisch essen",
+    "Milcheiweiß", "süt içemiyorum"])
+def test_everyday_wording_is_an_allergy(note):
+    assert allergens.is_allergy(note) and allergens.mentioned(note)
+
+
+@pytest.mark.parametrize("note", ["ohne Zwiebeln", "soğansız olsun", "2. Etage klingeln", "extra scharf", "kein Eis"])
+def test_ordinary_notes_are_no_allergy(note):
+    assert not allergens.is_allergy(note)
+
+
+def test_split_text_keeps_every_word():
+    text = "\n".join(["kurz"] * 5 + ["wort " * 2000 + "ende", "x" * 9000])
+    chunks = whatsapp_cloud.split_text(text)
+    assert all(0 < len(c) <= 4096 for c in chunks) and "".join(text.split()) == "".join("".join(chunks).split())
+    assert whatsapp_cloud.split_text("") == []
+
+
 def test_allergy_after_ordering_names_the_products_of_the_sent_order(client, fake_claude, graph):
     place(client, fake_claude)
     reply = say(client, fake_claude, "ich habe eine Milchallergie", note=["Milchallergie"])
@@ -200,6 +249,10 @@ def test_allergy_after_ordering_names_the_products_of_the_sent_order(client, fak
     ("Nussallergie", {*allergens.NUTS, "peanuts"}), ("FISTIK alerjim var", {*allergens.NUTS, "peanuts"}),
     ("fistik alerjisi", {*allergens.NUTS, "peanuts"}), ("nut allergy", {*allergens.NUTS, "peanuts"}),
     ("Erdnussallergie", {"peanuts"}), ("yer fıstığı", {"peanuts"}), ("Antep fıstığı", {"pistachios"}),
+    ("sert kabuklu yemiş", {*allergens.NUTS, "peanuts"}), ("Allergie gegen Erdnuesse", {"peanuts"}),
+    ("Fisch und Scampi", {"fish", "crustaceans"}), ("Milch- und Krabbenallergie", {"milk", "crustaceans"}),
+    ("milk and soybeans", {"milk", "soy"}), ("treenuts", {*allergens.NUTS, "peanuts"}),
+    ("crayfish", {"crustaceans"}), ("cuttlefish", {"molluscs"}),
     ("Haselnüsse", {"hazelnuts"}), ("fındık", {"hazelnuts"}), ("Kokosnussallergie", set()),
     ("Laktoseintoleranz", {"milk"}), ("laktoz", {"milk"}), ("SÜT alerjisi", {"milk"}), ("milk", {"milk"}),
     ("Zöliakie", set(allergens.GLUTEN)), ("çölyak", set(allergens.GLUTEN)), ("Weizen", {"wheat", "spelt", "khorasan"}),

@@ -31,7 +31,6 @@ TITLE_MAX = 24
 DESCRIPTION_MAX = 72
 BUTTON_MAX = 20
 BODY_MAX = 1024
-TEXT_MAX = 4096
 
 CATEGORY_PREFIX = "cat:"
 ITEM_PREFIX = "item:"
@@ -234,29 +233,26 @@ def category_text(menu: dict, category: str, lang: str) -> str:
     return "\n".join(lines)
 
 
-def allergen_texts(menu: dict, lang: str, ids: list = None) -> list:
+def allergen_text(menu: dict, lang: str, ids: list = None) -> str:
     """
-    The allergens of these products (default: everything on sale), as few text
-    messages as WhatsApp's length limit allows. Nothing is cut or left out.
+    The allergens of these products (default: everything on sale). Can be
+    longer than one text message; deliver() splits it, nothing is left out.
     """
-    chosen = [i for i in menu["items"] if int(i["id"]) in ids] if ids else order_flow.sellable_items(menu)
+    if ids:
+        chosen = [i for i in menu["items"] if int(i["id"]) in ids]
+    else:
+        chosen = order_flow.sellable_items(menu) or menu["items"]
     if all(i.get("allergens") is None for i in chosen):
-        return [allergens.missing_line(chosen, lang) if ids else allergens.TEXTS["all_missing"][lang]]
+        return allergens.missing_line(chosen, lang) if ids else allergens.TEXTS["all_missing"][lang]
     lines = [allergens.TEXTS["list_header"][lang]]
     if ids:
         lines += allergens.product_lines(chosen, lang)
     else:
-        for cat in order_flow.menu_categories(menu):
+        for cat in dict.fromkeys(i.get("category") for i in chosen):
             rows = allergens.product_lines([i for i in chosen if i.get("category") == cat], lang)
             lines += [f"*{order_flow.category_name(menu, cat, lang)}*"] + rows if rows else []
-    lines += [line for line in (allergens.missing_line(chosen, lang), allergens.TEXTS["traces"][lang]) if line]
-    texts = [lines[0]]
-    for line in lines[1:]:
-        if len(texts[-1]) + 1 + len(line) <= TEXT_MAX:
-            texts[-1] += "\n" + line
-        else:
-            texts.append(line)
-    return texts
+    lines += [allergens.missing_line(chosen, lang), allergens.TEXTS["traces"][lang]]
+    return "\n".join(line for line in lines if line)
 
 
 # ---------------------------------------------------------------------------

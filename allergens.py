@@ -65,6 +65,9 @@ TEXTS = {
                "en": "Traces of other allergens are possible. If you have an allergy, please ask the restaurant directly."},
     "warning": {"de": "⚠️ Zu Ihrer Allergie:", "tr": "⚠️ Alerjiniz hakkında:", "en": "⚠️ About your allergy:"},
     "contains": {"de": "{item} enthält: {names}", "tr": "{item} içeriği: {names}", "en": "{item} contains: {names}"},
+    "checked": {"de": "Geprüft nur auf: {names}. Anderes habe ich nicht geprüft.",
+                "tr": "Yalnızca şunlar kontrol edildi: {names}. Başka bir şeye bakmadım.",
+                "en": "Checked only for: {names}. I did not check anything else."},
     "unchecked": {"de": "Diese Angabe kann ich nicht automatisch prüfen: {notes}",
                   "tr": "Bunu otomatik kontrol edemiyorum: {notes}", "en": "I cannot check this automatically: {notes}"},
     # Appended to the greeting: customers are told once, the list comes on request.
@@ -75,12 +78,23 @@ TEXTS = {
 _KEYWORDS = {"allergene": "de", "allergen": "de", "allergenen": "de", "alerjen": "tr", "alerjenler": "tr",
              "alerjenleri": "tr", "allergens": "en"}
 
+_GROUPS = [(GLUTEN, {"de": "Gluten", "tr": "gluten", "en": "gluten"}),
+           (NUTS, {"de": "Schalenfrüchte", "tr": "sert kabuklu yemişler", "en": "tree nuts"})]
+
+# A note that may be about an allergy or intolerance (DE/TR/EN), on folded text.
+# Rather too wide than too narrow: a needless hint costs nothing.
+_ALLERGY_RE = re.compile(
+    r"al+er[gj]|intoleran|vertrag|zoliak|colyak|coliac|celiac|gluten|la[ck]to[sz]|ana(?:ph|f)[yi]l|"
+    r"nuss|nuts?\b|fisti[kg]|findi[kg]|kuruyemis|sesam|susam|soja|soya|\bsoy|shellfish|schalentier|"
+    r"\bmilch|\bmilk\b|sutsuz|yiyem[ei]|icem[ei]|dokunu|hassas|empfindlich|"
+    r"(?:can.?t|cannot|can not) (?:eat|have|drink)|darf (?:kein|nicht)|kann (?:\w+ )?(?:kein|nicht).*(?:essen|trinken)")
+
 # What a customer writes -> the codes to look for, on folded text (see _fold).
 # In order: a match is taken out, so "Haselnuss" does not also count as "Nuss".
 # Where a word is unclear ("Nuss", "fıstık") every possible kind is meant.
 _WHEAT = ("wheat", "spelt", "khorasan")
 _TERMS = [(re.compile(pattern), codes) for pattern, codes in (
-    (r"kokosnuss\w*|kokosnusse\w*|coconuts?|muskatnuss\w*|nutmeg|donuts?|hindistan ?cevizi\w*", ()),
+    (r"kokosnuss\w*|coconuts?|muskatnuss\w*|nutmeg|do(?:ugh)?nuts?|hindistan ?cevizi\w*", ()),
     (r"erdnuss\w*|peanuts?|yer ?fisti[kg]\w*", ("peanuts",)),
     (r"haselnuss\w*|hazelnuts?|findi[kg]\w*", ("hazelnuts",)),
     (r"walnuss\w*|walnuts?", ("walnuts",)),
@@ -91,20 +105,21 @@ _TERMS = [(re.compile(pattern), codes) for pattern, codes in (
     (r"pistazi\w*|pistachios?|antep ?fisti[kg]\w*|sam ?fisti[kg]\w*", ("pistachios",)),
     (r"mandel\w*|almonds?|badem\w*", ("almonds",)),
     (r"ceviz\w*", ("walnuts", "pecans", "brazil_nuts")),
-    (r"schalenfru\w*|kuruyemis\w*|\w*nuss\w*|\bnuts?\b|\w*fisti[kg]\w*", NUTS + ("peanuts",)),
+    (r"schalenfru\w*|kuruyemis\w*|kabuklu ?(?:yemis|meyve)\w*|\w*nuss\w*|\w*nuts?\b|\w*fisti[kg]\w*", NUTS + ("peanuts",)),
     (r"buchweizen\w*|buckwheat|karabugday\w*", ()),
-    (r"gluten\w*|zoliaki\w*|colyak\w*|coeliac|celiac|getreide\w*|tahil\w*", GLUTEN),
+    (r"gluten\w*|zoliak\w*|colyak\w*|coliac|celiac|getreide\w*|tahil\w*", GLUTEN),
     (r"weizen\w*|wheat|bugday\w*", _WHEAT),
     (r"dinkel\w*|spelt", ("spelt",)),
     (r"roggen\w*|\brye\b|cavdar\w*", ("rye",)),
     (r"gerste\w*|barley|\barpa\w*", ("barley",)),
     (r"hafer\w*|\boats?\b|yulaf\w*", ("oats",)),
-    (r"soja\w*|soya\w*|\bsoy\b", ("soy",)),
+    (r"soja\w*|soya\w*|\bsoy\w*", ("soy",)),
     (r"la[ck]to[sz]\w*|\w*milch\w*|milk|dairy|\bsut\w*|kasein\w*|casein|\bkase\b|cheese|peynir\w*", ("milk",)),
     (r"\bei(er|allergi\w*|erallergi\w*|weiss\w*)?\b|huhnerei\w*|\beggs?\b|yumurta\w*", ("eggs",)),
-    (r"shellfish|schalentier\w*|kabuklu\w*|meeresfru\w*|seafood|deniz ?urun\w*", ("crustaceans", "molluscs")),
-    (r"krebs\w*|garnele\w*|shrimps?|prawns?|crab|lobster|hummer|karides\w*|crustacean\w*", ("crustaceans",)),
-    (r"weichtier\w*|muschel\w*|mussels?|oysters?|squid|tintenfisch\w*|midye\w*|kalamar\w*|mollus\w*", ("molluscs",)),
+    (r"shellfish|schalentier\w*|kabuklu ?deniz\w*|meeresfru\w*|seafood|deniz ?urun\w*", ("crustaceans", "molluscs")),
+    (r"\bkabuklu\w*", NUTS + ("crustaceans", "molluscs")),
+    (r"krebs\w*|krabbe\w*|garnele\w*|scampi|shrimps?|prawns?|crabs?|crayfish|lobsters?|hummer\w*|langust\w*|karides\w*|crustacean\w*", ("crustaceans",)),
+    (r"weichtier\w*|muschel\w*|mussels?|oysters?|squid|cuttlefish|octopus|tintenfisch\w*|midye\w*|kalamar\w*|mollus\w*", ("molluscs",)),
     (r"\w*fisch\w*|fish|balik\w*|balig\w*", ("fish",)),
     (r"sellerie\w*|celery|kereviz\w*", ("celery",)),
     (r"senf\w*|mustard|hardal\w*", ("mustard",)),
@@ -119,9 +134,14 @@ def _t(key: str, lang: str, **fmt) -> str:
 
 
 def _fold(text: str) -> str:
-    """Lower case without accents and umlauts: "Fıstık", "FISTIK" and "fistik" are the same."""
+    """Lower case without accents and umlauts: "FISTIK" is "fistik", "Nüsse" and "Nuesse" are "nusse"."""
     text = (text or "").replace("ı", "i").replace("İ", "i").replace("ß", "ss").lower()
-    return "".join(c for c in unicodedata.normalize("NFKD", text) if not unicodedata.combining(c))
+    text = "".join(c for c in unicodedata.normalize("NFKD", text) if not unicodedata.combining(c))
+    return re.sub(r"([aou])e", r"\1", text)
+
+
+def is_allergy(note: str) -> bool:
+    return bool(_ALLERGY_RE.search(_fold(note)))
 
 
 def parse_keyword(message: str) -> Optional[str]:
@@ -155,6 +175,16 @@ def names(codes, lang: str) -> str:
     return ", ".join(NAMES[c].get(lang, NAMES[c]["de"]) for c in NAMES if c in codes)
 
 
+def short_names(codes, lang: str) -> str:
+    """Like names(), with "Gluten" and "Schalenfrüchte" where the whole group is meant."""
+    codes, groups = set(codes), []
+    for kinds, label in _GROUPS:
+        if codes.issuperset(kinds):
+            codes -= set(kinds)
+            groups.append(label[lang])
+    return ", ".join(groups + ([names(codes, lang)] if codes else []))
+
+
 def product_lines(items: list, lang: str) -> list:
     """One line per product whose allergens are known."""
     return [f"• {item['name']}: {names(item['allergens'], lang) or _t('none', lang)}"
@@ -169,7 +199,8 @@ def missing_line(items: list, lang: str) -> str:
 
 def mentioned(note: str) -> set:
     """The allergen codes a note is about. Empty = not recognised."""
-    rest, codes = _fold(note), set()
+    # "Erd- und Haselnüsse" names two kinds of nuts.
+    rest, codes = re.sub(r"\b(erd|hasel|wal|para|pekan|cashew|macadamia)-", r"\1nuss ", _fold(note)), set()
     for pattern, meant in _TERMS:
         rest, count = pattern.subn(" ", rest)
         if count:
@@ -192,6 +223,8 @@ def warning(items: list, notes: list, lang: str) -> str:
         if found:
             lines.append("• " + _t("contains", lang, item=item["name"], names=names(found, lang)))
     lines.append(missing_line(items, lang))
+    if codes:  # the note may name more than was understood ("Milch und Erdbeeren")
+        lines.append(_t("checked", lang, names=short_names(codes, lang)))
     unchecked = [n for n in notes if not mentioned(n)]
     if unchecked:
         lines.append(_t("unchecked", lang, notes="; ".join(unchecked)))

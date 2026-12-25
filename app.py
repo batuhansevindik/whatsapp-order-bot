@@ -836,13 +836,15 @@ def amend_sent_order(restaurant: tenants.Restaurant, order: dict, extraction: di
         return order_status_text(restaurant, db.get_order(restaurant.id, order_no), lang)
     logger.info("%s order #%s changed by the customer.", restaurant.slug, order_no)
     if not tell_owner_update(restaurant, order_no):
-        return owner_commands.customer_text("owner_not_reached", lang, id=order_no)
-    reply = owner_commands.customer_text("change_sent", lang, id=order_no, details=details)
-    if order["status"] == db.ORDER_ACCEPTED:
-        reply += owner_commands.customer_text("change_late", lang)
+        reply = owner_commands.customer_text("owner_not_reached", lang, id=order_no)
+    else:
+        reply = owner_commands.customer_text("change_sent", lang, id=order_no, details=details)
+        if order["status"] == db.ORDER_ACCEPTED:
+            reply += owner_commands.customer_text("change_late", lang)
     stated = [n for n in order_flow.note_list(extraction) if order_flow.is_allergy(n)]
     if stated:  # what they ordered may contain it
-        menu_items = restaurant.menu_by_id
+        # Another menu version may use an id for another product: nothing is known then.
+        menu_items = restaurant.menu_by_id if order["menu_version"] == restaurant.menu_version else {}
         products = [menu_items.get(i["menu_item_id"]) or {"name": i["name"]} for i in order["items"]]
         reply += "\n" + allergens.warning([p for n, p in enumerate(products) if p not in products[:n]], stated, lang)
     return reply
@@ -1122,17 +1124,23 @@ def deliver(restaurant: tenants.Restaurant, to: str, parts: list) -> None:
         if part.get("buttons"):
             payload = whatsapp_cloud.buttons_payload(to, part["body"], part["buttons"])
             if not send(restaurant, payload, "buttons"):
-                send_text(restaurant, to, part.get("fallback") or part["body"])
+                send_long_text(restaurant, to, part.get("fallback") or part["body"])
         elif "list" in part:
             if part["list"] and send(restaurant, whatsapp_cloud.list_payload(to, part["list"]), "list"):
                 continue
-            send_text(restaurant, to, part["fallback"])
+            send_long_text(restaurant, to, part["fallback"])
         elif part.get("media"):
             payload = whatsapp_cloud.document_payload(to, part["media"], part.get("body") or "")
             if not send(restaurant, payload, "document") and part.get("body"):
-                send_text(restaurant, to, part["body"])
+                send_long_text(restaurant, to, part["body"])
         elif part.get("body"):
-            send_text(restaurant, to, part["body"])
+            send_long_text(restaurant, to, part["body"])
+
+
+def send_long_text(restaurant: tenants.Restaurant, to: str, body: str) -> None:
+    """Nothing is cut: the end of a summary holds the allergy warning, the total and the question."""
+    for text in whatsapp_cloud.split_text(body):
+        send_text(restaurant, to, text)
 
 
 def tap_extraction(selection: dict, lang: str) -> dict:
@@ -1210,8 +1218,9 @@ def interpret(restaurant: tenants.Restaurant, session: order_flow.Session, incom
     context = None if sent_order is None or is_another_order(session) else {
         "note": sent_order["customer_note"],
         "address": current_address(restaurant, sent_order["delivery_address"])}
-    return order_flow.extract(anthropic_client, CLAUDE_MODEL, restaurant.menu, session, incoming,
-                              on_usage=usage_logger(restaurant), sent_order=context)
+    extraction = order_flow.extract(anthropic_client, CLAUDE_MODEL, restaurant.menu, session, incoming,
+                                    on_usage=usage_logger(restaurant), sent_order=context)
+    return order_flow.with_stated_allergy(extraction, incoming)
 
 
 def apply_to_sent_order(restaurant: tenants.Restaurant, sent: dict, session: order_flow.Session,
@@ -1285,7 +1294,7 @@ def handle_message(restaurant: tenants.Restaurant, sender: str, incoming: str,
     # closed. Read-only, so the cart, the pending question and the summary stay.
     keyword_lang = None if reply_id else allergens.parse_keyword(incoming)
     if keyword_lang:
-        return [{"body": t} for t in menu_lists.allergen_texts(restaurant.menu, keyword_lang)]
+        return [{"body": menu_lists.allergen_text(restaurant.menu, keyword_lang)}]
 
     # Working-hours check — if closed, reject without calling Claude, except for
     # an order still open: "Nussallergie!" just after closing must reach the kitchen.
@@ -1305,6 +1314,9 @@ def handle_message(restaurant: tenants.Restaurant, sender: str, incoming: str,
             if extraction.get("language") in SUPPORTED_LANGS:
                 lang = extraction["language"]
             answer, _ = apply_to_sent_order(restaurant, sent, session, extraction, incoming, lang, closed=True)
+            asked = order_flow.allergen_question(restaurant.menu, extraction)
+            if asked is not None:
+                answer += ("\n\n" if answer else "") + menu_lists.allergen_text(restaurant.menu, lang, asked)
             if answer:
                 if extraction.get("add_items") or kept:
                     answer += "\n" + closed_text(restaurant, lang) + (msg("cart_kept", lang) if kept else "")
@@ -1324,10 +1336,27 @@ def handle_message(restaurant: tenants.Restaurant, sender: str, incoming: str,
     session = load_session(restaurant, sender, lang)
     order_flow.drop_sold_out(restaurant.menu, session)
     session.allergens_asked = None
+
+    # The owner may have imported a new menu since this session started: the
+    # customer must see a new summary. A typed message is still read first, it
+    # may hold an allergy.
+    now = datetime.now(restaurant.tz)
+    changed = order_flow.reconcile_menu(restaurant.menu, session, now)
+    if changed is not None:
+        if reply_id or incoming.strip(" .!👍").lower() in BARE_YES or menu_lists.parse_selection(restaurant.menu, "", incoming):
+            remember_customer_message(restaurant, sender, incoming)
+            mark_summary(restaurant.menu, session, now)
+            db.save_flow_state(restaurant.id, sender, session.to_dict())
+            return add_notice([reply_part(restaurant, session, changed, now)],
+                              order_flow.sold_out_notice(restaurant.menu, session))
+        session.summary_at = order_flow.UNSEEN
     parts = handle_order_message(restaurant, sender, session, incoming, reply_id, sent_at, is_new)
     if session.allergens_asked is not None:
-        *before, last = menu_lists.allergen_texts(restaurant.menu, session.lang, session.allergens_asked)
-        parts = [{"body": t} for t in before] + add_notice(parts, last + "\n\n")
+        parts = add_notice(parts, menu_lists.allergen_text(
+            restaurant.menu, session.lang, session.allergens_asked) + "\n\n")
+    if changed is not None and not (session.stage == order_flow.CONFIRM
+                                    and session.summary_at == order_flow.UNSEEN):
+        parts = add_notice(parts, order_flow.text("menu_changed", session.lang))
     return add_notice(parts, order_flow.sold_out_notice(restaurant.menu, session))
 
 
@@ -1355,14 +1384,6 @@ def handle_order_message(restaurant: tenants.Restaurant, sender: str, session: o
     """A message to the order flow while the restaurant takes orders. Returns the parts to send."""
     now = datetime.now(restaurant.tz)  # decides day-based campaigns
     menu = restaurant.menu
-
-    # The owner may have imported a new menu since this session started.
-    changed = order_flow.reconcile_menu(menu, session, now)
-    if changed is not None:
-        remember_customer_message(restaurant, sender, incoming)
-        mark_summary(menu, session, now)
-        db.save_flow_state(restaurant.id, sender, session.to_dict())
-        return [reply_part(restaurant, session, changed, now)]
 
     # A tap on a list row or button (or a row title typed) is handled without Claude.
     selection = menu_lists.parse_selection(menu, reply_id, incoming)
@@ -1404,9 +1425,9 @@ def handle_order_message(restaurant: tenants.Restaurant, sender: str, session: o
                 if extraction.get("language") in SUPPORTED_LANGS:
                     session.lang = extraction["language"]
                 remember_customer_message(restaurant, sender, incoming)
-                if not is_new:
-                    db.save_flow_state(restaurant.id, sender, session.to_dict())
-                return [{"body": t} for t in menu_lists.allergen_texts(menu, session.lang, asked)]
+                db.save_flow_state(restaurant.id, sender, session.to_dict())
+                greeting = welcome_text(restaurant, session.lang) + "\n\n" if is_new else ""
+                return [{"body": greeting + menu_lists.allergen_text(menu, session.lang, asked)}]
             session.allergens_asked = asked
         if sent:
             started = is_another_order(session)
