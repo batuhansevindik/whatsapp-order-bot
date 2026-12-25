@@ -23,6 +23,7 @@ Uber Eats. Current target: an MVP that one real restaurant can use daily.
   belongs to the day it starts on.
 - `allergens.py` — allergen codes and names, the "Allergene" keyword, the list and the warning. Pure.
 - `owner_commands.py` — owner replies (`kabul 12 30`, `red 12`) and the customer's cancel command.
+- `panel.py`, `templates/panel/`, `static/panel.css` — the owner's settings page (login link, session, forms), no JavaScript.
 - `db.py` — all SQL (SQLite): restaurants, senders, menus, conversations, orders, inbox, usage. Path: `DB_PATH`, default `data/bot.db`.
 - `menu.json` — sample menu; imported into the DB with `admin.py`, not read at runtime.
 - `tests/` — pytest. Claude is a fake client (`tests/conftest.py`), no keys needed.
@@ -63,6 +64,7 @@ python app.py                # local server on :5000 (needs .env)
    in `tests/test_tenancy.py` for every new table or query.
 8. **Personal data (DSGVO).** Phone numbers and addresses are personal data.
    Do not log them beyond what the order needs, never commit `.env` or `data/`.
+   The owner's panel shows no customer data, and takes the restaurant only from the session.
 9. **No order gets lost silently.** Saving an order and deleting the
    conversation stay in one transaction (`db.save_order`). Anything that must
    happen after saving is recorded in the order row (`followup_at`,

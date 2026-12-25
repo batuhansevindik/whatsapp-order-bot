@@ -1,0 +1,420 @@
+"""
+The owner's settings page, opened on the phone now and then: server-rendered
+HTML in the same Flask app as the bot, no JavaScript.
+
+Login without a password: the owner writes "panel" to the bot from their own
+number and gets a link that works once, for LOGIN_LIFETIME. Opening the link
+only shows a button (WhatsApp opens links itself for the preview); the button
+starts a session on that phone.
+
+Rules:
+- The restaurant always comes from the session, never from a form or the URL.
+- Only hashes of the login and session keys are stored.
+- No customer data (phone, address, notes) on any page: whoever holds the
+  owner's phone gets in here.
+- Every POST carries the session's form key (CSRF).
+"""
+
+import hashlib
+import hmac
+import re
+import secrets
+from datetime import date, datetime, timedelta, timezone
+from functools import wraps
+from urllib.parse import urlsplit
+
+from flask import Blueprint, abort, g, make_response, redirect, render_template, request, url_for
+
+import db
+import opening_hours
+import order_flow
+import tenants
+
+LOGIN_LIFETIME = timedelta(minutes=10)
+SESSION_LIFETIME = timedelta(days=30)
+COOKIE = "panel"
+MAX_MIN_ORDER = 200.0           # a typo such as 1500 would refuse every order
+PAUSE = timedelta(hours=1)
+CLOSE_AHEAD = timedelta(days=365)
+LANGS = order_flow.SUPPORTED_LANGS
+
+TEXTS = {
+    "link": {
+        "tr": "Panel bağlantın (10 dakika geçerli, bir kez açılır, kimseye gönderme):\n{url}",
+        "de": "Ihr Panel-Link (10 Minuten gültig, nur einmal nutzbar, bitte nicht weitergeben):\n{url}",
+        "en": "Your panel link (valid for 10 minutes, works once, do not share it):\n{url}"},
+    "not_set_up": {
+        "tr": "Panel henüz kurulmadı.", "de": "Das Panel ist noch nicht eingerichtet.",
+        "en": "The panel is not set up yet."},
+    "title": {"tr": "Restoran paneli", "de": "Restaurant-Panel", "en": "Restaurant panel"},
+    "log_in": {"tr": "Giriş yap", "de": "Anmelden", "en": "Log in"},
+    "log_in_hint": {"tr": "Bu telefon 30 gün hatırlanır.", "de": "Dieses Telefon bleibt 30 Tage angemeldet.",
+                    "en": "This phone stays logged in for 30 days."},
+    "log_in_first": {
+        "tr": "Giriş yapmak için WhatsApp'tan restoranın bot numarasına \"panel\" yaz. Sana yeni bir bağlantı gelir.",
+        "de": "Zum Anmelden schreiben Sie per WhatsApp „panel“ an die Bot-Nummer des Restaurants. "
+              "Sie erhalten einen neuen Link.",
+        "en": "To log in, write \"panel\" to the restaurant's bot number on WhatsApp. You will get a new link."},
+    "link_expired": {"tr": "Bu bağlantı artık geçerli değil.", "de": "Dieser Link ist nicht mehr gültig.",
+                     "en": "This link is no longer valid."},
+    "open": {"tr": "Şu an açık", "de": "Jetzt geöffnet", "en": "Open now"},
+    "closed": {"tr": "Şu an kapalı", "de": "Jetzt geschlossen", "en": "Closed now"},
+    "paused": {"tr": "Sipariş durduruldu", "de": "Bestellungen gestoppt", "en": "Orders stopped"},
+    "switched_off": {"tr": "Bot kapalı", "de": "Bot ausgeschaltet", "en": "Bot switched off"},
+    "switched_off_hint": {"tr": "Bot sipariş almıyor. Açtırmak için bize yaz.",
+                          "de": "Der Bot nimmt keine Bestellungen an. Bitte melden Sie sich bei uns.",
+                          "en": "The bot takes no orders. Please contact us."},
+    "closes": {"tr": "Kapanış: {when}", "de": "Schließt {when}", "en": "Closes {when}"},
+    "always_open": {"tr": "Her zaman açık", "de": "Durchgehend geöffnet", "en": "Always open"},
+    "opens": {"tr": "Açılış: {when}", "de": "Öffnet {when}", "en": "Opens {when}"},
+    "resumes": {"tr": "Devam: {when}", "de": "Weiter {when}", "en": "Resumes {when}"},
+    "never_opens": {"tr": "Açılacağı bir gün yok. Haftalık saatleri kontrol et.",
+                    "de": "Kein Öffnungstag gefunden. Bitte Wochenzeiten prüfen.",
+                    "en": "No opening day found. Please check the weekly hours."},
+    "stop_orders": {"tr": "Siparişi durdur", "de": "Bestellungen stoppen", "en": "Stop orders"},
+    "stop_hint": {"tr": "Verilmiş siparişler etkilenmez. Bot süre bitince kendiliğinden açılır.",
+                  "de": "Bereits gesendete Bestellungen bleiben bestehen. Danach öffnet der Bot von selbst.",
+                  "en": "Orders already sent are not affected. The bot opens again by itself."},
+    "one_hour": {"tr": "1 saat", "de": "1 Stunde", "en": "1 hour"},
+    "today": {"tr": "Bugün", "de": "Heute", "en": "Today"},
+    "tomorrow": {"tr": "Yarın", "de": "Morgen", "en": "Tomorrow"},
+    "pick_dates": {"tr": "Tarih seç", "de": "Datum wählen", "en": "Pick dates"},
+    "first_day": {"tr": "İlk kapalı gün", "de": "Erster geschlossener Tag", "en": "First closed day"},
+    "last_day": {"tr": "Son kapalı gün", "de": "Letzter geschlossener Tag", "en": "Last closed day"},
+    "close_days": {"tr": "Bu günleri kapat", "de": "Diese Tage schließen", "en": "Close on these days"},
+    "planned": {"tr": "Kapalı zamanlar", "de": "Geschlossene Zeiten", "en": "Closed times"},
+    "until": {"tr": "Şimdi, {when} saatine kadar", "de": "Jetzt, bis {when}", "en": "Now, until {when}"},
+    "remove": {"tr": "Kaldır", "de": "Entfernen", "en": "Remove"},
+    "customer_reads": {"tr": "Müşteri şimdi yazarsa", "de": "Wenn ein Kunde jetzt schreibt",
+                       "en": "If a customer writes now"},
+    "weekly": {"tr": "Haftalık saatler", "de": "Wochenzeiten", "en": "Weekly hours"},
+    "day_closed": {"tr": "Kapalı", "de": "Geschlossen", "en": "Closed"},
+    "all_day": {"tr": "Tüm gün", "de": "Ganztägig", "en": "All day"},
+    "closed_this_day": {"tr": "Bu gün kapalı", "de": "An diesem Tag geschlossen", "en": "Closed on this day"},
+    "opening": {"tr": "Açılış", "de": "Öffnung", "en": "Opening"},
+    "closing": {"tr": "Kapanış", "de": "Schließung", "en": "Closing"},
+    "hours_hint": {"tr": "Kapanış açılıştan erkense ertesi güne geçer, örneğin 17:00 – 02:00. "
+                         "Tüm gün için 00:00 – 00:00.",
+                   "de": "Liegt die Schließung vor der Öffnung, gilt der nächste Tag, z.B. 17:00 – 02:00. "
+                         "Ganztägig: 00:00 – 00:00.",
+                   "en": "A closing time before the opening time means the next day, e.g. 17:00 – 02:00. "
+                         "All day: 00:00 – 00:00."},
+    "min_order": {"tr": "Minimum sipariş tutarı (€)", "de": "Mindestbestellwert (€)", "en": "Minimum order (€)"},
+    "min_order_hint": {"tr": "0 = yok. İndirimlerden önceki sepet tutarına bakılır.",
+                       "de": "0 = keiner. Es zählt der Warenkorb vor Rabatten.",
+                       "en": "0 = none. The cart before discounts counts."},
+    "save": {"tr": "Kaydet", "de": "Speichern", "en": "Save"},
+    "back": {"tr": "Vazgeç", "de": "Abbrechen", "en": "Cancel"},
+    "log_out": {"tr": "Çıkış yap", "de": "Abmelden", "en": "Log out"},
+    "log_out_all": {"tr": "Bütün telefonlardan çık", "de": "Auf allen Telefonen abmelden",
+                    "en": "Log out on all phones"},
+    # After a change (?done=...) and errors
+    "done_paused": {"tr": "1 saat sipariş alınmayacak.", "de": "1 Stunde lang keine Bestellungen.",
+                    "en": "No orders for 1 hour."},
+    "done_closed": {"tr": "Kapalı günler kaydedildi.", "de": "Geschlossene Tage gespeichert.",
+                    "en": "Closed days saved."},
+    "done_removed": {"tr": "Kapalı zaman kaldırıldı.", "de": "Geschlossene Zeit entfernt.",
+                     "en": "Closed time removed."},
+    "done_hours": {"tr": "Saatler kaydedildi.", "de": "Zeiten gespeichert.", "en": "Hours saved."},
+    "done_min_order": {"tr": "Minimum tutar kaydedildi.", "de": "Mindestbestellwert gespeichert.",
+                       "en": "Minimum order saved."},
+    "error_dates": {"tr": "Kaydedilmedi: Tarihler bugünden başlamalı, son gün ilk günden önce olamaz, "
+                          "en fazla bir yıl ilerisi seçilebilir.",
+                    "de": "Nicht gespeichert: Die Tage müssen ab heute liegen, höchstens ein Jahr voraus, "
+                          "und der letzte Tag darf nicht vor dem ersten liegen.",
+                    "en": "Not saved: the days must start today or later, at most a year ahead, "
+                          "and the last day cannot be before the first."},
+    "error_hours": {"tr": "Kaydedilmedi: Açılış ve kapanışı 11:00 gibi yaz. İkisi aynı olamaz (tüm gün: 00:00 – 00:00).",
+                    "de": "Nicht gespeichert: Zeiten wie 11:00 angeben. Beide dürfen nicht gleich sein "
+                          "(ganztägig: 00:00 – 00:00).",
+                    "en": "Not saved: enter times like 11:00. They cannot be equal (all day: 00:00 – 00:00)."},
+    "error_min_order": {"tr": "Kaydedilmedi: 0 ile 200 arasında, 12,50 gibi bir tutar yaz.",
+                        "de": "Nicht gespeichert: Betrag zwischen 0 und 200, z.B. 12,50.",
+                        "en": "Not saved: enter an amount between 0 and 200, e.g. 12.50."},
+}
+
+DONE = ("paused", "closed", "removed", "hours", "min_order")
+
+
+def text(key: str, lang: str, **fmt) -> str:
+    return TEXTS[key].get(lang, TEXTS[key]["de"]).format(**fmt)
+
+
+def digest(key: str) -> str:
+    return hashlib.sha256(key.encode()).hexdigest()
+
+
+def form_key(session_key: str) -> str:
+    """The CSRF value in every form of this session. It does not reveal the session key."""
+    return digest("form:" + session_key)
+
+
+# ---------------------------------------------------------------------------
+# Login link (asked for over WhatsApp)
+# ---------------------------------------------------------------------------
+
+def usable_base_url(base_url: str) -> bool:
+    """The keys travel in the URL and a cookie: https only, except on this machine."""
+    parts = urlsplit(base_url or "")
+    return parts.scheme == "https" and bool(parts.hostname) or \
+        parts.scheme == "http" and parts.hostname in ("localhost", "127.0.0.1")
+
+
+def login_message(restaurant: tenants.Restaurant, base_url: str, lang: str) -> str:
+    """The answer to the owner's "panel": a new link; an unused older one stops working."""
+    if not usable_base_url(base_url):
+        return text("not_set_up", lang)
+    key = secrets.token_urlsafe(32)
+    db.create_panel_login(restaurant.id, digest(key), LOGIN_LIFETIME)
+    return text("link", lang, url=f"{base_url}/panel/login/{key}")
+
+
+# ---------------------------------------------------------------------------
+# What the status page shows
+# ---------------------------------------------------------------------------
+
+def business_day(schedule: opening_hours.Schedule, now: datetime) -> date:
+    """The day the owner calls "today": at 01:00, with Friday's shift running, still Friday."""
+    for day in (now.date(), now.date() - timedelta(days=1)):
+        shift = schedule.shift(day)
+        if shift and shift[0] <= now < shift[1]:
+            return day
+    return now.date()
+
+
+def day_text(day: date, lang: str) -> str:
+    return f"{opening_hours.weekday_name(day.weekday(), lang)}, {day:%d.%m.}"
+
+
+def closures(rows: list, schedule: opening_hours.Schedule, now: datetime, lang: str) -> list:
+    """The closures that still matter, as {"id", "text"}."""
+    shown = []
+    for row in rows:
+        if row["first_day"]:
+            first, last = date.fromisoformat(row["first_day"]), date.fromisoformat(row["last_day"])
+            # Yesterday still counts while the shift it removed would be running.
+            if last < now.date() and not (last == now.date() - timedelta(days=1)
+                                          and schedule.regular_end(last) > now):
+                continue
+            label = day_text(first, lang) + (f" – {day_text(last, lang)}" if last != first else "")
+        else:
+            ends = datetime.fromisoformat(row["ends_at"]).astimezone(schedule.tz)
+            if ends <= now:
+                continue
+            label = text("until", lang, when=opening_hours.clock(ends))
+        shown.append({"id": row["id"], "text": label})
+    return shown
+
+
+def status_view(restaurant: tenants.Restaurant, now: datetime, lang: str, closed_text) -> dict:
+    schedule = restaurant.schedule
+    shift, paused, opens = schedule.current_shift(now), schedule.is_paused(now), schedule.next_opening(now)
+    is_open = restaurant.active and schedule.is_open(now)
+    if not restaurant.active:
+        state, detail = "switched_off", text("switched_off_hint", lang)
+    elif is_open:
+        state = "open"
+        ends = shift[1].astimezone(schedule.tz)
+        # Shifts that follow each other without a gap (00:00-00:00 every day) never close.
+        detail = text("closes", lang, when=opening_hours.when_text(ends, now, lang)) \
+            if not schedule.is_open(shift[1]) else text("always_open", lang)
+    else:
+        state = "paused" if paused and shift else "closed"
+        detail = text("never_opens", lang) if opens is None else text(
+            "resumes" if state == "paused" else "opens", lang, when=opening_hours.when_text(opens, now, lang))
+
+    today = business_day(schedule, now)
+    days = []
+    for key, day in (("today", today), ("tomorrow", today + timedelta(days=1))):
+        own = schedule.shift(day)
+        if own and own[1] > now:  # otherwise there is nothing to close
+            days.append({"label": text(key, lang), "day": day.isoformat(), "text": day_text(day, lang)})
+    weekly = []
+    for weekday in range(7):
+        hours = schedule.hours(weekday)
+        weekly.append({"weekday": weekday, "name": opening_hours.weekday_name(weekday, lang),
+                       "hours": text("day_closed", lang) if hours is None
+                       else text("all_day", lang) if hours == ("00:00", "00:00") else " – ".join(hours)})
+    return {
+        "state": state, "detail": detail,
+        "can_pause": is_open or paused or (opens is not None and opens - now < PAUSE),
+        "days": days, "tomorrow": (now.date() + timedelta(days=1)).isoformat(), "min_day": today.isoformat(),
+        "max_day": (now.date() + CLOSE_AHEAD).isoformat(),
+        "closures": closures(db.list_closures(restaurant.id), schedule, now, lang),
+        "customer_reads": closed_text(restaurant, lang) if restaurant.active and not is_open else "",
+        "weekly": weekly, "min_order": f"{restaurant.min_order:.2f}".replace(".", "," if lang != "en" else "."),
+    }
+
+
+# ---------------------------------------------------------------------------
+# Form values
+# ---------------------------------------------------------------------------
+
+def parse_day(value: str):
+    """date from "YYYY-MM-DD", or None."""
+    if not re.fullmatch(r"\d{4}-\d{2}-\d{2}", value or "", re.ASCII):
+        return None
+    try:
+        return date.fromisoformat(value)
+    except ValueError:
+        return None
+
+
+def parse_amount(value: str):
+    """12.5 from "12,50", "12.5" or "12,50 €"; None if it is not such an amount."""
+    value = (value or "").replace("€", "").strip()
+    return float(value.replace(",", ".")) if re.fullmatch(r"\d{1,4}([.,]\d{1,2})?", value, re.ASCII) else None
+
+
+# ---------------------------------------------------------------------------
+# Pages
+# ---------------------------------------------------------------------------
+
+def create_blueprint(closed_text, base_url: str) -> Blueprint:
+    """`closed_text(restaurant, lang)`: what a customer is told while no orders are taken."""
+    secure_cookie = urlsplit(base_url).scheme != "http"  # http only works on this machine, see usable_base_url
+    bp = Blueprint("panel", __name__, url_prefix="/panel")
+
+    def page(template: str, status: int = 200, lang: str = None, **values):
+        lang = lang or g.lang
+        return render_template(f"panel/{template}.html", lang=lang, t=lambda key: text(key, lang),
+                               form_key=g.get("form_key", ""), **values), status
+
+    def visitor_lang() -> str:
+        return request.accept_languages.best_match(LANGS) or "de"
+
+    def logged_in(view):
+        """Resolve the session to its restaurant; check the form key of a POST."""
+        @wraps(view)
+        def wrapper(*args, **kwargs):
+            key = request.cookies.get(COOKIE, "")
+            restaurant_id = db.panel_session(digest(key)) if key else None
+            restaurant = tenants.for_id(restaurant_id) if restaurant_id else None
+            if restaurant is None:
+                return page("message", 401, visitor_lang(), message="log_in_first")
+            if request.method == "POST" and not hmac.compare_digest(
+                    request.form.get("key", "").encode(), form_key(key).encode()):
+                abort(403)
+            g.restaurant, g.session_key, g.form_key = restaurant, key, form_key(key)
+            g.lang = restaurant.owner_lang if restaurant.owner_lang in LANGS else "de"
+            return view(*args, **kwargs)
+        return wrapper
+
+    def done(what: str):
+        """Redirect after a change, so that reloading does not repeat it."""
+        return redirect(url_for("panel.status", done=what), 303)
+
+    def status_page(error: str = "", code: int = 200):
+        now = datetime.now(g.restaurant.tz)
+        what = request.args.get("done", "")
+        return page("status", code, restaurant=g.restaurant, error=error,
+                    done="done_" + what if what in DONE and not error else "",
+                    **status_view(g.restaurant, now, g.lang, closed_text))
+
+    @bp.after_request
+    def protect(response):
+        response.headers["Content-Security-Policy"] = (
+            "default-src 'none'; style-src 'self'; form-action 'self'; base-uri 'none'; frame-ancestors 'none'")
+        response.headers["Cache-Control"] = "no-store"
+        response.headers["Referrer-Policy"] = "same-origin"
+        response.headers["X-Content-Type-Options"] = "nosniff"
+        response.headers["X-Robots-Tag"] = "noindex"
+        return response
+
+    @bp.get("/login/<key>")
+    def login(key):
+        if not db.panel_login_valid(digest(key)):
+            return page("message", 410, visitor_lang(), message="log_in_first", heading="link_expired")
+        return page("login", lang=visitor_lang())
+
+    @bp.post("/login/<key>")
+    def start_session(key):
+        session_key = secrets.token_urlsafe(32)
+        if db.redeem_panel_login(digest(key), digest(session_key), SESSION_LIFETIME) is None:
+            return page("message", 410, visitor_lang(), message="log_in_first", heading="link_expired")
+        response = make_response(redirect(url_for("panel.status"), 303))
+        response.set_cookie(COOKIE, session_key, max_age=SESSION_LIFETIME, path="/panel",
+                            secure=secure_cookie, httponly=True, samesite="Lax")
+        return response
+
+    @bp.post("/logout")
+    @logged_in
+    def logout():
+        if request.form.get("all"):
+            db.end_panel_sessions(g.restaurant.id)
+        else:
+            db.end_panel_sessions(g.restaurant.id, digest(g.session_key))
+        response = make_response(page("message", message="log_in_first"))
+        response.delete_cookie(COOKIE, path="/panel")
+        return response
+
+    @bp.get("/", strict_slashes=False)
+    @logged_in
+    def status():
+        return status_page()
+
+    @bp.post("/pause")
+    @logged_in
+    def pause():
+        db.replace_pause(g.restaurant.id, PAUSE)
+        return done("paused")
+
+    @bp.post("/close")
+    @logged_in
+    def close():
+        first = parse_day(request.form.get("first"))
+        last = parse_day(request.form.get("last") or request.form.get("first"))
+        now = datetime.now(g.restaurant.tz)
+        if not first or not last or not \
+                business_day(g.restaurant.schedule, now) <= first <= last <= now.date() + CLOSE_AHEAD:
+            return status_page("error_dates", 400)
+        same = {"first_day": first.isoformat(), "last_day": last.isoformat()}
+        if not any(same.items() <= row.items() for row in db.list_closures(g.restaurant.id)):  # tapped twice
+            db.add_closed_days(g.restaurant.id, first, last)
+        return done("closed")
+
+    @bp.post("/reopen")
+    @logged_in
+    def reopen():
+        closure = request.form.get("closure", "")
+        if re.fullmatch(r"\d{1,15}", closure, re.ASCII):
+            db.remove_closure(g.restaurant.id, int(closure))
+        return done("removed")
+
+    @bp.get("/hours/<int:weekday>")
+    @logged_in
+    def hours(weekday):
+        if weekday > 6:
+            abort(404)
+        current = g.restaurant.schedule.hours(weekday)
+        return hours_page(weekday, current is None, *(current or ("11:00", "22:00")))
+
+    def hours_page(weekday, closed, open_time, close_time, error="", code=200):
+        return page("hours", code, restaurant=g.restaurant, error=error, weekday=weekday, closed=closed,
+                    name=opening_hours.weekday_name(weekday, g.lang), open_time=open_time, close_time=close_time)
+
+    @bp.post("/hours/<int:weekday>")
+    @logged_in
+    def save_hours(weekday):
+        if weekday > 6:
+            abort(404)
+        closed = bool(request.form.get("closed"))
+        times = request.form.get("open", ""), request.form.get("close", "")
+        try:
+            if not closed and not all(times):
+                raise ValueError("times missing")
+            db.set_opening_hours(g.restaurant.id, weekday, *((None, None) if closed else times))
+        except ValueError:
+            return hours_page(weekday, closed, *times, "error_hours", 400)
+        return done("hours")
+
+    @bp.post("/min-order")
+    @logged_in
+    def min_order():
+        amount = parse_amount(request.form.get("amount"))
+        if amount is None or amount > MAX_MIN_ORDER:
+            return status_page("error_min_order", 400)
+        db.update_restaurant(g.restaurant.id, min_order=amount)
+        return done("min_order")
+
+    return bp

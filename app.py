@@ -30,6 +30,7 @@ import menu_lists
 import opening_hours
 import order_flow
 import owner_commands
+import panel
 import tenants
 import whatsapp_cloud
 
@@ -865,6 +866,8 @@ def handle_owner_message(restaurant: tenants.Restaurant, incoming: str, reply_id
         action = owner_commands.ACCEPT if tap[0] == "accept" else owner_commands.REJECT
         command = {"action": action, "order_id": tap[1], "eta": tap[2]}
     else:
+        if owner_commands.is_panel(incoming):
+            return panel.login_message(restaurant, PUBLIC_BASE_URL, lang)
         command = owner_commands.parse(incoming)
     if command is None:
         return owner_commands.owner_text("help", lang)
@@ -1651,6 +1654,9 @@ def webhook():
             ensure_worker()
             _wakeup.set()
     return "", 200
+
+
+app.register_blueprint(panel.create_blueprint(closed_text, PUBLIC_BASE_URL))
 
 
 @app.route("/", methods=["GET"])

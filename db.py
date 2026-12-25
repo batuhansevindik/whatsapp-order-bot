@@ -26,7 +26,7 @@ DEFAULT_DB_PATH = os.path.join(os.path.dirname(os.path.abspath(__file__)), "data
 
 _db_path = os.environ.get("DB_PATH") or DEFAULT_DB_PATH
 
-SCHEMA_VERSION = 6
+SCHEMA_VERSION = 7
 
 SCHEMA = """
 CREATE TABLE IF NOT EXISTS restaurants (
@@ -100,6 +100,18 @@ CREATE TABLE IF NOT EXISTS unavailable_items (
     menu_item_id   INTEGER NOT NULL,
     until          TEXT,                   -- ISO-8601, UTC; NULL = until someone sells it again
     PRIMARY KEY (restaurant_id, menu_item_id)
+);
+
+-- Access to the owner's panel (panel.py). Only hashes of the keys. A login
+-- link is used up by the session it starts. Both count only while the
+-- restaurant still has the owner number they were made for.
+CREATE TABLE IF NOT EXISTS panel_sessions (
+    key_hash       TEXT PRIMARY KEY,
+    restaurant_id  INTEGER NOT NULL REFERENCES restaurants(id),
+    kind           TEXT NOT NULL CHECK (kind IN ('login', 'session')),
+    owner_phone    TEXT NOT NULL,
+    created_at     TEXT NOT NULL,
+    expires_at     TEXT NOT NULL
 );
 
 -- Menus are versioned JSON documents (same shape as menu.json). Exactly one
@@ -543,6 +555,15 @@ def add_pause(restaurant_id: int, duration: timedelta) -> int:
              (now + duration).isoformat(timespec="seconds"), _stamp())).lastrowid
 
 
+def replace_pause(restaurant_id: int, duration: timedelta) -> int:
+    """Like add_pause, but instead of the pauses there are: tapping twice leaves one to remove."""
+    closure_id = add_pause(restaurant_id, duration)
+    with connect() as conn:
+        conn.execute("DELETE FROM closures WHERE restaurant_id = ? AND starts_at IS NOT NULL AND id < ?",
+                     (restaurant_id, closure_id))
+    return closure_id
+
+
 def list_closures(restaurant_id: int) -> list:
     """All closures of this restaurant, past ones too, oldest first."""
     with connect() as conn:
@@ -555,6 +576,66 @@ def remove_closure(restaurant_id: int, closure_id: int) -> bool:
     with connect() as conn:
         return conn.execute("DELETE FROM closures WHERE restaurant_id = ? AND id = ?",
                             (restaurant_id, closure_id)).rowcount == 1
+
+
+# ---------------------------------------------------------------------------
+# Panel login and sessions. The two lookups by key resolve the restaurant,
+# like restaurant_for_phone_number_id does for a message.
+# ---------------------------------------------------------------------------
+
+_PANEL_KEY = ("FROM panel_sessions AS p JOIN restaurants AS r ON r.id = p.restaurant_id "
+              "WHERE p.key_hash = ? AND p.kind = ? AND p.expires_at > ? AND p.owner_phone = r.owner_phone")
+
+
+def create_panel_login(restaurant_id: int, key_hash: str, lifetime: timedelta) -> None:
+    """Store a login link. It replaces an older unused one; expired rows are removed on the way."""
+    now = _now()
+    with connect() as conn:
+        conn.execute("DELETE FROM panel_sessions WHERE expires_at <= ?", (now.isoformat(timespec="seconds"),))
+        conn.execute("DELETE FROM panel_sessions WHERE restaurant_id = ? AND kind = 'login'", (restaurant_id,))
+        conn.execute(
+            "INSERT INTO panel_sessions (key_hash, restaurant_id, kind, owner_phone, created_at, expires_at) "
+            "SELECT ?, id, 'login', owner_phone, ?, ? FROM restaurants WHERE id = ?",
+            (key_hash, _stamp(), (now + lifetime).isoformat(timespec="seconds"), restaurant_id))
+
+
+def panel_login_valid(key_hash: str) -> bool:
+    """Could this link still be used? Looking does not use it up."""
+    with connect() as conn:
+        return conn.execute(f"SELECT 1 {_PANEL_KEY}", (key_hash, "login", _stamp())).fetchone() is not None
+
+
+def redeem_panel_login(key_hash: str, session_hash: str, lifetime: timedelta):
+    """Turn a login link into a session, once. Returns the restaurant's id, or None."""
+    now = _now()
+    with connect() as conn:
+        conn.execute("BEGIN IMMEDIATE")  # two taps at the same moment: one session
+        row = conn.execute(f"SELECT p.restaurant_id, p.owner_phone {_PANEL_KEY}",
+                           (key_hash, "login", _stamp())).fetchone()
+        if row is None:
+            return None
+        conn.execute("DELETE FROM panel_sessions WHERE key_hash = ?", (key_hash,))
+        conn.execute(
+            "INSERT INTO panel_sessions (key_hash, restaurant_id, kind, owner_phone, created_at, expires_at) "
+            "VALUES (?, ?, 'session', ?, ?, ?)",
+            (session_hash, row["restaurant_id"], row["owner_phone"], _stamp(),
+             (now + lifetime).isoformat(timespec="seconds")))
+        return row["restaurant_id"]
+
+
+def panel_session(key_hash: str):
+    """The id of the restaurant this session belongs to, or None."""
+    with connect() as conn:
+        row = conn.execute(f"SELECT p.restaurant_id {_PANEL_KEY}", (key_hash, "session", _stamp())).fetchone()
+        return row["restaurant_id"] if row else None
+
+
+def end_panel_sessions(restaurant_id: int, key_hash: str = None) -> None:
+    """Log out one session, or (without key_hash) all of them and an open login link."""
+    with connect() as conn:
+        conn.execute("DELETE FROM panel_sessions WHERE restaurant_id = ?"
+                     + (" AND key_hash = ?" if key_hash else ""),
+                     (restaurant_id, key_hash) if key_hash else (restaurant_id,))
 
 
 # ---------------------------------------------------------------------------

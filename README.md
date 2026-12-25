@@ -50,6 +50,8 @@ source of truth for money.
 - Answers "where is my food?" with the status of the last order.
 - Adds a note or a corrected address sent after confirming ("nut allergy!") to
   the order already sent and tells the restaurant.
+- Gives the owner a settings page for the phone: stop orders for an hour, a day or
+  a holiday, change the weekly hours and the minimum order (see "Owner panel").
 - Serves many restaurants from one deployment. Each restaurant has its own
   WhatsApp number, menu, hours, owner and order numbers; see "Restaurants".
 - Keeps per-customer conversation history in SQLite (last 10 messages), so
@@ -152,6 +154,7 @@ not answered.
 | `restaurant_senders` | the WhatsApp number(s) routed to it with their Meta `phone_number_id`; a number can be moved or retired |
 | `opening_hours` | own hours of single weekdays; other days use the restaurant's general hours |
 | `closures` | closed days, or a pause of up to 24 hours; always with an end |
+| `panel_sessions` | login links and sessions of the owner panel, only as hashes |
 | `unavailable_items` | sold-out products, for today or until they are back |
 | `menus` | versioned menu documents (same shape as `menu.json`), one active |
 | `conversations` | keyed by (restaurant, customer): the same person can order at two restaurants |
@@ -232,6 +235,25 @@ next shift of that calendar day. The command prints the exact end. Orders alread
 The usage report is our own count (outbound messages by kind: text, list,
 document, template). Meta's billing in WhatsApp Manager stays authoritative
 for message fees.
+
+## Owner panel
+
+The owner writes `panel` to the bot from the number set as `owner_phone` and gets a
+link to `PUBLIC_BASE_URL/panel`. There is no password:
+
+- The link works once, for 10 minutes; a new link replaces the old one. Opening
+  it only shows a button, so WhatsApp's link preview does not use it up.
+- The phone then stays logged in for 30 days. Changing `owner_phone` ends all
+  sessions; the page can also log out all phones.
+- Whoever holds the owner's WhatsApp can get in, so the page shows no customer data.
+
+On the page the owner can stop orders for an hour, today, tomorrow or a range of
+days, take that back, set the hours of each weekday and the minimum order (up
+to 200 €). Changes count from the customer's next message. Menu, campaigns and
+savings follow; until then they are changed with `admin.py`.
+
+If the server's access log is kept, a login link stays in it (useless after it was
+used or after 10 minutes).
 
 ## Menu as list messages
 
@@ -513,7 +535,7 @@ Fill in `.env`:
 | `META_SIGNATURE_CHECK` | `on` (default) rejects POSTs without a valid `X-Hub-Signature-256` with 403. Set `off` only for local testing |
 | `ANTHROPIC_API_KEY` | Anthropic Console → Settings → API Keys |
 | `DB_PATH` | SQLite file, default `data/bot.db` |
-| `PUBLIC_BASE_URL` | Public base URL of the app, e.g. `https://bot.example.com`; only needed for PDFs in `static/menus/` |
+| `PUBLIC_BASE_URL` | Public base URL of the app, e.g. `https://bot.example.com`; needed for the owner panel (https only) and PDFs in `static/menus/` |
 | `INBOX_MODE` | `thread` (default): a background worker handles messages. `sync`: handled inside the webhook request (tests, debugging) |
 
 `.env` is git-ignored; real credentials never enter the repository.
