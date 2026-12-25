@@ -10,6 +10,11 @@ Admin CLI: add restaurants, route numbers, import menus, read usage.
     python admin.py add-sender --slug lezzet-bochum --sender +4923499999 --phone-number-id 987...
     python admin.py remove-sender --sender +4923412345
     python admin.py list
+    python admin.py set-hours --slug lezzet-bochum mon=closed fri=11:00-02:00 sat=default
+    python admin.py close --slug lezzet-bochum --from 2026-12-31 --to 2027-01-02
+    python admin.py close --slug lezzet-bochum --minutes 60
+    python admin.py closures --slug lezzet-bochum
+    python admin.py reopen --slug lezzet-bochum --id 3
     python admin.py usage --slug lezzet-bochum --month 2026-12
     python admin.py import-legacy-orders --slug lezzet-bochum
 
@@ -21,9 +26,10 @@ import getpass
 import json
 import re
 import sys
-from datetime import datetime, timezone
+from datetime import date, datetime, timedelta, timezone
 
 import db
+import opening_hours
 import tenants
 
 SETTABLE = [f for f in db.RESTAURANT_FIELDS
@@ -148,6 +154,91 @@ def cmd_set(args) -> None:
     print(f"{args.slug} updated: {', '.join(fields)}")
 
 
+def cmd_set_hours(args) -> None:
+    """Hours of single weekdays: mon=closed, fri=11:00-02:00, sat=default (= open_time/close_time)."""
+    row = restaurant_or_fail(args.slug)
+    changes = []
+    for pair in args.pairs:
+        key, _, value = pair.partition("=")
+        if key not in opening_hours.DAY_KEYS or not value:
+            fail(f"use day=closed, day=11:00-23:00 or day=default with day one of: "
+                 f"{', '.join(opening_hours.DAY_KEYS)}")
+        times = (None, None)
+        if value not in ("closed", "default"):
+            open_time, _, close_time = value.partition("-")
+            times = (open_time, close_time)
+            try:
+                opening_hours.check_times(*times)
+            except ValueError as exc:
+                fail(f"{key}: {exc}")
+        changes.append((opening_hours.DAY_KEYS.index(key), value, times))
+    for weekday, value, times in changes:
+        if value == "default":
+            db.clear_opening_hours(row["id"], weekday)
+        else:
+            db.set_opening_hours(row["id"], weekday, *times)
+    weekly = db.get_opening_hours(row["id"])
+    general = f"{row['open_time']}-{row['close_time']}" if row["open_time"] else "all day"
+    for weekday, key in enumerate(opening_hours.DAY_KEYS):
+        times = weekly.get(weekday)
+        print(f"  {key}  " + (f"{general} (default)" if times is None
+                              else f"{times[0]}-{times[1]}" if times[0] else "closed"))
+
+
+def parse_day(value: str) -> date:
+    try:
+        return date.fromisoformat(value)
+    except ValueError:
+        fail(f"dates must look like 2026-12-31, got {value!r}")
+
+
+def cmd_close(args) -> None:
+    row = restaurant_or_fail(args.slug)
+    if (args.minutes is None) == (args.first is None) or (args.last and not args.first):
+        fail("use --from DATE [--to DATE], or --minutes N")
+    try:
+        if args.minutes is not None:
+            closure_id = db.add_pause(row["id"], timedelta(minutes=args.minutes))
+            print(f"{args.slug} takes no orders for {args.minutes} minutes (closure {closure_id})")
+            return
+        first = parse_day(args.first)
+        last = parse_day(args.last) if args.last else first
+        if first < datetime.now(tenants.ZoneInfo(row["timezone"])).date():
+            fail("the first closed day is in the past")
+        closure_id = db.add_closed_days(row["id"], first, last)
+    except ValueError as exc:
+        fail(str(exc))
+    print(f"{args.slug} is closed {first} to {last} (closure {closure_id})")
+
+
+def cmd_closures(args) -> None:
+    row = restaurant_or_fail(args.slug)
+    tz = tenants.ZoneInfo(row["timezone"])
+    now = datetime.now(timezone.utc)
+    shown = 0
+    for c in db.list_closures(row["id"]):
+        if c["first_day"]:
+            if date.fromisoformat(c["last_day"]) < now.astimezone(tz).date():
+                continue
+            text = f"{c['first_day']} to {c['last_day']}"
+        else:
+            ends = datetime.fromisoformat(c["ends_at"])
+            if ends <= now:
+                continue
+            text = f"paused until {ends.astimezone(tz):%Y-%m-%d %H:%M}"
+        print(f"{c['id']:>4}  {text}")
+        shown += 1
+    if not shown:
+        print("no closures")
+
+
+def cmd_reopen(args) -> None:
+    row = restaurant_or_fail(args.slug)
+    if not db.remove_closure(row["id"], args.id):
+        fail(f"{args.slug} has no closure {args.id}")
+    print(f"closure {args.id} removed")
+
+
 def cmd_set_token(args) -> None:
     """A restaurant whose number is in its own WhatsApp Business Account sends with its own token."""
     row = restaurant_or_fail(args.slug)
@@ -248,6 +339,27 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--slug", required=True)
     p.add_argument("pairs", nargs="+", metavar="key=value")
     p.set_defaults(func=cmd_set)
+
+    p = sub.add_parser("set-hours", help="hours per weekday: mon=closed fri=11:00-02:00 sat=default")
+    p.add_argument("--slug", required=True)
+    p.add_argument("pairs", nargs="+", metavar="day=hours")
+    p.set_defaults(func=cmd_set_hours)
+
+    p = sub.add_parser("close", help="closed days, or a pause from now on")
+    p.add_argument("--slug", required=True)
+    p.add_argument("--from", dest="first", metavar="YYYY-MM-DD", help="first closed day")
+    p.add_argument("--to", dest="last", metavar="YYYY-MM-DD", help="last closed day (default: the first)")
+    p.add_argument("--minutes", type=int, help="no orders for this many minutes from now (up to 1440)")
+    p.set_defaults(func=cmd_close)
+
+    p = sub.add_parser("closures", help="list current and planned closures")
+    p.add_argument("--slug", required=True)
+    p.set_defaults(func=cmd_closures)
+
+    p = sub.add_parser("reopen", help="remove a closure")
+    p.add_argument("--slug", required=True)
+    p.add_argument("--id", type=int, required=True)
+    p.set_defaults(func=cmd_reopen)
 
     p = sub.add_parser("set-token", help="own Meta token (number in the restaurant's own WABA)")
     p.add_argument("--slug", required=True)

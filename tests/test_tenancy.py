@@ -53,6 +53,8 @@ TENANT_FUNCTIONS = [
     "usage_summary", "save_menu", "get_active_menu", "import_legacy_orders", "enqueue_inbound",
     "finish_inbound", "inbox_counts", "primary_sender", "latest_order", "schedule_followup",
     "restaurant_row_for_sending", "amend_order", "set_update_notice", "order_for_update_wamid",
+    "set_opening_hours", "clear_opening_hours", "get_opening_hours", "add_closed_days", "add_pause",
+    "list_closures", "remove_closure",
 ]
 
 
@@ -307,6 +309,21 @@ def test_opening_hours_use_each_restaurants_own_time_zone(b):
     at = datetime(2026, 12, 7, 23, 0, tzinfo=timezone.utc)  # Berlin 00:00, New York 18:00
     assert not app.is_within_working_hours(restaurant(), at)
     assert not app.is_within_working_hours(restaurant(B_PNID), at)
+
+
+def test_closures_and_weekday_hours_are_per_restaurant(b):
+    monday = datetime(2026, 12, 7, 12, 0)
+    closure = db.add_closed_days(b, monday.date(), monday.date())
+    assert restaurant().schedule.is_open(monday) and not restaurant(B_PNID).schedule.is_open(monday)
+    assert db.list_closures(RID) == [] and not db.remove_closure(RID, closure)
+    assert db.remove_closure(b, closure) and restaurant(B_PNID).schedule.is_open(monday)
+
+    db.set_opening_hours(b, 0)  # closed on Mondays
+    db.clear_opening_hours(RID, 0)
+    assert db.get_opening_hours(RID) == {} and db.get_opening_hours(b) == {0: (None, None)}
+    assert restaurant().schedule.is_open(monday) and not restaurant(B_PNID).schedule.is_open(monday)
+    db.add_pause(b, timedelta(minutes=30))
+    assert restaurant().schedule.pauses == [] and len(restaurant(B_PNID).schedule.pauses) == 1
 
 
 def test_minimum_order_comes_from_the_restaurant(b):

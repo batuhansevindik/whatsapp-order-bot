@@ -19,6 +19,8 @@ Uber Eats. Current target: an MVP that one real restaurant can use daily.
 - `admin.py` — CLI: add restaurant, numbers, menu import, settings, usage.
 - `order_flow.py` — the order state machine
   (`CART → VARIANT → ADDRESS → CONFIRM → DONE`). No Flask/HTTP/DB imports.
+- `opening_hours.py` — when orders are taken: hours per weekday, closed days, pauses. Pure date logic; a shift
+  belongs to the day it starts on.
 - `owner_commands.py` — owner replies (`kabul 12 30`, `red 12`) and the customer's cancel command.
 - `db.py` — all SQL (SQLite): restaurants, senders, menus, conversations, orders, inbox, usage. Path: `DB_PATH`, default `data/bot.db`.
 - `menu.json` — sample menu; imported into the DB with `admin.py`, not read at runtime.

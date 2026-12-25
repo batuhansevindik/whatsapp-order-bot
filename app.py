@@ -26,6 +26,7 @@ import anthropic
 
 import db
 import menu_lists
+import opening_hours
 import order_flow
 import owner_commands
 import tenants
@@ -218,12 +219,16 @@ MESSAGES = {
         "en": "Your order has been cancelled and your cart has been emptied. "
               "You can place a new order anytime.",
     },
-    # {open} / {close} placeholders are filled with the working hours.
     "closed": {
-        "de": "Wir haben derzeit geschlossen. Unsere Öffnungszeiten sind von "
-              "{open} bis {close} Uhr.",
-        "tr": "Şu anda kapalıyız. Çalışma saatlerimiz {open} - {close} arasındadır.",
-        "en": "We are currently closed. Our opening hours are from {open} to {close}.",
+        "de": "Wir haben derzeit geschlossen.",
+        "tr": "Şu anda kapalıyız.",
+        "en": "We are currently closed.",
+    },
+    # {when} comes from opening_hours.when_text ("morgen um 11:00 Uhr").
+    "closed_until": {
+        "de": "Wir haben derzeit geschlossen. Wir öffnen wieder {when}.",
+        "tr": "Şu anda kapalıyız. Tekrar açılış: {when}.",
+        "en": "We are currently closed. We open again {when}.",
     },
     "paused": {
         "de": "Wir nehmen derzeit keine Bestellungen über WhatsApp an.",
@@ -328,30 +333,20 @@ def detect_sender_language(restaurant: tenants.Restaurant, sender: str, incoming
 
 def is_within_working_hours(restaurant: tenants.Restaurant, now: datetime = None) -> bool:
     """
-    Return whether the restaurant is open now, in its own time zone (never the
-    server's). Open from `open` (inclusive) until `close` (exclusive). If close
-    is earlier than open (e.g. 17:00-02:00), the range crosses midnight.
-    Without opening hours the restaurant is always open.
-
-    `now` can be passed for testing: an aware datetime is converted to the
-    restaurant's zone, a naive one is taken as restaurant-local time.
+    Does the restaurant take orders now, in its own time zone (never the
+    server's)? Hours per weekday, closed days and pauses: opening_hours.py.
+    `now` can be passed for testing (a naive one is restaurant-local time).
     """
-    working_hours = restaurant.menu.get("working_hours")
-    if not working_hours:
-        return True
+    return restaurant.schedule.is_open(now)
 
-    tz = restaurant.tz
-    if now is None:
-        now = datetime.now(tz)
-    elif now.tzinfo is not None:
-        now = now.astimezone(tz)
 
-    open_t = datetime.strptime(working_hours["open"], "%H:%M").time()
-    close_t = datetime.strptime(working_hours["close"], "%H:%M").time()
-    t = now.time()
-    if open_t <= close_t:
-        return open_t <= t < close_t
-    return t >= open_t or t < close_t
+def closed_text(restaurant: tenants.Restaurant, lang: str) -> str:
+    """Closed, and when it opens again (if it does within about a year)."""
+    now = datetime.now(restaurant.tz)
+    opens = restaurant.schedule.next_opening(now)
+    if opens is None:
+        return msg("closed", lang)
+    return msg("closed_until", lang, when=opening_hours.when_text(opens, now, lang))
 
 
 # ---------------------------------------------------------------------------
@@ -1242,9 +1237,8 @@ def handle_message(restaurant: tenants.Restaurant, sender: str, incoming: str,
     # Working-hours check — if closed, reject without calling Claude, except for
     # an order still open: "Nussallergie!" just after closing must reach the kitchen.
     if not is_within_working_hours(restaurant):
-        wh = restaurant.menu.get("working_hours", {})
         logger.info("Message outside working hours (%s).", restaurant.slug)
-        body = msg("closed", lang, open=wh.get("open"), close=wh.get("close"))
+        body = closed_text(restaurant, lang)
         session = load_session(restaurant, sender, lang)
         sent = None if reply_id else open_sent_order(restaurant, sender)
         if sent:
@@ -1258,7 +1252,7 @@ def handle_message(restaurant: tenants.Restaurant, sender: str, incoming: str,
             answer, _ = apply_to_sent_order(restaurant, sent, session, extraction, incoming, lang, closed=True)
             if answer:
                 if extraction.get("add_items"):
-                    answer += "\n" + msg("closed", lang, open=wh.get("open"), close=wh.get("close"))
+                    answer += "\n" + closed_text(restaurant, lang)
                 return [{"body": answer}]
         order = db.latest_order(restaurant.id, sender, RECENT_ORDER)
         if order:  # ordered shortly before closing and asks about it now
