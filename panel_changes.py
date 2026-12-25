@@ -26,6 +26,11 @@ TEXTS = {
     "done_undone": {"tr": "Geri alındı: {change}", "de": "Rückgängig gemacht: {change}", "en": "Undone: {change}"},
     "in_campaign": {"tr": "Kampanya: {names}", "de": "Aktion: {names}", "en": "Campaign: {names}"},
     "campaign_off": {"tr": "{name} (kapalı)", "de": "{name} (ausgeschaltet)", "en": "{name} (switched off)"},
+    "still_off": {"tr": "hâlâ kapalı", "de": "weiter ausgeschaltet", "en": "still switched off"},
+    "is_on": {"tr": "Açık", "de": "An", "en": "On"},
+    "is_off": {"tr": "Kapalı", "de": "Aus", "en": "Off"},
+    "is_expired": {"tr": "Süresi doldu", "de": "Abgelaufen", "en": "Expired"},
+    "is_later": {"tr": "Henüz başlamadı", "de": "Startet später", "en": "Starts later"},
     "bundle_price": {"tr": "{name} {price} (ayrı ayrı {regular})", "de": "{name} {price} (einzeln {regular})",
                      "en": "{name} {price} (separately {regular})"},
     "nothing_changed": {"tr": "Değişiklik yok, menü aynı.", "de": "Nichts geändert, die Karte ist wie zuvor.",
@@ -111,7 +116,10 @@ def describe(change: dict, menu: dict, lang: str) -> str:
         return pair(kind, d["old"], d["new"])
     if kind.startswith("campaign_"):
         old = d.get("old") or d
-        return text("log_" + kind, lang, name=names_text([d["names"]], lang), when=when_text(d, lang),
+        when = when_text(d, lang)
+        if kind == "campaign_changed" and d.get("off"):  # changed, but it still does not count
+            when += ", " + text("still_off", lang)
+        return text("log_" + kind, lang, name=names_text([d["names"]], lang), when=when,
                     old=names_text([old["names"]], lang), old_when=when_text(old, lang))
     if kind == "changed":
         line = text("log_changed", lang, name=d["name"], what="; ".join(pair(f, *v) for f, v in d["fields"].items()))
@@ -132,6 +140,15 @@ def bundle_text(bundle: dict, menu: dict, lang: str) -> str:
         return text("campaign_off", lang, name=name)
     return text("bundle_price" if bundle["own_name"] else "discount_text", lang, name=name, **{
         k: order_flow.money(menu, bundle[k], lang) for k in ("price", "regular")})
+
+
+def campaign_text(rule: dict, menu: dict, lang: str) -> str:
+    """The name of a campaign, and for a bundle what its products cost without it."""
+    name = campaigns.rule_name(rule, lang, menu)
+    if rule["type"] != "bundle":
+        return name
+    return bundle_text({"names": {"de": name}, "own_name": bool(rule.get("name")), "active": True,
+                        "price": float(rule["price"]), "regular": campaigns.regular_price(menu, rule)}, menu, lang)
 
 
 def percent_text(value: float, lang: str) -> str:

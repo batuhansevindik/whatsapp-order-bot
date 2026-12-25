@@ -5,16 +5,18 @@ key come from panel.py, which adds these routes to its blueprint.
 """
 
 import re
+from datetime import date, datetime
 
 from flask import g, request
 
 import allergens
+import campaign_edit
 import campaigns
 import db
 import menu_edit
 import order_flow
 import tenants
-from panel_changes import bundle_text
+from panel_changes import campaign_text
 from panel_changes import text as change_text
 
 TEXTS = {
@@ -167,13 +169,15 @@ def menu_view(restaurant: tenants.Restaurant, lang: str) -> list:
     return shown
 
 
-def campaigns_text(menu: dict, item_id: int, lang: str) -> str:
+def campaigns_text(menu: dict, item_id: int, today: date, lang: str) -> str:
     """The campaigns a product is part of, for its form ("" = none)."""
-    shown = [bundle_text(b, menu, lang) for b in menu_edit.bundles_with(menu, item_id)]
+    shown = []
     for rule in menu_edit.campaigns_with(menu, item_id):
-        if rule.get("type") != "bundle":
-            name = campaigns.rule_name(rule, lang, menu)
-            shown.append(name if rule.get("active") is not False else change_text("campaign_off", lang, name=name))
+        state = campaign_edit.state(rule, today)
+        name = campaigns.rule_name(rule, lang, menu)
+        shown.append(campaign_text(rule, menu, lang) if state == "is_on"
+                     else change_text("campaign_off", lang, name=name) if state == "is_off"
+                     else f"{name} ({change_text(state, lang)})")
     return change_text("in_campaign", lang, names=", ".join(shown)) if shown else ""
 
 
@@ -254,7 +258,8 @@ def add_routes(bp, logged_in, page, go, changes, stored_pdf_url) -> None:
                         for c in menu_edit.category_ids(g.restaurant.menu)],
             groups=[(key, [(c, re.sub(r" \(gluten\)", "", allergens.names([c], g.lang), flags=re.I)) for c in codes])
                     for key, codes in GROUPS],
-            in_campaign=campaigns_text(g.restaurant.menu, item_id, g.lang) if item else "")
+            in_campaign=campaigns_text(
+                g.restaurant.menu, item_id, datetime.now(g.restaurant.tz).date(), g.lang) if item else "")
 
     @bp.get("/menu/new")
     @logged_in

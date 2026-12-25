@@ -745,7 +745,9 @@ def change_menu(restaurant_id: int, change):
                        coalesce((SELECT max(i.menu_item_id) FROM order_items AS i JOIN orders AS o
                                  ON o.id = i.order_id WHERE o.restaurant_id = ?), 0))
             """, (restaurant_id, restaurant_id)).fetchone()[0]
-        result = change(json.loads(base["json"]), used + 1)
+        currency = conn.execute("SELECT currency FROM restaurants WHERE id = ?", (restaurant_id,)).fetchone()[0]
+        # The setting counts, whatever the file said: the change is described in this currency.
+        result = change({**json.loads(base["json"]), "currency": currency}, used + 1)
         if result is None:
             return None
         menu, kind, details = result

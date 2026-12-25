@@ -2,14 +2,14 @@
 Changes to the campaigns of a menu document made in the owner's panel. Pure,
 like menu_edit.py: every function returns a new document.
 
-A campaign is found by its place in the list and by its fingerprint (`seen`):
-imported ones may have no id, and an old page must not change another one.
+A campaign is found by its place in the list and by its key (`seen`): imported
+ones may have no id, and an old page must not change another one.
 """
 
 import copy
 import hashlib
 import json
-from datetime import date
+from datetime import date, timedelta
 
 import campaigns
 from menu_edit import MAX_PRICE, Refused, names
@@ -18,26 +18,32 @@ TYPES = ("bundle", "free_item", "percent")
 MAX_CAMPAIGNS = 20
 MAX_QTY = 20
 FIELDS = {"bundle": ("items", "price"), "free_item": ("item_ids", "min_subtotal"), "percent": ("percent", "min_subtotal")}
-BIG_DISCOUNT = 0.5  # more has to be confirmed: probably a typo (1,50 for 15,00)
+BIG_DISCOUNT = 0.5  # more has to be confirmed: a typo (1,50 for 15,00) or campaigns that add up
+
+
+def _day(value):
+    return date.fromisoformat(value).isoformat() if value else None  # an imported "20261231" fits no date field
 
 
 def values_of(rule: dict) -> dict:
     """What the owner can change of a campaign."""
-    values = {"type": rule["type"], "days": campaigns.weekdays(rule), "valid_until": rule.get("valid_until") or None}
+    values = {"type": rule["type"], "days": campaigns.weekdays(rule),
+              "valid_from": _day(rule.get("valid_from")), "valid_until": _day(rule.get("valid_until"))}
     if rule["type"] == "bundle":
-        units = {}
-        for part in rule.get("items") or []:
-            units[int(part["id"])] = units.get(int(part["id"]), 0) + int(part.get("qty", 1))
-        return {**values, "items": [[i, n] for i, n in units.items()], "price": float(rule["price"])}
+        return {**values, "items": [[i, n] for i, n in campaigns.bundle_units(rule).items()], "price": float(rule["price"])}
     values["min_subtotal"] = float(rule.get("min_subtotal") or 0)
     if rule["type"] == "free_item":
         return {**values, "item_ids": sorted({int(i) for i in rule.get("item_ids") or []})}
     return {**values, "percent": float(rule["percent"])}
 
 
-def fingerprint(values: dict) -> str:
-    """The same for "on" and "off": switching a campaign is not a change of it."""
+def fingerprint(values) -> str:
     return hashlib.sha256(json.dumps(values, sort_keys=True).encode()).hexdigest()[:16]
+
+
+def key_of(rule: dict) -> str:
+    """Which campaign a page is about. The same for "on" and "off": switching a campaign is not a change of it."""
+    return fingerprint([rule.get("id"), rule.get("name"), values_of(rule)])
 
 
 def rules_of(document: dict) -> list:
@@ -46,26 +52,54 @@ def rules_of(document: dict) -> list:
 
 def find(document: dict, number: int, seen: str):
     """The place of the campaign a page was about, also if others were added or deleted since; or None."""
-    same = [n for n, rule in enumerate(rules_of(document)) if fingerprint(values_of(rule)) == seen]
+    same = [n for n, rule in enumerate(rules_of(document)) if key_of(rule) == seen]
     return number if number in same else same[0] if same else None
 
 
-def expired(rule: dict, today: date) -> bool:
-    return bool(rule.get("valid_until")) and date.fromisoformat(rule["valid_until"]) < today
+def state(rule: dict, today: date) -> str:
+    """is_on, is_off, is_expired or is_later (switched on, starts in the future)."""
+    values = values_of(rule)
+    if rule.get("active") is False:
+        return "is_off"
+    if values["valid_until"] and values["valid_until"] < today.isoformat():
+        return "is_expired"
+    return "is_later" if values["valid_from"] and values["valid_from"] > today.isoformat() else "is_on"
 
 
-def biggest_discount(document: dict, values: dict) -> float:
-    """The share of the normal price that a customer can save, at most (0 to 1)."""
-    if values["type"] == "percent":
-        return values["percent"] / 100
-    if values["type"] == "bundle":
-        return 1 - values["price"] / campaigns.regular_price(document, _rule(values))
-    prices = [float(i["price"]) for i in document["items"] if int(i["id"]) in values["item_ids"]]
-    return max(prices) / max(values["min_subtotal"], 0.01)
+def _counts_together(today: date, weekday: int, *many) -> bool:
+    """Is there still a day, on this weekday, on which campaigns with all these values count?"""
+    if any(v["days"] and weekday not in v["days"] for v in many):
+        return False
+    start = max([today] + [date.fromisoformat(v["valid_from"]) for v in many if v["valid_from"]])
+    first = start + timedelta(days=(weekday - start.weekday()) % 7)
+    return all(not v["valid_until"] or first.isoformat() <= v["valid_until"] for v in many)
 
 
-def check(document: dict, values: dict, today: date, confirmed: str = "") -> None:
-    """Raise Refused if a campaign with these values cannot run. `confirmed`: fingerprint of an allowed big discount."""
+def biggest_discount(document: dict, values: dict, others: list, today: date) -> float:
+    """
+    The share of the normal price that a customer can save at most (0 to 1) on a day this
+    campaign counts, together with the campaigns (values) in `others`.
+    """
+    prices = {int(i["id"]): float(i["price"]) for i in document["items"]}
+    biggest = 0.0
+    for weekday in range(7):
+        together = [values] + [o for o in others if _counts_together(today, weekday, values, o)]
+        if not _counts_together(today, weekday, values):
+            continue
+        bundles = [1 - v["price"] / campaigns.regular_price(document, _rule(v)) for v in together if v["type"] == "bundle"]
+        paid = 1 - max(bundles, default=0)
+        for v in together:
+            if v["type"] == "free_item":
+                paid -= max(prices[i] for i in v["item_ids"]) / max(v["min_subtotal"], 0.01)
+        for v in together:
+            if v["type"] == "percent":
+                paid *= 1 - v["percent"] / 100
+        biggest = max(biggest, 1 - paid)
+    return biggest
+
+
+def check_values(document: dict, values: dict, old: dict) -> None:
+    """Raise Refused if the fields of the form cannot be a campaign. `old`: the values before."""
     known = {int(i["id"]) for i in document["items"]}
     if values["type"] == "bundle":
         if not values["items"] or any(i not in known or not 1 <= qty <= MAX_QTY for i, qty in values["items"]):
@@ -80,13 +114,23 @@ def check(document: dict, values: dict, today: date, confirmed: str = "") -> Non
     elif values["type"] == "free_item":
         if not values["item_ids"] or not known.issuperset(values["item_ids"]):
             raise Refused("error_free_items")
-        if values["min_subtotal"] <= 0:
+        if values["min_subtotal"] <= 0 and old.get("min_subtotal") != 0:  # an imported one may have none
             raise Refused("error_minimum")
     elif values["percent"] is None or not 0 < values["percent"] < 100:
         raise Refused("error_percent")
-    if values["valid_until"] and date.fromisoformat(values["valid_until"]) < today:
+
+
+def check_running(document: dict, values: dict, others: list, today: date, confirmed: str) -> None:
+    """
+    Raise Refused if the campaign could never count, or would save customers more than
+    `BIG_DISCOUNT` together with `others` (rules). `confirmed`: the fingerprint of values for which that is right.
+    """
+    if values["valid_until"] and values["valid_until"] < today.isoformat():
         raise Refused("error_expired")
-    if biggest_discount(document, values) > BIG_DISCOUNT and confirmed != fingerprint(values):
+    if not any(_counts_together(today, weekday, values) for weekday in range(7)):
+        raise Refused("error_no_day")
+    running = [values_of(r) for r in others if r.get("active") is not False]
+    if confirmed != fingerprint(values) and biggest_discount(document, values, running, today) > BIG_DISCOUNT:
         raise Refused("error_discount_check")
 
 
@@ -97,14 +141,13 @@ def _rule(values: dict) -> dict:
         rule["items"] = [{"id": i, "qty": qty} for i, qty in values["items"]]
     if values["days"]:
         rule["days"] = [campaigns.WEEKDAYS[n] for n in values["days"]]
-    if values["valid_until"]:
-        rule["valid_until"] = values["valid_until"]
-    return rule
+    return {**rule, **{k: values[k] for k in ("valid_from", "valid_until") if values[k]}}
 
 
 def _shown(document: dict, rule: dict) -> dict:
     """What the list of changes keeps about a campaign."""
-    return {"names": names(document, rule), "mark": fingerprint(values_of(rule)),
+    return {"names": names(document, rule), "key": key_of(rule), "mark": fingerprint(values_of(rule)),
+            "off": rule.get("active") is False,
             **{k: rule[k] for k in ("days", "valid_from", "valid_until") if rule.get(k)}}
 
 
@@ -113,53 +156,57 @@ def save_campaign(document: dict, number, values: dict, today: date, seen: str =
     Add (number None) or change a campaign. Returns (document, kind, details),
     or None if nothing would change. The type of a campaign stays.
     """
+    old, was = {}, {}
+    if number is not None:
+        number = find(document, number, seen)
+        if number is None:
+            raise Refused("error_campaign_changed")
+        old = rules_of(document)[number]
+        was = values_of(old)
+        if was == values:
+            return None
+        if values["type"] != was["type"]:
+            raise Refused("error_campaign_changed")
+    others = [rule for n, rule in enumerate(rules_of(document)) if n != number]
+    if any(values_of(rule) == values for rule in others):
+        raise Refused("error_campaign_exists")  # both would count
+    if number is None and len(others) >= MAX_CAMPAIGNS:
+        raise Refused("error_too_many")
+    check_values(document, values, was)
+    check_running(document, values, others, today, confirmed)
+
+    document = copy.deepcopy(document)
+    rules = document["campaigns"] = rules_of(document)
     if number is None:
-        if any(values_of(rule) == values for rule in rules_of(document)):
-            raise Refused("error_campaign_exists")
-        if len(rules_of(document)) >= MAX_CAMPAIGNS:
-            raise Refused("error_too_many")
-        check(document, values, today, confirmed)
-        document = copy.deepcopy(document)
-        rules = document["campaigns"] = rules_of(document)
         used, n = {str(r.get("id")) for r in rules}, 1
         while f"campaign_{n}" in used:
             n += 1
-        rule = {"id": f"campaign_{n}", **_rule(values)}
-        # Percentages count on what is left after the others, whatever was added first.
-        place = next((n for n, r in enumerate(rules) if r["type"] == "percent"), len(rules)) \
-            if values["type"] != "percent" else len(rules)
-        rules.insert(place, rule)
-        return document, "campaign_added", _shown(document, rule)
-
-    number = find(document, number, seen)
-    if number is None:
-        raise Refused("error_campaign_changed")
-    old = rules_of(document)[number]
-    was = values_of(old)
-    if was == values:
-        return None
-    if values["type"] != was["type"]:
-        raise Refused("error_campaign_changed")
-    check(document, values, today, confirmed)
-    document = copy.deepcopy(document)
-    kept = {k: old[k] for k in ("id", "active", "valid_from") if k in old}
-    if old.get("name") and {**was, "valid_until": None} == {**values, "valid_until": None}:
+        rules.append({"id": f"campaign_{n}", **_rule(values)})
+        return document, "campaign_added", _shown(document, rules[-1])
+    kept = {k: old[k] for k in ("id", "active") if k in old}
+    if old.get("name") and all(was[k] == values[k] for k in was if k not in ("valid_from", "valid_until")):
         kept["name"] = old["name"]  # any other change can make an own name untrue ("Monday 10 %")
-    rule = document["campaigns"][number] = {**kept, **_rule(values)}
-    return document, "campaign_changed", {**_shown(document, rule), "old": _shown(document, old)}
+    rules[number] = {**kept, **_rule(values)}
+    return document, "campaign_changed", {**_shown(document, rules[number]), "old": _shown(document, old)}
 
 
-def switch(document: dict, number: int, on: bool, today: date, seen: str):
+def switch(document: dict, number: int, on: bool, today: date, seen: str, confirmed: str = ""):
     """Switch a campaign on or off. None if it already is."""
     number = find(document, number, seen)
     if number is None:
         raise Refused("error_campaign_changed")
     rule = rules_of(document)[number]
     if (rule.get("active") is not False) == on:
+        if on and state(rule, today) == "is_expired":
+            raise Refused("error_expired")
         return None
     if on:
-        values = values_of(rule)
-        check(document, values, today, fingerprint(values))
+        values, others = values_of(rule), [r for n, r in enumerate(rules_of(document)) if n != number]
+        if rule["type"] == "bundle" and values["price"] >= campaigns.regular_price(document, rule):
+            raise Refused("error_bundle_price")
+        if any(values_of(r) == values and r.get("active") is not False for r in others):
+            raise Refused("error_campaign_exists")
+        check_running(document, values, others, today, confirmed)
     document = copy.deepcopy(document)
     rule = document["campaigns"][number]
     rule["active"] = on

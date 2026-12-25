@@ -284,7 +284,11 @@ The campaign page adds, changes, switches on or off and deletes campaigns (see
   has to be confirmed. At most 20 campaigns.
 - Customers see a name written from the rule ("2 Döner + 1 Ayran für 15,00 €"). A name
   from the menu file stays until the campaign itself is changed.
-- Campaigns that are valid at the same time add up.
+- Campaigns that are valid at the same time add up, but each product counts for one bundle
+  or free item only, in the combination that is cheapest for the customer. The check for more
+  than half off looks at all of them together.
+- A campaign that could never count (its days and dates do not fit) is refused, and so is
+  the same campaign twice.
 - A change counts from the customer's next message. Whoever is at the summary sees the
   new total before ordering. "Latest changes" can undo it.
 
@@ -394,11 +398,13 @@ against the subtotal before discounts, and the order is stored with
 |---|---|
 | `bundle` | The listed items together cost `price`; applied as often as the cart allows, variants don't matter |
 | `free_item` | From `min_subtotal`, the cheapest of `item_ids` in the cart is free. The drink question mentions it |
-| `percent` | `percent` off what is left after the rules above, optionally from `min_subtotal` |
+| `percent` | `percent` off what is left after bundles and free items, optionally from `min_subtotal` |
 
 Without `name`, customers see one written from the rule. Every rule can also have `days` (`mon` … `sun`, restaurant time zone),
 `valid_from` / `valid_until` (`YYYY-MM-DD`, inclusive) and `active: false`.
-Rules apply in file order. Mistakes (unknown item id, bundle price not below
+Each unit counts for one bundle or free item; if several fit, the customer gets the cheapest
+combination. The order in the file does not matter. Weekdays and dates change at midnight,
+also during a night shift. Mistakes (unknown item id, bundle price not below
 the regular price, …) stop the menu import. If a discount changes between the
 summary and the customer's "yes" (e.g. a Monday discount at midnight), the bot
 shows the new summary and asks again.

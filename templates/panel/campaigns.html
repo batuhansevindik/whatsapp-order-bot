@@ -4,7 +4,7 @@
 <a class="button go" href="{{ url_for('panel.new_campaign') }}">{{ t('add_campaign') }}</a>
 <p class="dim">{{ t('campaigns_hint') }}</p>
 {% for r in rows %}
-<a class="row" href="{{ url_for('panel.campaign', number=r.n) }}"><span>{% if r.state == 'is_on' %}{{ r.name }}{% else %}<s>{{ r.name }}</s>{% endif %}<small>{{ r.when }}</small></span><b{% if r.state != 'is_on' %} class="bad"{% endif %}>{{ t(r.state) }}</b></a>
+<a class="row" href="{{ url_for('panel.campaign', number=r.n) }}"><span>{% if r.state in ('is_on', 'is_later') %}{{ r.name }}{% else %}<s>{{ r.name }}</s>{% endif %}<small>{{ r.when }}</small></span><b{% if r.state != 'is_on' %} class="bad"{% endif %}>{{ t(r.state) }}</b></a>
 {% else %}<p>{{ t('no_campaigns') }}</p>
 {% endfor %}
 <a class="button more" href="{{ url_for('panel.changes') }}">{{ t('changes') }}</a>

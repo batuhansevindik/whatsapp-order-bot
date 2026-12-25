@@ -1,8 +1,13 @@
 import copy
+import itertools
 import json
 import os
+import random
+import time
 from datetime import datetime
 from zoneinfo import ZoneInfo
+
+import pytest
 
 import campaigns
 import order_flow as f
@@ -171,3 +176,81 @@ def test_summary_drink_offer_mentions_free_drink():
     f.advance(MENU, s, ex(add_items=[{"id": 2, "quantity": 2}], wants_checkout=True), TUESDAY)
     r = f.advance(MENU, s, ex(address="Hauptstr. 1"), TUESDAY)
     assert s.stage == f.CONFIRM and "Gratis-Getränk" in r
+
+
+# --- rules that compete for the same products ------------------------------------------------------------------
+
+def rule_total(rules, cart):
+    menu = menu_with(*rules)
+    return campaigns.compute(menu, [{"id": i, "qty": q} for i, q in cart.items()], now=MONDAY)
+
+
+D7 = {"type": "bundle", "items": [{"id": 7, "qty": 1}], "price": 7}
+D2A = {"type": "bundle", "items": [{"id": 7, "qty": 2}, {"id": 6, "qty": 1}], "price": 10}
+DA = {"type": "bundle", "items": [{"id": 7, "qty": 1}, {"id": 6, "qty": 1}], "price": 9.9}
+FREE = {"type": "free_item", "min_subtotal": 25, "item_ids": [6]}
+
+
+@pytest.mark.parametrize("rules, cart, total", [
+    ((D7, D2A), {7: 2, 6: 1}, 10), ((D7, D2A), {7: 3, 6: 1}, 17), ((DA, FREE), {7: 4, 6: 1}, 30),
+    ((DA, FREE), {7: 4, 6: 2}, 32.4), ((FREE, D2A), {7: 4, 6: 1}, 25)])
+def test_competing_rules_give_the_cheapest_total_in_any_order(rules, cart, total):
+    for ordered in itertools.permutations(rules):
+        assert rule_total(ordered, cart)["total"] == total
+
+
+def test_percent_comes_last_wherever_it_stands():
+    percent = {"type": "percent", "percent": 10}
+    assert rule_total([percent, D2A], {7: 2, 6: 1})["total"] == rule_total([D2A, percent], {7: 2, 6: 1})["total"] == 9
+
+
+def test_bundle_that_lists_a_product_twice():
+    rule = {"type": "bundle", "items": [{"id": 7, "qty": 1}, {"id": 7, "qty": 1}], "price": 12}
+    assert rule_total([rule], {7: 1})["total"] == 7.5 and rule_total([rule], {7: 2})["total"] == 12
+    assert campaigns.rule_name(rule, "de", menu_with(rule)) == "2 Döner für 12,00 €"
+
+
+def brute_force(rules, cart, prices):
+    """The most that bundles and free items can save, by trying everything."""
+    best = 0
+    for n, rule in enumerate(rules):
+        rest = rules[:n] + rules[n + 1:]
+        if rule["type"] == "bundle":
+            need = campaigns.bundle_units(rule)
+            if all(cart.get(i, 0) >= q for i, q in need.items()):
+                saves = sum(prices[i] * q for i, q in need.items()) - rule["price"]
+                best = max(best, saves + brute_force(rules, {i: q - need.get(i, 0) for i, q in cart.items()}, prices))
+        else:
+            free = [i for i in rule["item_ids"] if cart.get(i, 0) > 0]
+            if free:
+                i = min(free, key=prices.get)
+                best = max(best, prices[i] + brute_force(rest, {**cart, i: cart[i] - 1}, prices))
+    return best
+
+
+def test_random_rules_save_the_most_and_no_new_rule_makes_an_order_dearer():
+    rng = random.Random(5)
+    prices = {int(i["id"]): float(i["price"]) for i in MENU["items"]}
+    for _ in range(400):
+        rules = []
+        for _ in range(rng.randint(1, 4)):
+            if rng.random() < .7:
+                items = [{"id": i, "qty": rng.randint(1, 2)} for i in rng.sample([5, 6, 7], rng.randint(1, 2))]
+                regular = sum(prices[p["id"]] * p["qty"] for p in items)
+                rules.append({"type": "bundle", "items": items, "price": round(regular * rng.uniform(.5, .95), 2)})
+            else:
+                rules.append({"type": "free_item", "min_subtotal": 0, "item_ids": [rng.choice([5, 6, 7])]})
+        cart = {i: rng.randint(1, 3) for i in (5, 6, 7)}
+        found = rule_total(rules, cart)
+        assert abs(found["discount_total"] - brute_force(rules, cart, prices)) < .02, (rules, cart)
+        assert found["total"] <= rule_total(rules[:-1], cart)["total"] + .011
+        assert rule_total(rules[::-1], cart)["total"] == pytest.approx(found["total"], abs=.011)
+
+
+def test_very_many_overlapping_rules_stay_fast():
+    ids = [int(i["id"]) for i in MENU["items"]]
+    rules = [{"type": "bundle", "items": [{"id": a, "qty": 1}, {"id": b, "qty": 1}], "price": 1}
+             for a, b in list(itertools.combinations(ids, 2))[:20]]
+    start = time.perf_counter()
+    assert rule_total(rules, {i: 20 for i in ids})["discount_total"] > 0
+    assert time.perf_counter() - start < 1

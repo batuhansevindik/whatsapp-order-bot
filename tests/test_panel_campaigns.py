@@ -16,7 +16,7 @@ import panel_changes
 from conftest import MENU_FILE, RID, add_restaurant, restaurant
 from test_panel import base_url, browser, get, web  # noqa: F401 (fixtures)
 from test_panel_menu import page, save as save_product, submit
-from test_qa_panel_menu import alert, confirm_id, place, remove, summary, tap, toast, undo_last
+from test_qa_panel_menu import alert, confirm_id, place, remove, say, summary, tap, toast, undo_last
 
 SIS, KUNEFE, AYRAN, DONER, KOLA = 2, 5, 6, 7, 9
 BUNDLE, DRINK, MONDAY = 0, 1, 2  # the places in menu.json; the last one is switched off
@@ -129,12 +129,6 @@ def test_added_campaign_counts_for_the_next_customer(client, fake_claude, web):
     assert "🎁 1 Tavuk Şiş + 1 Kola für 13,00 € = -2,50 €" in text and "13,00 €" in text
 
 
-def test_percentages_stay_last(web):
-    save(web, MONDAY, percent="20")
-    save(web, "bundle", **NEW_BUNDLE)
-    assert [r["type"] for r in rules()] == ["bundle", "free_item", "bundle", "percent"]
-
-
 @pytest.mark.parametrize("kind, sent, message", [
     ("bundle", dict(product=["", ""], qty=["1", "1"], price="5"), "En az bir ürün"),
     ("bundle", dict(product=["99"], qty=["1"], price="5"), "En az bir ürün"),
@@ -154,8 +148,8 @@ def test_percentages_stay_last(web):
     ("percent", dict(percent="0"), "1 ile 99"), ("percent", dict(percent="-5"), "1 ile 99"),
     ("percent", dict(percent="10", min="abc"), "En az sepet tutarını"),
     ("percent", dict(percent="10", until=YESTERDAY), "geçmişte"), ("percent", dict(percent="10", until="31.12."), "geçerli bir tarih"),
-    ("percent", dict(percent="60"), "Yarıdan fazla"), ("bundle", dict(product=["2"], qty=["1"], price="1,30"), "Yarıdan fazla"),
-    ("free_item", dict(free=["2"], min="15"), "Yarıdan fazla"),
+    ("percent", dict(percent="60"), "yarıdan fazla"), ("bundle", dict(product=["2"], qty=["1"], price="1,30"), "yarıdan fazla"),
+    ("free_item", dict(free=["2"], min="15"), "yarıdan fazla"),
 ])
 def test_refused_with_what_was_typed(web, kind, sent, message):
     code, text = save(web, kind, **sent)
@@ -199,7 +193,7 @@ def test_unchanged_form_changes_nothing(web):
 def test_changed_campaign_keeps_its_id_and_state_but_not_an_untrue_name(web):
     code, text = save(web, MONDAY, percent="15", days=["1"])
     assert code == 303
-    assert "Pazartesi %10 indirim (Pazartesi) → %15 indirim (Salı)" in toast(text)
+    assert "Pazartesi %10 indirim (Pazartesi) → %15 indirim (Salı, hâlâ kapalı)" in toast(text)
     rule = rules()[MONDAY]
     assert rule["id"] == MENU_FILE["campaigns"][MONDAY]["id"] and rule["active"] is False and "name" not in rule
 
@@ -360,12 +354,136 @@ def test_sent_order_keeps_its_discount(client, fake_claude, web):
     assert order["total"] == 15 and order["discount_total"] == 2.5
 
 
+# --- campaigns that meet --------------------------------------------------------------------------------------
+
+def percent(n, **more):
+    return {"type": "percent", "percent": n, **more}
+
+
+def test_a_copy_can_neither_be_made_by_a_change_nor_be_switched_on(web):
+    only(percent(10, id="a"), percent(20, id="b"), percent(20, id="c", active=False))
+    assert "listede zaten var" in alert(save(web, 1, percent="10")[1])
+    code, text = act(web, 2, "switch", state="on")
+    assert code == 400 and "listede zaten var" in alert(text) and rules()[2]["active"] is False
+    code, _ = save(web, "percent", percent="10", start=TOMORROW)  # another one: it starts later
+    assert code == 303
+
+
+def test_campaigns_that_take_more_than_half_together_are_confirmed(web):
+    only(percent(40, days=["mon"]), percent(20, days=["mon"], active=False), percent(40, days=["mon"], active=False))
+    assert save(web, "percent", percent="40", days=["1"])[0] == 303  # never on the same day
+    code, text = save(web, "percent", percent="30", days=["0", "2"])
+    assert code == 400 and "birlikte yarıdan fazla" in alert(text)
+    tick = re.search(r'name="discount_ok" value="(\w+)"', text).group(1)
+    assert save(web, "percent", percent="30", days=["0", "2"], discount_ok=tick)[0] == 303
+
+
+def test_switching_on_asks_too_when_the_discounts_add_up(web):
+    only(percent(40), percent(30, active=False))
+    code, text = act(web, 1, "switch", state="on")
+    assert code == 400 and "Bu kadar indirim doğru, aç" in text and 'type="checkbox" name="discount_ok"' not in text
+    ok = re.search(r'name="discount_ok" value="(\w+)"', text).group(1)
+    code, text = act(web, 1, "switch", state="on", discount_ok=ok)
+    assert code == 303 and "Kampanya açıldı" in toast(text) and rules()[1]["active"]
+
+
+def test_double_tap_with_twins_touches_one(web):
+    twin = percent(10)
+    only({**twin, "name": "Neujahr"}, {**twin, "name": "Stammkunden"}, dict(twin), dict(twin))
+    for number, left in ((0, 3), (1, 2)):
+        sent = {k: v for k, v in form(web, number).items() if k in ("key", "seen")}
+        first, again = (submit(web, f"/campaigns/{number}/remove", sent) for _ in range(2))
+        assert first[0] == again[0] == 303 and len(rules()) == left
+    assert rules()[0]["name"] == "Stammkunden"
+
+
+def test_imported_campaign_the_form_would_refuse_can_be_switched_on_again(web):
+    only({"type": "free_item", "item_ids": [AYRAN]}, {"type": "bundle", "items": [{"id": AYRAN, "qty": 25}], "price": 60})
+    for number in (0, 1):
+        act(web, number, "switch", state="off")
+        code, text = act(web, number, "switch", state="on")
+        if code == 400:  # free without a minimum: can be the whole cart
+            ok = re.search(r'name="discount_ok" value="(\w+)"', text).group(1)
+            code, _ = act(web, number, "switch", state="on", discount_ok=ok)
+        assert code == 303 and rules()[number]["active"]
+
+
+# --- dates --------------------------------------------------------------------------------------------------------
+
+def test_first_day(web):
+    save(web, "percent", percent="10", start=TOMORROW)
+    assert rules()[3]["valid_from"] == TOMORROW and "Henüz başlamadı" in page(web, "/campaigns")
+    assert "Henüz başlamadı" in page(web, "/campaigns/3")
+    save(web, 3, start="")
+    assert "valid_from" not in rules()[3]
+
+
+def test_dates_without_a_valid_day_are_refused(web):
+    today = date.today()
+    assert "bir gün yok" in alert(save(web, "percent", percent="10", start=str(today + timedelta(9)), until=TOMORROW)[1])
+    day = str((today.weekday() + 3) % 7)
+    assert "bir gün yok" in alert(save(web, "percent", percent="10", days=[day], until=TOMORROW)[1])
+    assert save(web, "percent", percent="10", days=[day], until=str(today + timedelta(3)))[0] == 303
+
+
+def test_expired_campaign_says_so_when_switched_on(web):
+    only(percent(10, valid_until=YESTERDAY))
+    code, text = act(web, 0, "switch", state="on")
+    assert code == 400 and "geçmişte" in alert(text)
+
+
+def test_imported_date_without_dashes_stays(web):
+    only(percent(10, valid_until="20301231"))
+    save(web, 0, percent="15")
+    assert rules()[0]["valid_until"] == "2030-12-31"
+
+
+def test_product_page_shows_the_state(web):
+    only({"type": "free_item", "min_subtotal": 25, "item_ids": [AYRAN], "valid_until": YESTERDAY})
+    assert "bedava: Ayran (Süresi doldu)" in page(web, f"/menu/{AYRAN}")
+
+
+def test_own_name_with_the_removed_product_goes(web):
+    only({"type": "free_item", "min_subtotal": 25, "item_ids": [AYRAN, KOLA], "name": {"de": "Gratis Ayran"}},
+         {"type": "free_item", "min_subtotal": 30, "item_ids": [AYRAN, KOLA], "name": {"de": "Gratis-Getränk"}})
+    remove(web, AYRAN)
+    assert "name" not in rules()[0] and rules()[1]["name"] == {"de": "Gratis-Getränk"}
+
+
+def test_currency_of_the_setting_is_in_the_confirmation(web):
+    db.update_restaurant(RID, currency="CHF")
+    assert "13.00 CHF" in toast(save(web, "bundle", **NEW_BUNDLE)[1])
+
+
+# --- the lost discount ------------------------------------------------------------------------------------------------
+
+def test_lost_discount_is_told_next_to_a_new_price(client, fake_claude, web):
+    say(client, fake_claude, "...", add_items=[{"id": DONER, "quantity": 2, "variant": "Rindfleisch"}, {"id": AYRAN, "quantity": 1}])
+    save_product(web, AYRAN, price="2,60")
+    act(web, BUNDLE, "remove")
+    text = say(client, fake_claude, "fertig", wants_checkout=True)
+    assert "Ayran: 2,50 € → 2,60 €, Rabatt: 2,50 € → 0,00 €" in text
+    assert "Rabatt: " not in say(client, fake_claude, "Kortumstr. 1", address="Kortumstr. 1").split("Ihre Bestellung")[0]
+
+
+def test_lower_price_is_no_lost_discount(client, fake_claude, web):
+    say(client, fake_claude, "...", add_items=[{"id": DONER, "quantity": 2, "variant": "Rindfleisch"}, {"id": AYRAN, "quantity": 1}])
+    save_product(web, AYRAN, price="2")
+    assert "Rabatt" not in say(client, fake_claude, "fertig", wants_checkout=True)
+
+
+def test_lost_discount_is_told_in_the_language_of_the_answer(client, fake_claude, web):
+    say(client, fake_claude, "...", add_items=[{"id": DONER, "quantity": 2, "variant": "Rindfleisch"}, {"id": AYRAN, "quantity": 1}])
+    act(web, BUNDLE, "remove")
+    assert "İndirim: 2,50 € → 0,00 €" in say(client, fake_claude, "tamam bu kadar", language="tr", wants_checkout=True)
+
+
 # --- the pure part ---------------------------------------------------------------------------------------
 
 def test_campaign_edit_never_changes_its_input():
     menu, today = copy.deepcopy(MENU_FILE), date.today()
     values = campaign_edit.values_of(menu["campaigns"][0])
-    seen = campaign_edit.fingerprint(values)
+    seen = campaign_edit.key_of(menu["campaigns"][0])
     campaign_edit.save_campaign(menu, 0, {**values, "price": 14.0}, today, seen)
     campaign_edit.save_campaign(menu, None, {**values, "price": 14.0}, today)
     campaign_edit.switch(menu, 0, False, today, seen)
@@ -375,7 +493,7 @@ def test_campaign_edit_never_changes_its_input():
 
 def test_menu_without_campaigns_can_get_one():
     menu = {k: v for k, v in MENU_FILE.items() if k != "campaigns"}
-    values = {"type": "percent", "days": [], "valid_until": None, "min_subtotal": 0.0, "percent": 10.0}
+    values = {"type": "percent", "days": [], "valid_from": None, "valid_until": None, "min_subtotal": 0.0, "percent": 10.0}
     assert len(campaign_edit.save_campaign(menu, None, values, date.today())[0]["campaigns"]) == 1
     with pytest.raises(menu_edit.Refused):
         campaign_edit.remove_campaign(menu, 0, "x")

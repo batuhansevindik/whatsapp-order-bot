@@ -37,12 +37,14 @@ TEXTS = {
               "couriers (2025)."},
     "estimate": {
         "tr": "Bu bir tahmindir: Aynı siparişler bu komisyonla bir platformdan gelseydi ödeyeceğin tutar. "
-              "Botun ücreti ve mesaj masrafları düşülmedi. Cevaplanmayan, reddedilen ve iptal edilen siparişler sayılmaz.",
+              "Botun ücreti ve mesaj masrafları düşülmedi. Cevaplanmayan, reddedilen ve kabulden önce iptal edilen siparişler "
+              "sayılmaz. Kabul ettikten sonra telefonla iptal ettiklerin sayılır.",
         "de": "Eine Schätzung: So viel hätten dieselben Bestellungen über eine Plattform mit diesem Satz gekostet. "
-              "Die Kosten des Bots und der Nachrichten sind nicht abgezogen. Offene, abgelehnte und stornierte "
-              "Bestellungen zählen nicht.",
+              "Die Kosten des Bots und der Nachrichten sind nicht abgezogen. Offene, abgelehnte und vor der "
+              "Annahme stornierte Bestellungen zählen nicht. Was Sie nach der Annahme telefonisch stornieren, zählt mit.",
         "en": "An estimate: what the same orders would have cost on a platform with this rate. The costs of the bot and "
-              "its messages are not deducted. Open, rejected and cancelled orders do not count."},
+              "its messages are not deducted. Open and rejected orders and those "
+              "cancelled before you accepted do not count. Orders you cancel by phone after accepting do."},
     "done_rate": {"tr": "Oran kaydedildi.", "de": "Satz gespeichert.", "en": "Rate saved."},
     "error_rate": {"tr": "Kaydedilmedi: Oranı 1 ile 50 arasında yaz.", "de": "Nicht gespeichert: Satz zwischen 1 und 50 angeben.",
                    "en": "Not saved: enter a rate between 1 and 50."},

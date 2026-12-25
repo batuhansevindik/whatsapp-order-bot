@@ -15,7 +15,7 @@ import opening_hours
 import order_flow
 import tenants
 from menu_edit import Refused
-from panel_changes import bundle_text, percent_text, when_text
+from panel_changes import campaign_text, percent_text, when_text
 from panel_menu import amount_text, parse_amount
 
 BUNDLE_ROWS = 3  # products a new bundle can have; imported ones may have more
@@ -27,11 +27,15 @@ TEXTS = {
     "no_campaigns": {"tr": "Henüz kampanya yok.", "de": "Noch keine Aktionen.", "en": "No offers yet."},
     "campaigns_hint": {
         "tr": "İndirim, sepet uygunsa kendiliğinden düşer. Müşteri onu sepette ve sipariş özetinde görür. "
-              "Bot kampanyayı önceden duyurmaz. Aynı anda geçerli kampanyalar birlikte uygulanır.",
+              "Bot kampanyaları önceden duyurmaz, yalnızca sepet yeterse bedava ürünü hatırlatır. Aynı anda geçerli "
+              "kampanyalar birlikte uygulanır, ama bir ürün yalnızca birinde sayılır: Müşteriye en ucuz olan geçerlidir.",
         "de": "Der Rabatt wird von selbst abgezogen, wenn der Warenkorb passt. Kunden sehen ihn im Warenkorb und in "
-              "der Zusammenfassung. Der Bot kündigt Aktionen nicht vorher an. Gleichzeitige Aktionen gelten zusammen.",
+              "der Zusammenfassung. Der Bot kündigt Aktionen nicht vorher an, er erinnert nur an ein Gratis-Produkt, wenn "
+              "der Warenkorb reicht. Gleichzeitige Aktionen gelten zusammen, aber jedes Produkt zählt nur für eine: Es "
+              "gilt, was für Kunden am günstigsten ist.",
         "en": "The discount is taken off by itself when the cart fits. Customers see it in the cart and the summary. "
-              "The bot does not announce offers. Offers that count at the same time add up."},
+              "The bot does not announce offers, it only mentions a free product once the cart is big enough. Offers that "
+              "count at the same time add up, but each product counts for one of them: the cheapest way for the customer."},
     "choose_type": {"tr": "Nasıl bir kampanya?", "de": "Was für eine Aktion?", "en": "What kind of offer?"},
     "type_bundle": {"tr": "Birlikte sabit fiyat", "de": "Festpreis zusammen", "en": "Fixed price together"},
     "type_free_item": {"tr": "Bedava ürün", "de": "Gratis-Produkt", "en": "Free product"},
@@ -58,15 +62,19 @@ TEXTS = {
     "minimum_optional": {"tr": "En az sepet tutarı (€), boş = yok", "de": "Ab Warenkorb (€), leer = immer",
                          "en": "From a cart of (€), empty = always"},
     "days": {"tr": "Günler (boş = her gün)", "de": "Tage (leer = jeden Tag)", "en": "Days (empty = every day)"},
+    "days_hint": {"tr": "Gün gece 00:00'da değişir, dükkan daha geç kapansa da.",
+                  "de": "Der Tag wechselt um 0 Uhr, auch wenn Sie länger geöffnet haben.",
+                  "en": "The day changes at midnight, also if you close later."},
+    "campaign_from": {"tr": "İlk gün (isteğe bağlı)", "de": "Erster Tag (freiwillig)", "en": "First day (optional)"},
     "campaign_until": {"tr": "Son gün (isteğe bağlı)", "de": "Letzter Tag (freiwillig)", "en": "Last day (optional)"},
-    "is_on": {"tr": "Açık", "de": "An", "en": "On"},
-    "is_off": {"tr": "Kapalı", "de": "Aus", "en": "Off"},
-    "is_expired": {"tr": "Süresi doldu", "de": "Abgelaufen", "en": "Expired"},
     "delete_campaign": {"tr": "Kampanyayı sil", "de": "Aktion löschen", "en": "Delete the offer"},
-    "delete_hint": {"tr": "\"Son değişiklikler\"den geri alabilirsin.", "de": "Unter „Letzte Änderungen“ können Sie sie zurückholen.",
-                    "en": "You can bring it back under \"Latest changes\"."},
+    "delete_hint": {"tr": "Bir süre sonra yine lazımsa silmek yerine kapat.",
+                    "de": "Wenn Sie sie später wieder brauchen: lieber ausschalten.",
+                    "en": "If you will need it again, switch it off instead."},
     "discount_is_right": {"tr": "Bu kadar indirim doğru, böyle kaydet", "de": "So viel Rabatt stimmt, so speichern",
                           "en": "That much discount is right, save it"},
+    "switch_on_anyway": {"tr": "Bu kadar indirim doğru, aç", "de": "So viel Rabatt stimmt, einschalten",
+                         "en": "That much discount is right, switch it on"},
     # Refused (campaign_edit)
     "error_bundle_items": {"tr": "Kaydedilmedi: En az bir ürün seç, adetler 1 ile 20 arasında olmalı.",
                            "de": "Nicht gespeichert: Mindestens ein Produkt wählen, Anzahl 1 bis 20.",
@@ -84,14 +92,20 @@ TEXTS = {
     "error_expired": {"tr": "Kaydedilmedi: Son gün geçmişte. Yeni bir gün seç ya da boş bırak.",
                       "de": "Nicht gespeichert: Der letzte Tag ist vorbei. Einen neuen wählen oder leer lassen.",
                       "en": "Not saved: the last day is over. Choose a new one or leave it empty."},
-    "error_date": {"tr": "Kaydedilmedi: Son gün geçerli bir tarih değil.", "de": "Nicht gespeichert: Der letzte Tag ist kein gültiges Datum.",
-                   "en": "Not saved: the last day is not a valid date."},
-    "error_discount_check": {"tr": "Henüz kaydedilmedi: Yarıdan fazla indirim olabilir. Doğruysa aşağıda onayla.",
-                             "de": "Noch nicht gespeichert: Mehr als die Hälfte Rabatt ist möglich. Wenn es stimmt, unten bestätigen.",
-                             "en": "Not saved yet: this can be more than half off. If it is right, confirm it below."},
-    "error_campaign_exists": {"tr": "Kaydedilmedi: Aynı kampanya listede zaten var, oradan açabilirsin.",
-                              "de": "Nicht gespeichert: Diese Aktion steht schon in der Liste und lässt sich dort einschalten.",
-                              "en": "Not saved: the same offer is already in the list, you can switch it on there."},
+    "error_no_day": {"tr": "Kaydedilmedi: Bu tarihler arasında kampanyanın geçerli olacağı bir gün yok.",
+                     "de": "Nicht gespeichert: Zwischen diesen Daten liegt kein Tag, an dem die Aktion gilt.",
+                     "en": "Not saved: there is no day between these dates on which the offer counts."},
+    "error_date": {"tr": "Kaydedilmedi: Bu geçerli bir tarih değil.", "de": "Nicht gespeichert: Das ist kein gültiges Datum.",
+                   "en": "Not saved: this is not a valid date."},
+    "error_discount_check": {
+        "tr": "Henüz kaydedilmedi: Aynı anda geçerli kampanyalarla birlikte yarıdan fazla indirim olabilir. Doğruysa aşağıda onayla.",
+        "de": "Noch nicht gespeichert: Zusammen mit gleichzeitigen Aktionen ist mehr als die Hälfte Rabatt möglich. Wenn es "
+              "stimmt, unten bestätigen.",
+        "en": "Not saved yet: together with offers that count at the same time, this can be more than half off. If it is "
+              "right, confirm it below."},
+    "error_campaign_exists": {"tr": "Kaydedilmedi: Aynı kampanya listede zaten var.",
+                              "de": "Nicht gespeichert: Dieselbe Aktion steht schon in der Liste.",
+                              "en": "Not saved: the same offer is already in the list."},
     "error_campaign_changed": {"tr": "Hiçbir şey değişmedi: Bu kampanya bu arada değişti ya da silindi. Güncel liste burada.",
                                "de": "Nichts geändert: Diese Aktion wurde inzwischen geändert oder gelöscht. Hier ist die aktuelle Liste.",
                                "en": "Nothing was changed: this offer was changed or deleted meanwhile. Here is the current list."},
@@ -105,40 +119,27 @@ def text(key: str, lang: str, **fmt) -> str:
     return TEXTS[key].get(lang, TEXTS[key]["de"]).format(**fmt)
 
 
-def state_of(rule: dict, today: date) -> str:
-    return "is_off" if rule.get("active") is False else "is_expired" if campaign_edit.expired(rule, today) else "is_on"
-
-
-def shown_name(rule: dict, menu: dict, lang: str) -> str:
-    """The name, and for a bundle what its products cost without it."""
-    name = campaigns.rule_name(rule, lang, menu)
-    if rule["type"] != "bundle":
-        return name
-    return bundle_text({"names": {lang: name, "de": name}, "own_name": bool(rule.get("name")), "active": True,
-                        "price": float(rule["price"]), "regular": campaigns.regular_price(menu, rule)}, menu, lang)
-
-
 # ---------------------------------------------------------------------------
 # The form
 # ---------------------------------------------------------------------------
 
-def form_of(values: dict, lang: str) -> dict:
+def form_of(values: dict, lang: str, seen: str = "") -> dict:
     """The fields of the form as text, for the values of a campaign (or only {"type"}: a new one)."""
     minimum = values.get("min_subtotal")
     return {"type": values["type"], "items": [(str(i), str(qty)) for i, qty in values.get("items", [])],
             "price": amount_text(values["price"], lang) if "price" in values else "",
             "free": [str(i) for i in values.get("item_ids", [])], "min": amount_text(minimum, lang) if minimum else "",
             "percent": percent_text(values["percent"], "de").removesuffix(" %") if "percent" in values else "",
-            "days": values.get("days", []), "until": values.get("valid_until") or "",
-            "seen": campaign_edit.fingerprint(values) if len(values) > 1 else ""}
+            "days": values.get("days", []), "start": values.get("valid_from") or "",
+            "until": values.get("valid_until") or "", "seen": seen}
 
 
 def sent_form(kind: str) -> dict:
     form = request.form
     return {"type": kind, "items": list(zip(form.getlist("product"), form.getlist("qty"))), "price": form.get("price", ""),
             "free": form.getlist("free"), "min": form.get("min", ""), "percent": form.get("percent", ""),
-            "days": [n for n in range(7) if str(n) in form.getlist("days")], "until": form.get("until", ""),
-            "seen": form.get("seen", "")}
+            "days": [n for n in range(7) if str(n) in form.getlist("days")], "start": form.get("start", ""),
+            "until": form.get("until", ""), "seen": form.get("seen", "")}
 
 
 def _number(value: str) -> int:
@@ -149,10 +150,11 @@ def _number(value: str) -> int:
 def values_from(form: dict) -> dict:
     """The form as values for campaign_edit."""
     try:
-        until = date.fromisoformat(form["until"]).isoformat() if form["until"] else None
+        start, until = (date.fromisoformat(form[k]).isoformat() if form[k] else None for k in ("start", "until"))
     except ValueError:
         raise Refused("error_date")
-    values = {"type": form["type"], "days": form["days"] if len(form["days"]) < 7 else [], "valid_until": until}
+    values = {"type": form["type"], "days": form["days"] if len(form["days"]) < 7 else [],
+              "valid_from": start, "valid_until": until}
     if form["type"] == "bundle":
         units = {}
         for product, qty in form["items"]:
@@ -160,7 +162,7 @@ def values_from(form: dict) -> dict:
                 item_id, qty = _number(product), _number(qty)
                 units[item_id] = units.get(item_id, 0) + qty if qty > 0 else -10 ** 9  # refused, not summed up
         return {**values, "items": [[i, n] for i, n in units.items()], "price": parse_amount(form["price"])}
-    values["min_subtotal"] = parse_amount(form["min"]) if form["min"].strip() or form["type"] == "free_item" else 0.0
+    values["min_subtotal"] = parse_amount(form["min"]) if form["min"].strip() else 0.0
     if form["type"] == "free_item":
         return {**values, "item_ids": sorted({_number(i) for i in form["free"]})}
     return {**values, "percent": parse_amount(form["percent"].replace("%", ""))}
@@ -179,12 +181,12 @@ def add_routes(bp, logged_in, page, go, changes) -> None:
     def list_page(error: str = "", code: int = 200):
         menu, rows = g.restaurant.menu, []
         for n, rule in enumerate(campaign_edit.rules_of(menu)):
-            state = state_of(rule, today())
-            rows.append({"n": n, "name": shown_name(rule, menu, g.lang), "state": state, "when": when_text(rule, g.lang)})
+            rows.append({"n": n, "name": campaign_text(rule, menu, g.lang), "state": campaign_edit.state(rule, today()),
+                         "when": when_text(rule, g.lang)})
         return page("campaigns", code, restaurant=g.restaurant, tab="campaigns", error=error, rows=rows,
                     **changes.confirmation())
 
-    def form_page(form, number=None, error="", code=200):
+    def form_page(form, number=None, error="", code=200, switching=False):
         menu, lang = g.restaurant.menu, g.lang
         rule = campaign_edit.rules_of(menu)[number] if number is not None else None
         try:
@@ -194,8 +196,8 @@ def add_routes(bp, logged_in, page, go, changes) -> None:
         rows = form["items"] + [("", "1")] * (BUNDLE_ROWS - len(form["items"]))
         return page(
             "campaign", code, restaurant=g.restaurant, tab="campaigns", error=error, form=form, n=number, rows=rows,
-            state=state_of(rule, today()) if rule else "", name=campaigns.rule_name(rule, lang, menu) if rule else "",
-            kind=form["type"], confirm=token if error == "error_discount_check" else "", today=today().isoformat(),
+            state=campaign_edit.state(rule, today()) if rule else "", name=campaigns.rule_name(rule, lang, menu) if rule else "",
+            kind=form["type"], confirm=token if error == "error_discount_check" else "", switching=switching, today=today().isoformat(),
             weekdays=[(n, opening_hours.weekday_name(n, lang)) for n in range(7)],
             products=[(str(int(i["id"])), i["name"], order_flow.money(menu, float(i["price"]), lang)) for i in menu["items"]],
             **(changes.confirmation() if not error else {}))
@@ -205,7 +207,8 @@ def add_routes(bp, logged_in, page, go, changes) -> None:
 
     def opened(number):
         """The form of a campaign as it is stored."""
-        return form_of(campaign_edit.values_of(campaign_edit.rules_of(g.restaurant.menu)[number]), g.lang)
+        rule = campaign_edit.rules_of(g.restaurant.menu)[number]
+        return form_of(campaign_edit.values_of(rule), g.lang, campaign_edit.key_of(rule))
 
     @bp.get("/campaigns", endpoint="campaigns")  # `campaigns` is the module here
     @logged_in
@@ -265,14 +268,15 @@ def add_routes(bp, logged_in, page, go, changes) -> None:
         on, seen = request.form.get("state") == "on", request.form.get("seen", "")
         try:
             change_id = db.change_menu(
-                g.restaurant.id, lambda document, _: campaign_edit.switch(document, number, on, today(), seen))
+                g.restaurant.id, lambda document, _: campaign_edit.switch(
+                    document, number, on, today(), seen, request.form.get("discount_ok", "")))
         except Refused as refused:
             g.restaurant = tenants.for_id(g.restaurant.id)
             place = campaign_edit.find(g.restaurant.menu, number, seen)
             if place is None:
                 return list_page("error_campaign_changed", 409)
-            return form_page(opened(place), place, refused.key, 400)
-        change_id = change_id or changes.just_changed("campaign_on" if on else "campaign_off", mark=seen)
+            return form_page(opened(place), place, refused.key, 400, switching=True)
+        change_id = change_id or changes.just_changed("campaign_on" if on else "campaign_off", key=seen)
         place = campaign_edit.find(tenants.for_id(g.restaurant.id).menu, number, seen)
         # The same page again: the buttons stay in their place, a second tap changes nothing.
         return go("panel.campaign", *(["change", str(change_id)] if change_id else []), number=place or 0)
@@ -281,12 +285,13 @@ def add_routes(bp, logged_in, page, go, changes) -> None:
     @logged_in
     def remove_campaign(number):
         seen = request.form.get("seen", "")
-        try:
-            change_id = db.change_menu(
-                g.restaurant.id, lambda document, _: campaign_edit.remove_campaign(document, number, seen))
-        except Refused as refused:
-            change_id = changes.just_changed("campaign_removed", mark=seen)
-            if not change_id:
+        # First the double tap: its second tap must not find a campaign that is the same.
+        change_id = changes.just_changed("campaign_removed", key=seen)
+        if not change_id:
+            try:
+                change_id = db.change_menu(
+                    g.restaurant.id, lambda document, _: campaign_edit.remove_campaign(document, number, seen))
+            except Refused as refused:
                 g.restaurant = tenants.for_id(g.restaurant.id)
                 return list_page(refused.key, 409)
         return go("panel.campaigns", "change", str(change_id))

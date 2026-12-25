@@ -4,16 +4,17 @@
 {% block main %}
 {% if n is not none %}
 <form class="grid" method="post" action="{{ url_for('panel.switch_campaign', number=n) }}">{{ key() }}
-<button name="state" value="on"{% if state == 'is_on' %} class="go" aria-pressed="true"{% endif %}>{{ t('is_on') }}</button>
+<button name="state" value="on"{% if state in ('is_on', 'is_later') %} class="go" aria-pressed="true"{% endif %}>{{ t('is_on') }}</button>
 <button name="state" value="off"{% if state == 'is_off' %} class="stop" aria-pressed="true"{% endif %}>{{ t('is_off') }}</button>
 </form>
-{% if state == 'is_expired' %}<p class="note warn after">{{ t('is_expired') }}</p>{% endif %}
+{% if confirm and switching %}<form class="after" method="post" action="{{ url_for('panel.switch_campaign', number=n) }}">{{ key() }}<input type="hidden" name="discount_ok" value="{{ confirm }}"><button class="wide" name="state" value="on">{{ t('switch_on_anyway') }}</button></form>{% endif %}
+{% if state in ('is_expired', 'is_later') %}<p class="note warn after">{{ t(state) }}</p>{% endif %}
 <h2>{{ t('customer_name') }}</h2>
 <p class="msg">{{ name }}</p>
 {% endif %}
 <form class="after" method="post" action="{{ url_for('panel.save_campaign', number=n) if n is not none else url_for('panel.add_campaign', kind=kind) }}">{{ key() }}
 <input type="hidden" name="kind" value="{{ kind }}">
-{% if confirm %}<label class="check note warn"><input type="checkbox" name="discount_ok" value="{{ confirm }}">{{ t('discount_is_right') }}</label>{% endif %}
+{% if confirm and not switching %}<label class="check note warn"><input type="checkbox" name="discount_ok" value="{{ confirm }}">{{ t('discount_is_right') }}</label>{% endif %}
 {% if kind == 'bundle' %}
 <h2>{{ t('bundle_products') }}</h2>
 {% for product, qty in rows %}
@@ -28,7 +29,7 @@
 {% if kind == 'percent' %}
 <label>{{ t('percent_label') }}<input name="percent" inputmode="decimal" autocomplete="off" placeholder="10" value="{{ form.percent }}" required></label>
 {% endif %}
-<label>{{ t('minimum_needed' if kind == 'free_item' else 'minimum_optional') }}<input name="min" inputmode="decimal" autocomplete="off" placeholder="{{ '25.00' if lang == 'en' else '25,00' }}" value="{{ form.min }}"{% if kind == 'free_item' %} required{% endif %}></label>
+<label>{{ t('minimum_needed' if kind == 'free_item' else 'minimum_optional') }}<input name="min" inputmode="decimal" autocomplete="off" placeholder="{{ '25.00' if lang == 'en' else '25,00' }}" value="{{ form.min }}"{% if kind == 'free_item' and (n is none or form.min) %} required{% endif %}></label>
 {% if kind == 'free_item' %}
 <fieldset><legend>{{ t('free_products') }}</legend>
 {% for id, name, price in products %}<label class="check"><input type="checkbox" name="free" value="{{ id }}"{% if id in form.free %} checked{% endif %}>{{ name }}</label>{% endfor %}
@@ -39,6 +40,8 @@
 <fieldset><legend>{{ t('days') }}</legend>
 {% for d, name in weekdays %}<label class="check"><input type="checkbox" name="days" value="{{ d }}"{% if d in form.days %} checked{% endif %}>{{ name }}</label>{% endfor %}
 </fieldset>
+<p class="dim">{{ t('days_hint') }}</p>
+<label>{{ t('campaign_from') }}<input type="date" name="start" value="{{ form.start }}"></label>
 <label>{{ t('campaign_until') }}<input type="date" name="until" value="{{ form.until }}" min="{{ today }}"></label>
 <div class="grid after">
 <a class="button" href="{{ url_for('panel.campaigns') }}">{{ t('back') }}</a>

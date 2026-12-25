@@ -111,6 +111,7 @@ class Session:
     # products that left it, new names and prices, corrected allergens.
     left_cart: list = field(default_factory=list)
     cart_news: list = field(default_factory=list)
+    lost_discount: list = field(default_factory=list)  # [before, now]
     allergen_news: list = field(default_factory=list)
     # Products whose allergens the message being handled asks about, next to
     # something else ([] = the whole menu, None = no question).
@@ -676,7 +677,7 @@ def sync_menu_version(menu: dict, session: Session, old_menu: Optional[dict] = N
     stale = None not in (version, session.menu_version) and session.menu_version != version
     if version is not None:
         session.menu_version = version
-    session.left_cart, session.cart_news, session.allergen_news = [], [], []
+    session.left_cart, session.cart_news, session.lost_discount, session.allergen_news = [], [], [], []
     index, old = _menu_index(menu), _menu_index(old_menu) if stale and old_menu else {}
     changed = stale and bool(session.cart)
     if changed and all(line.id in old for line in session.cart):
@@ -725,11 +726,12 @@ def sync_menu_version(menu: dict, session: Session, old_menu: Optional[dict] = N
             changed = True
             session.allergen_news += allergens.product_lines([item], session.lang) \
                 or [allergens.missing_line([item], session.lang)]
-    if saved and not session.left_cart and not session.cart_news:
+    if saved and not session.left_cart:
+        # A campaign was lost, not only a price that made it save less.
+        campaigns_only = {**old_menu, "campaigns": menu.get("campaigns")}
         saves = price_cart(menu, session, now)["discount_total"]
-        if saves < saved:  # they may have read the campaign in an earlier cart
-            session.cart_news.append(text("discount", session.lang) + ": " + " → ".join(
-                money(menu, amount, session.lang) for amount in (saved, saves)))
+        if saves < saved > price_cart(campaigns_only, session, now)["discount_total"]:
+            session.lost_discount = [saved, saves]  # they may have read it in an earlier cart
     return changed or before is not None and before != _shown(menu, session, now)
 
 
@@ -787,9 +789,11 @@ def menu_notice(menu: dict, session: Session) -> str:
     removed = session.left_cart + [index[i]["name"] for i in session.sold_out_removed if i in index]
     refused = [index[i]["name"] for i in session.sold_out_refused
                if i in index and i not in session.sold_out_removed]
+    cart_news = session.cart_news + ([text("discount", session.lang) + ": " + " → ".join(
+        money(menu, amount, session.lang) for amount in session.lost_discount)] if session.lost_discount else [])
     return "".join(text(key, session.lang, items=sep.join(items)) for key, sep, items in (
         ("sold_out_removed", ", ", removed), ("sold_out_refused", ", ", refused),
-        ("cart_news", ", ", session.cart_news), ("allergen_news", "\n", session.allergen_news)) if items)
+        ("cart_news", ", ", cart_news), ("allergen_news", "\n", session.allergen_news)) if items)
 
 
 def reconcile_menu(menu: dict, session: Session, now: Optional[datetime] = None) -> Optional[str]:
@@ -1040,7 +1044,7 @@ def _prompt_for(menu: dict, session: Session, now: Optional[datetime] = None) ->
             drink_hint = text("drink_hint", lang, options=", ".join(
                 f"{d['name']} {money(menu, d['price'], lang)}" for d in drinks))
             hint = campaigns.free_item_hint(menu, session.cart, now)
-            if hint and set(map(int, hint["item_ids"])) - set(menu.get("unavailable", ())):
+            if hint:
                 drink_hint += text("free_item_hint", lang, name=campaigns.rule_name(hint, lang, menu))
         if not session.note:
             note_hint = text("note_hint", lang)

@@ -183,6 +183,8 @@ def remove_item(document: dict, item_id: int, seen: str):
             keep = bool(others)
             if keep and len(others) < len(rule["item_ids"]):
                 left.append(name)
+                if item["name"].casefold() in json.dumps(rule.get("name", ""), ensure_ascii=False).casefold():
+                    rule.pop("name")  # "Free Ayran" is no longer true
             rule["item_ids"] = others
         else:
             keep = not any(int(p["id"]) == item_id for p in rule.get("items") or [])
@@ -204,8 +206,8 @@ def campaigns_with(document: dict, item_id: int) -> list:
 
 def bundles_with(document: dict, item_id: int) -> list:
     """The bundles with this product: names, their price, what the products cost alone, switched on?"""
-    return [{"names": names(document, r), "own_name": bool(r.get("name")), "price": float(r["price"]), "regular": campaigns.regular_price(document, r),
-             "active": r.get("active") is not False}
+    return [{"names": names(document, r), "own_name": bool(r.get("name")), "price": float(r["price"]),
+             "regular": campaigns.regular_price(document, r), "active": r.get("active") is not False}
             for r in campaigns_with(document, item_id) if r.get("type") == "bundle"]
 
 
