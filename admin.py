@@ -206,7 +206,7 @@ def cmd_close(args) -> None:
         if first < datetime.now(tenants.ZoneInfo(row["timezone"])).date():
             fail("the first closed day is in the past")
         closure_id = db.add_closed_days(row["id"], first, last)
-    except ValueError as exc:
+    except (ValueError, OverflowError) as exc:
         fail(str(exc))
     print(f"{args.slug} is closed {first} to {last} (closure {closure_id})")
 
@@ -218,7 +218,8 @@ def cmd_closures(args) -> None:
     shown = 0
     for c in db.list_closures(row["id"]):
         if c["first_day"]:
-            if date.fromisoformat(c["last_day"]) < now.astimezone(tz).date():
+            # Yesterday's closure can still count: it removed a shift that would run past midnight.
+            if date.fromisoformat(c["last_day"]) < now.astimezone(tz).date() - timedelta(days=1):
                 continue
             text = f"{c['first_day']} to {c['last_day']}"
         else:

@@ -23,16 +23,22 @@ DAY_KEYS = ("mon", "tue", "wed", "thu", "fri", "sat", "sun")
 SEARCH_DAYS = 400           # how far ahead next_opening() looks
 MAX_PAUSE = timedelta(hours=24)
 
-_TIME_RE = re.compile(r"^([01]\d|2[0-3]):[0-5]\d$")
+_TIME_RE = re.compile(r"([01][0-9]|2[0-3]):[0-5][0-9]")
 
 
 def check_times(open_time: Optional[str], close_time: Optional[str]) -> None:
-    """ValueError unless both are HH:MM, or both None (closed that day)."""
+    """
+    ValueError unless both are HH:MM, or both None. Closing at or before
+    opening means the next day; equal times are refused as a likely typo,
+    except 00:00-00:00 = all day.
+    """
     if open_time is None and close_time is None:
         return
     for value in (open_time, close_time):
-        if not _TIME_RE.match(value or ""):
+        if not _TIME_RE.fullmatch(value or ""):
             raise ValueError(f"time must be HH:MM, got {value!r}")
+    if open_time == close_time != "00:00":
+        raise ValueError("opening and closing time are equal (use 00:00-00:00 for all day)")
 
 
 def _at(day: date, hhmm: str, tz: ZoneInfo) -> datetime:
@@ -69,7 +75,7 @@ class Schedule:
         open_time, close_time = self.weekly.get(day.weekday()) or self.default or ("00:00", "00:00")
         if open_time is None:
             return None
-        # Closing at or before opening means the next day; equal times = 24 hours.
+        # Closing at or before opening means the next day (see check_times).
         end_day = day if close_time > open_time else day + timedelta(days=1)
         return _at(day, open_time, self.tz), _at(end_day, close_time, self.tz)
 
@@ -83,10 +89,13 @@ class Schedule:
                 return shift
         return None
 
+    def is_paused(self, now: datetime = None) -> bool:
+        now = self._utc(now)
+        return any(start <= now < end for start, end in self.pauses)
+
     def is_open(self, now: datetime = None) -> bool:
         now = self._utc(now)
-        return not any(start <= now < end for start, end in self.pauses) \
-            and self.current_shift(now) is not None
+        return not self.is_paused(now) and self.current_shift(now) is not None
 
     def next_opening(self, now: datetime = None) -> Optional[datetime]:
         """

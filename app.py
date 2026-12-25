@@ -230,6 +230,20 @@ MESSAGES = {
         "tr": "Şu anda kapalıyız. Tekrar açılış: {when}.",
         "en": "We are currently closed. We open again {when}.",
     },
+    # During opening hours, the owner stopped orders for a while: not "closed",
+    # the shop itself is open.
+    "orders_paused": {
+        "de": "Wir nehmen gerade keine Bestellungen an. Bestellen können Sie wieder {when}.",
+        "tr": "Şu anda sipariş alamıyoruz. Tekrar sipariş verebileceğiniz zaman: {when}.",
+        "en": "We are not taking orders right now. You can order again {when}.",
+    },
+    "cart_kept": {
+        "de": "\nIhr Warenkorb bleibt gespeichert, diese Nachricht haben wir aber nicht übernommen. "
+              "Bitte schreiben Sie uns dann noch einmal.",
+        "tr": "\nSepetiniz duruyor ama bu mesajı işleme almadık. Lütfen o zaman tekrar yazın.",
+        "en": "\nYour cart is kept, but this message was not taken into account. "
+              "Please write to us again then.",
+    },
     "paused": {
         "de": "Wir nehmen derzeit keine Bestellungen über WhatsApp an.",
         "tr": "Şu anda WhatsApp üzerinden sipariş almıyoruz.",
@@ -341,12 +355,34 @@ def is_within_working_hours(restaurant: tenants.Restaurant, now: datetime = None
 
 
 def closed_text(restaurant: tenants.Restaurant, lang: str) -> str:
-    """Closed, and when it opens again (if it does within about a year)."""
+    """Closed or paused, and when orders are taken again (if within about a year)."""
     now = datetime.now(restaurant.tz)
     opens = restaurant.schedule.next_opening(now)
     if opens is None:
         return msg("closed", lang)
-    return msg("closed_until", lang, when=opening_hours.when_text(opens, now, lang))
+    paused = restaurant.schedule.is_paused(now) and restaurant.schedule.current_shift(now)
+    return msg("orders_paused" if paused else "closed_until", lang, when=opening_hours.when_text(opens, now, lang))
+
+
+BARE_YES = {"ja", "jo", "yes", "evet", "ok", "okay", "tamam", "onay", "bestätigen", "bestellen"}
+
+
+def refuse_for_cart(restaurant: tenants.Restaurant, sender: str, session: order_flow.Session,
+                    message: str) -> bool:
+    """
+    A typed message with an open cart while closed. Nothing of it is saved, so
+    it must not look saved: say so, and require a new summary before the order
+    can be confirmed (unless it was only a "yes"). True if the cart will still
+    be there at the next opening.
+    """
+    if not session.cart:
+        return False
+    if message.strip(" .!👍").lower() not in BARE_YES:
+        order_flow.message_missed(session)
+    db.save_flow_state(restaurant.id, sender, session.to_dict())
+    now = datetime.now(timezone.utc)
+    opens = restaurant.schedule.next_opening(now)
+    return opens is not None and opens - now < CONVERSATION_TTL
 
 
 # ---------------------------------------------------------------------------
@@ -1238,8 +1274,10 @@ def handle_message(restaurant: tenants.Restaurant, sender: str, incoming: str,
     # an order still open: "Nussallergie!" just after closing must reach the kitchen.
     if not is_within_working_hours(restaurant):
         logger.info("Message outside working hours (%s).", restaurant.slug)
-        body = closed_text(restaurant, lang)
         session = load_session(restaurant, sender, lang)
+        if session.cart:
+            lang = session.lang  # the language of the summary they are looking at
+        kept = not reply_id and refuse_for_cart(restaurant, sender, session, incoming)
         sent = None if reply_id else open_sent_order(restaurant, sender)
         if sent:
             try:
@@ -1251,9 +1289,10 @@ def handle_message(restaurant: tenants.Restaurant, sender: str, incoming: str,
                 lang = extraction["language"]
             answer, _ = apply_to_sent_order(restaurant, sent, session, extraction, incoming, lang, closed=True)
             if answer:
-                if extraction.get("add_items"):
-                    answer += "\n" + closed_text(restaurant, lang)
+                if extraction.get("add_items") or kept:
+                    answer += "\n" + closed_text(restaurant, lang) + (msg("cart_kept", lang) if kept else "")
                 return [{"body": answer}]
+        body = closed_text(restaurant, lang) + (msg("cart_kept", lang) if kept else "")
         order = db.latest_order(restaurant.id, sender, RECENT_ORDER)
         if order:  # ordered shortly before closing and asks about it now
             body = order_status_text(restaurant, order, lang) + "\n" + body

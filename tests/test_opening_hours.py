@@ -113,10 +113,10 @@ def test_paused_restaurant_says_when_it_opens_and_never_calls_claude(client, fak
     always_open()
     closure = db.add_pause(RID, timedelta(minutes=60))
     reply = send(client, "Hallo, zwei Döner bitte")
-    assert "Wir öffnen wieder" in reply and fake_claude.calls == []
+    assert "keine Bestellungen an" in reply and "geschlossen" not in reply and fake_claude.calls == []
     db.remove_closure(RID, closure)
     fake_claude.queue(add_items=[{"id": 3, "quantity": 3}])
-    assert "geschlossen" not in send(client, "drei Lahmacun")
+    assert "keine Bestellungen an" not in send(client, "drei Lahmacun")
 
 
 def test_cancel_works_while_closed(client, fake_claude):
@@ -140,11 +140,27 @@ def test_bad_rows_are_refused():
     for minutes in (0, -5, 24 * 60 + 1):
         with pytest.raises(ValueError):
             db.add_pause(RID, timedelta(minutes=minutes))
-    for times in (("11:00", None), ("9:00", "17:00"), ("11:00", "24:00")):
+    for times in (("11:00", None), ("9:00", "17:00"), ("11:00", "24:00"), ("11:00\n", "17:00"),
+                  ("1١:00", "17:00"), ("11:00", "11:00")):
         with pytest.raises(ValueError):
             db.set_opening_hours(RID, 0, *times)
+        with pytest.raises(ValueError):
+            db.update_restaurant(RID, open_time=times[0], close_time=times[1])
+    with pytest.raises(ValueError):
+        db.add_closed_days(RID, datetime(2026, 12, 12), datetime(2026, 12, 12))
     with pytest.raises(sqlite3.IntegrityError):
         db.set_opening_hours(RID, 7, "11:00", "12:00")
+
+
+@pytest.mark.parametrize("row", [
+    ("2026-12-31", None, None, None), ("2026-12-31T00:00:00", "2026-12-31T00:00:00", None, None),
+    ("2026-02-31", "2026-02-31", None, None), (None, None, "2026-12-31T10:00:00+00:00", None),
+    (None, None, None, None)])
+def test_database_refuses_unreadable_closures(row):
+    """One row the schedule cannot read would stop the whole restaurant."""
+    with pytest.raises(sqlite3.IntegrityError), db.connect() as conn:
+        conn.execute("INSERT INTO closures (restaurant_id, first_day, last_day, starts_at, ends_at, "
+                     "created_at) VALUES (1, ?, ?, ?, ?, '')", row)
 
 
 def test_admin_commands(capsys):
@@ -169,6 +185,7 @@ def test_admin_commands(capsys):
 @pytest.mark.parametrize("argv", [
     ["close"], ["close", "--minutes", "10", "--from", "2099-01-01"], ["close", "--to", "2099-01-01"],
     ["close", "--from", "2020-01-01"], ["close", "--from", "31.12.2099"], ["close", "--minutes", "0"],
+    ["close", "--minutes", "999999999999999"],
     ["close", "--from", "2099-01-02", "--to", "2099-01-01"],
     ["set-hours", "tue=11:00-22:00", "mon=25:00-26:00"], ["set-hours", "montag=closed"],
     ["reopen", "--id", "99"]])

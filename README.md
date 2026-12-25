@@ -218,7 +218,8 @@ categories, campaign rules) and rejected with a list of problems.
 A closed day removes the shift that starts on it: with hours 17:00–02:00,
 closing Saturday leaves Friday's shift running until Saturday 02:00. A pause
 stops new orders at once. While closed, customers can still cancel an open
-order or add a note to it. `set active=0` is different: it switches the
+order or add a note to it. With an open cart they are told that the message was not
+taken, and must see the summary again before ordering. `set active=0` is different: it switches the
 restaurant off until someone switches it on again.
 
 The usage report is our own count (outbound messages by kind: text, list,
