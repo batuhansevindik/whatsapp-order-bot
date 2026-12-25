@@ -19,6 +19,7 @@ from zoneinfo import ZoneInfo
 
 import campaigns
 import db
+import opening_hours
 
 # Keys of menu.json that are restaurant settings, not menu content. The admin
 # CLI reads them once when a restaurant is created from a menu file.
@@ -48,6 +49,7 @@ class Restaurant:
     menu_version: int
     active: bool
     menu: dict = field(repr=False, compare=False, hash=False)
+    schedule: opening_hours.Schedule = field(repr=False, compare=False, hash=False)
 
     @property
     def tz(self) -> ZoneInfo:
@@ -74,6 +76,15 @@ def build_menu(row: dict, version: int, document: dict) -> dict:
     return menu
 
 
+def build_schedule(row: dict) -> opening_hours.Schedule:
+    """When this restaurant takes orders: general hours, own weekdays, closures."""
+    has_hours = row.get("open_time") and row.get("close_time")
+    return opening_hours.Schedule(
+        ZoneInfo(row["timezone"]),
+        default=(row["open_time"], row["close_time"]) if has_hours else None,
+        weekly=db.get_opening_hours(row["id"]), closures=db.list_closures(row["id"]))
+
+
 def from_row(row: dict, sender: str, phone_number_id: str) -> Optional["Restaurant"]:
     """Build the Restaurant for a db row; None if it has no active menu."""
     active = db.get_active_menu(row["id"])
@@ -93,7 +104,7 @@ def from_row(row: dict, sender: str, phone_number_id: str) -> Optional["Restaura
         owner_notify=row.get("owner_notify") or "whatsapp",
         owner_last_inbound_at=row.get("owner_last_inbound_at") or None,
         menu_version=version, active=bool(row["active"]),
-        menu=build_menu(row, version, document),
+        menu=build_menu(row, version, document), schedule=build_schedule(row),
     )
 
 

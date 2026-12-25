@@ -94,6 +94,10 @@ class Session:
     pending_remove: Optional[dict] = None
     # The customer said this is another order, while an earlier one is open.
     new_order: bool = False
+    # Messages refused while the restaurant was closed with this cart open.
+    # Part of the summary token: whoever wrote "nut allergy" then must see the
+    # summary (without it) again before the order can be confirmed.
+    missed: int = 0
 
     def to_dict(self) -> dict:
         return asdict(self)
@@ -542,7 +546,16 @@ def summary_token(menu: dict, session: Session, now: Optional[datetime] = None) 
     priced = price_cart(menu, session, now)
     shown = repr(([(l.id, l.qty, l.variant) for l in session.cart], session.address,
                   session.note, round(priced["total"], 2)))
+    if session.missed:
+        shown += f"|missed {session.missed}"
     return hashlib.sha256(shown.encode()).hexdigest()[:10]
+
+
+def message_missed(session: Session) -> None:
+    """A message about this cart was refused (closed): no older summary may be confirmed any more."""
+    session.missed += 1
+    if session.stage == CONFIRM:
+        session.summary_at = UNSEEN
 
 
 def stale_confirm(menu: dict, session: Session, now: Optional[datetime] = None) -> str:
@@ -904,8 +917,8 @@ def advance(menu: dict, session: Session, extraction: dict, now: Optional[dateti
     if stage == CONFIRM and not cart_changed and not extraction.get("address") \
             and not note_changed:
         if session.summary_at == UNSEEN and answer in ("yes", "no"):
-            # A session of the old flow: "ja"/"nein" answered its drink or
-            # note question, not a summary. Show the summary first.
+            # A session of the old flow ("ja" answered its drink or note
+            # question), or a message was refused meanwhile. Show the summary first.
             session.summary_at = None
             return _prompt_for(menu, session, now)
         if answer == "yes":

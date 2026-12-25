@@ -39,7 +39,9 @@ A full order placed in German — the bot auto-detects the language and replies 
   "Monday 10 % off", calculated in code and shown as separate lines in the summary.
 - Enforces a configurable minimum order value and restaurant working hours.
   Hours are checked in the restaurant's time zone (`Europe/Berlin` by default),
-  not the server's, and may cross midnight (e.g. `17:00`–`02:00`).
+  not the server's, and may cross midnight (e.g. `17:00`–`02:00`). Weekdays can
+  have their own hours, and the restaurant can be closed on dates (holidays) or
+  paused for a while; customers are told when it opens again.
 - Prices are in euro. Customers see `7,50 €` (German/Turkish) or `€7.50` (English).
 - The restaurant accepts or rejects each order from WhatsApp (`kabul 12 30` /
   `red 12`); the customer then gets the estimated delivery time or a cancellation.
@@ -151,6 +153,8 @@ not answered.
 |---|---|
 | `restaurants` | name, owner number and language, time zone, currency, minimum order, opening hours, PDF link, owner template name/language, optional own Meta token |
 | `restaurant_senders` | the WhatsApp number(s) routed to it with their Meta `phone_number_id`; a number can be moved or retired |
+| `opening_hours` | own hours of single weekdays; other days use the restaurant's general hours |
+| `closures` | closed days, or a pause of up to 24 hours; always with an end |
 | `menus` | versioned menu documents (same shape as `menu.json`), one active |
 | `conversations` | keyed by (restaurant, customer): the same person can order at two restaurants |
 | `orders` | own order numbers `#1, #2, …` per restaurant; the internal id is never shown |
@@ -179,8 +183,8 @@ the summary sees the new one before they can confirm.
 **Database:** SQLite (WAL) on one server is enough for the first ~20
 restaurants; keep `data/` on a local disk (not a network share) and back it up
 daily (`sqlite3 data/bot.db ".backup backup.db"` or Litestream). Move to
-Postgres when a second app server or the owner panel arrives: only `db.py`
-changes. A database from the single-restaurant version is kept on start
+Postgres when a second app server arrives (the owner panel will run in this
+app and does not need it): only `db.py` changes. A database from the single-restaurant version is kept on start
 (`orders` → `legacy_orders`) and copied into a restaurant with
 `admin.py import-legacy-orders` (before the restaurant takes new orders; old
 undecided orders become `archived`, not pending).
@@ -194,6 +198,11 @@ python admin.py add-restaurant --slug lezzet-bochum --sender +4923412345 \
 python admin.py import-menu --slug lezzet-bochum --menu menu.json     # new menu version
 python admin.py set --slug lezzet-bochum min_order=15 open_time=11:00 close_time=23:00 \
     owner_template_name=new_order owner_template_lang=tr pdf_url=https://example.com/menu.pdf
+python admin.py set-hours --slug lezzet-bochum mon=closed fri=11:00-02:00 sat=default
+python admin.py close --slug lezzet-bochum --from 2026-12-31 --to 2027-01-02   # closed days
+python admin.py close --slug lezzet-bochum --minutes 60                        # pause from now on
+python admin.py closures --slug lezzet-bochum                                  # list, with ids
+python admin.py reopen --slug lezzet-bochum --id 3
 python admin.py set-token --slug lezzet-bochum   # only for a number in the restaurant's own WABA
 python admin.py add-sender --slug lezzet-bochum --sender +4923499999 --phone-number-id 98765...
 python admin.py remove-sender --sender +4923412345
@@ -205,6 +214,13 @@ python admin.py usage --slug lezzet-bochum --month 2026-12
 the menu file once; after that the database is the source of truth
 (`admin.py set`). Menus are checked on import (ids, prices, names,
 categories, campaign rules) and rejected with a list of problems.
+
+A closed day removes the shift that starts on it: with hours 17:00–02:00,
+closing Saturday leaves Friday's shift running until Saturday 02:00. A pause
+stops new orders at once. While closed, customers can still cancel an open
+order or add a note to it. With an open cart they are told that the message was not
+taken, and must see the summary again before ordering. `set active=0` is different: it switches the
+restaurant off until someone switches it on again.
 
 The usage report is our own count (outbound messages by kind: text, list,
 document, template). Meta's billing in WhatsApp Manager stays authoritative

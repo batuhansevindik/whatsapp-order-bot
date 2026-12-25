@@ -4,8 +4,8 @@ SQLite persistence: restaurants, menus, conversations, orders, usage.
 Multi-tenant rule: every function that touches tenant data takes
 `restaurant_id` as its FIRST, REQUIRED argument and filters on it. No SQL
 outside this module, so this file is the single place where tenant isolation
-is enforced (tests/test_tenancy.py checks it). When a second app server or an
-owner panel arrives, this module is what gets ported to Postgres.
+is enforced (tests/test_tenancy.py checks it). When a second app server
+arrives, this module is what gets ported to Postgres.
 
 A new connection is opened per call: sqlite3 connections must not be shared
 across threads, and opening one is cheap. WAL mode lets readers and a writer
@@ -18,13 +18,15 @@ import re
 import sqlite3
 import uuid
 from contextlib import contextmanager
-from datetime import datetime, timedelta, timezone
+from datetime import date, datetime, timedelta, timezone
+
+import opening_hours
 
 DEFAULT_DB_PATH = os.path.join(os.path.dirname(os.path.abspath(__file__)), "data", "bot.db")
 
 _db_path = os.environ.get("DB_PATH") or DEFAULT_DB_PATH
 
-SCHEMA_VERSION = 4
+SCHEMA_VERSION = 5
 
 SCHEMA = """
 CREATE TABLE IF NOT EXISTS restaurants (
@@ -59,6 +61,36 @@ CREATE TABLE IF NOT EXISTS restaurant_senders (
     active         INTEGER NOT NULL DEFAULT 1,
     created_at     TEXT NOT NULL
 );
+
+-- Opening hours of single weekdays (0 = Monday). A day without a row uses
+-- restaurants.open_time/close_time; a row with NULLs = closed on that weekday.
+CREATE TABLE IF NOT EXISTS opening_hours (
+    restaurant_id  INTEGER NOT NULL REFERENCES restaurants(id),
+    weekday        INTEGER NOT NULL CHECK (weekday BETWEEN 0 AND 6),
+    open_time      TEXT,                   -- "HH:MM"
+    close_time     TEXT,                   -- at or before open_time = the next day
+    PRIMARY KEY (restaurant_id, weekday),
+    CHECK ((open_time IS NULL) = (close_time IS NULL))
+);
+
+-- Times without orders. Either closed days (local dates, both included; see
+-- opening_hours.py for shifts past midnight) or a pause (UTC). Both always
+-- have an end, so a forgotten closure cannot cost a restaurant its orders.
+CREATE TABLE IF NOT EXISTS closures (
+    id             INTEGER PRIMARY KEY AUTOINCREMENT,
+    restaurant_id  INTEGER NOT NULL REFERENCES restaurants(id),
+    first_day      TEXT,                   -- "YYYY-MM-DD"
+    last_day       TEXT,
+    starts_at      TEXT,                   -- ISO-8601, UTC
+    ends_at        TEXT,
+    created_at     TEXT NOT NULL,
+    -- IS TRUE: a CHECK lets NULL pass, and one unreadable row would stop the restaurant.
+    CHECK (((date(first_day) IS first_day AND date(last_day) IS last_day AND last_day >= first_day) IS TRUE
+            AND starts_at IS NULL AND ends_at IS NULL)
+        OR ((ends_at > starts_at) IS TRUE AND first_day IS NULL AND last_day IS NULL))
+);
+
+CREATE INDEX IF NOT EXISTS idx_closures_restaurant ON closures(restaurant_id);
 
 -- Menus are versioned JSON documents (same shape as menu.json). Exactly one
 -- version per restaurant is active. Orders keep their own name/price copy.
@@ -302,6 +334,7 @@ def create_restaurant(**fields) -> int:
         if not fields.get(required):
             raise ValueError(f"{required} is required")
     fields["owner_phone"] = check_international(fields["owner_phone"])
+    opening_hours.check_times(fields.get("open_time"), fields.get("close_time"))
     fields = {k: v for k, v in fields.items() if v is not None}
     columns = list(fields) + ["created_at"]
     with connect() as conn:
@@ -322,6 +355,12 @@ def update_restaurant(restaurant_id: int, **fields) -> None:
         fields["owner_phone"] = check_international(fields["owner_phone"])
     sets = ", ".join(f"{k} = ?" for k in fields)
     with connect() as conn:
+        if "open_time" in fields or "close_time" in fields:
+            row = conn.execute("SELECT open_time, close_time FROM restaurants WHERE id = ?",
+                               (restaurant_id,)).fetchone()
+            if row:
+                opening_hours.check_times(fields.get("open_time", row["open_time"]),
+                                          fields.get("close_time", row["close_time"]))
         conn.execute(f"UPDATE restaurants SET {sets} WHERE id = ?", [*fields.values(), restaurant_id])
 
 
@@ -435,6 +474,77 @@ def primary_sender(restaurant_id: int):
             (restaurant_id,),
         ).fetchone()
         return (row["sender"], row["phone_number_id"]) if row else None
+
+
+# ---------------------------------------------------------------------------
+# Opening hours per weekday, closed days, pauses (rules: opening_hours.py)
+# ---------------------------------------------------------------------------
+
+def set_opening_hours(restaurant_id: int, weekday: int, open_time: str = None,
+                      close_time: str = None) -> None:
+    """Own hours for one weekday (0 = Monday); without times the restaurant is closed on it."""
+    opening_hours.check_times(open_time, close_time)
+    with connect() as conn:
+        conn.execute(
+            """
+            INSERT INTO opening_hours (restaurant_id, weekday, open_time, close_time) VALUES (?, ?, ?, ?)
+            ON CONFLICT(restaurant_id, weekday) DO UPDATE SET open_time = excluded.open_time,
+                                                              close_time = excluded.close_time
+            """,
+            (restaurant_id, weekday, open_time, close_time))
+
+
+def clear_opening_hours(restaurant_id: int, weekday: int) -> None:
+    """Back to the restaurant's general hours on this weekday."""
+    with connect() as conn:
+        conn.execute("DELETE FROM opening_hours WHERE restaurant_id = ? AND weekday = ?",
+                     (restaurant_id, weekday))
+
+
+def get_opening_hours(restaurant_id: int) -> dict:
+    """{weekday: (open, close)} of the weekdays with their own hours; (None, None) = closed."""
+    with connect() as conn:
+        return {r["weekday"]: (r["open_time"], r["close_time"]) for r in conn.execute(
+            "SELECT weekday, open_time, close_time FROM opening_hours WHERE restaurant_id = ? "
+            "ORDER BY weekday", (restaurant_id,))}
+
+
+def add_closed_days(restaurant_id: int, first_day: date, last_day: date) -> int:
+    """Close on these local days, both included. Returns the closure's id."""
+    if isinstance(first_day, datetime) or isinstance(last_day, datetime):
+        raise ValueError("closed days are dates, not times")
+    if last_day < first_day:
+        raise ValueError("the last closed day is before the first")
+    with connect() as conn:
+        return conn.execute(
+            "INSERT INTO closures (restaurant_id, first_day, last_day, created_at) VALUES (?, ?, ?, ?)",
+            (restaurant_id, first_day.isoformat(), last_day.isoformat(), _stamp())).lastrowid
+
+
+def add_pause(restaurant_id: int, duration: timedelta) -> int:
+    """Take no orders from now on for `duration`. Returns the closure's id."""
+    if not timedelta(0) < duration <= opening_hours.MAX_PAUSE:
+        raise ValueError("a pause lasts between 1 minute and 24 hours; use closed days for longer")
+    now = _now()
+    with connect() as conn:
+        return conn.execute(
+            "INSERT INTO closures (restaurant_id, starts_at, ends_at, created_at) VALUES (?, ?, ?, ?)",
+            (restaurant_id, now.isoformat(timespec="seconds"),
+             (now + duration).isoformat(timespec="seconds"), _stamp())).lastrowid
+
+
+def list_closures(restaurant_id: int) -> list:
+    """All closures of this restaurant, past ones too, oldest first."""
+    with connect() as conn:
+        return [dict(r) for r in conn.execute(
+            "SELECT id, first_day, last_day, starts_at, ends_at FROM closures WHERE restaurant_id = ? "
+            "ORDER BY coalesce(first_day, starts_at), id", (restaurant_id,))]
+
+
+def remove_closure(restaurant_id: int, closure_id: int) -> bool:
+    with connect() as conn:
+        return conn.execute("DELETE FROM closures WHERE restaurant_id = ? AND id = ?",
+                            (restaurant_id, closure_id)).rowcount == 1
 
 
 # ---------------------------------------------------------------------------
