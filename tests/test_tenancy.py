@@ -51,7 +51,8 @@ TENANT_FUNCTIONS = [
     "get_history", "save_history", "clear_history", "get_flow_state", "save_flow_state",
     "save_order", "get_order", "set_order_status", "pending_order_nos", "log_usage",
     "usage_summary", "save_menu", "get_active_menu", "import_legacy_orders", "enqueue_inbound",
-    "finish_inbound", "inbox_counts", "primary_sender",
+    "finish_inbound", "inbox_counts", "primary_sender", "latest_order", "schedule_followup",
+    "restaurant_row_for_sending",
 ]
 
 
@@ -209,17 +210,18 @@ def test_retried_message_is_handled_once(client, fake_claude, open_now):
 
 def test_parallel_confirmation_saves_one_order(client, fake_claude, open_now, monkeypatch):
     place_order(client, fake_claude)
-    claim = db.claim_conversation
+    save = db.save_order
 
-    def lose_the_race(restaurant_id, phone):
-        claim(restaurant_id, phone)       # the other "ja" got here first
-        return claim(restaurant_id, phone)
+    def lose_the_race(restaurant_id, phone, **kwargs):
+        db.clear_history(restaurant_id, phone)  # the other "ja" got here first
+        return save(restaurant_id, phone=phone, **kwargs)
 
-    monkeypatch.setattr(db, "claim_conversation", lose_the_race)
+    monkeypatch.setattr(db, "save_order", lose_the_race)
     fake_claude.queue(answer="yes")
     assert send(client, "ja") == ""
     with db.connect() as conn:
         assert conn.execute("SELECT count(*) FROM orders").fetchone()[0] == 0
+    assert db.get_restaurant(RID)["next_order_no"] == 1  # no number is burned
 
 
 def test_each_restaurant_greets_with_its_own_name_and_menu(client, fake_claude, open_now, b):

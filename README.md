@@ -26,7 +26,9 @@ A full order placed in German — the bot auto-detects the language and replies 
 - Asks only what it needs: product variant (buttons, e.g. beef vs. chicken),
   delivery address. The summary offers a drink (if none is in the cart) and
   takes an optional kitchen note ("no onions") typed right there, so neither
-  costs an extra message.
+  costs an extra message. A note given earlier, at any point of the order, is
+  kept too; later notes are added to it and only an explicit correction
+  replaces it.
 - Shows the menu as tappable WhatsApp list messages: categories first, then the
   products of a category with their price. A tapped product goes straight into
   the cart; typing the order in free text keeps working.
@@ -40,7 +42,12 @@ A full order placed in German — the bot auto-detects the language and replies 
 - Prices are in euro. Customers see `7,50 €` (German/Turkish) or `€7.50` (English).
 - The restaurant accepts or rejects each order from WhatsApp (`kabul 12 30` /
   `red 12`); the customer then gets the estimated delivery time or a cancellation.
-- Supports a "cancel" command at any point to reset the current order.
+- Supports a "cancel" command (`stornieren` / `iptal` / `cancel`) at any point:
+  it empties the cart, or cancels an order already sent as long as the
+  restaurant has not accepted it.
+- Follows up on orders nobody decides: the owner is reminded after 5 minutes,
+  the customer is told after 15.
+- Answers "where is my food?" with the status of the last order.
 - Serves many restaurants from one deployment. Each restaurant has its own
   WhatsApp number, menu, hours, owner and order numbers; see "Restaurants".
 - Keeps per-customer conversation history in SQLite (last 10 messages), so
@@ -328,6 +335,30 @@ own restaurant never enter the order flow, so **use a different phone to test
 ordering**. Status and ETA are stored in `orders.status`, `orders.eta_minutes`
 and `orders.status_updated_at`.
 
+### When the owner does not answer
+
+| Time after the order | What happens |
+|---|---|
+| 5 min | The owner gets the order once more, marked "still waiting" |
+| 15 min | The customer is told that it is not confirmed yet and can wait or cancel |
+
+The order stays open: the kitchen may already be cooking without having tapped
+"accept", so the bot never cancels on its own. The times are
+`REMIND_OWNER_AFTER` and `TELL_CUSTOMER_AFTER` in `app.py`. Each step is one
+extra message, and only for undecided orders.
+
+Saving an order and closing the conversation are one database transaction, so
+an error leaves the cart in place for the retry. The order row itself says when
+it needs attention next (`orders.followup_at`, `orders.followup_step`). If the
+process dies after saving but before telling the owner, the worker sends the
+notification about 2 minutes later. After an outage of more than an hour the
+owner is not sent the old order as if it were fresh; the customer is told that
+it was not confirmed.
+
+A customer can cancel until the owner decides; the owner then gets a message
+and a later "accept" is refused. That message is free-form, so it does not
+arrive if the owner's 24-hour window is closed.
+
 ### Why a WhatsApp template is needed (24-hour window)
 
 WhatsApp only delivers free-form messages to someone who wrote to the
@@ -487,6 +518,10 @@ uses its own temporary database.
 | Owner accepts | owner phone: "kabul 12 30" | Customer: order #12 accepted, about 30 minutes |
 | Owner rejects | owner phone: "red 12" | Customer: order #12 cannot be accepted |
 | "cancel" command | "iptal" / "stornieren" / "cancel" at any point | Cart reset, confirmed to customer |
+| Cancel a sent order | "stornieren" right after confirming | Order `cancelled`, owner told; refused once the owner accepted |
+| Early note | "2 Döner Rind, ohne Zwiebeln", address later | Note is in the cart reply, the summary and the owner's message |
+| Remove one variant | one beef and one chicken Döner in the cart, "nimm einen Döner raus" | Bot asks which one (buttons) |
+| Status question | "Wo bleibt mein Essen?" after ordering | Status of the last order, not the menu |
 | Mid-conversation language switch | German message, then a Turkish one | Bot switches language to match the latest message |
 | Unclear order | "bana bir şeyler getir" | Clarifying question returned |
 | Off-menu item | "1 hamburger istiyorum" | Rejected — not on the menu |

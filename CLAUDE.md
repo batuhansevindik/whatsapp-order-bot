@@ -19,7 +19,7 @@ Uber Eats. Current target: an MVP that one real restaurant can use daily.
 - `admin.py` — CLI: add restaurant, numbers, menu import, settings, usage.
 - `order_flow.py` — the order state machine
   (`CART → VARIANT → ADDRESS → CONFIRM → DONE`). No Flask/HTTP/DB imports.
-- `owner_commands.py` — owner replies (`kabul 12 30`, `red 12`).
+- `owner_commands.py` — owner replies (`kabul 12 30`, `red 12`) and the customer's cancel command.
 - `db.py` — all SQL (SQLite): restaurants, senders, menus, conversations, orders, inbox, usage. Path: `DB_PATH`, default `data/bot.db`.
 - `menu.json` — sample menu; imported into the DB with `admin.py`, not read at runtime.
 - `tests/` — pytest. Claude is a fake client (`tests/conftest.py`), no keys needed.
@@ -57,7 +57,12 @@ python app.py                # local server on :5000 (needs .env)
    in `tests/test_tenancy.py` for every new table or query.
 8. **Personal data (DSGVO).** Phone numbers and addresses are personal data.
    Do not log them beyond what the order needs, never commit `.env` or `data/`.
-9. **Cost awareness.** Every outgoing WhatsApp message outside the free tier
+9. **No order gets lost silently.** Saving an order and deleting the
+   conversation stay in one transaction (`db.save_order`). Anything that must
+   happen after saving is recorded in the order row (`followup_at`,
+   `followup_step`) and done by the worker, so a crash only delays it.
+   Notes are only ever added to, unless the customer corrects them.
+10. **Cost awareness.** Every outgoing WhatsApp message outside the free tier
    costs money; templates are charged per message. Do not add chatty extra messages.
 
 ## Working style

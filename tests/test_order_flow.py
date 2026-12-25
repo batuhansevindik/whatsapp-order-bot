@@ -61,12 +61,80 @@ def test_drink_added_at_summary_shows_summary_again_without_confirming():
     assert f.cart_total(MENU, s) == 12.5 + 6.0
 
 
-def test_note_needs_no_extra_question_and_can_be_changed():
+def test_note_needs_no_extra_question_and_later_notes_are_added():
     s = f.Session()
     run(s, ex(add_items=[{"id": 2, "quantity": 1}], wants_checkout=True), ex(address="X 1"))
     run(s, ex(note="acılı"))
     r = run(s, ex(note="soğansız"))
-    assert s.note == "soğansız" and "Not: soğansız" in r and s.stage == f.CONFIRM
+    assert s.note == "acılı; soğansız" and "Not: acılı; soğansız" in r and s.stage == f.CONFIRM
+    r = run(s, ex(note="az acılı", clear_note=True))  # the customer corrects it
+    assert s.note == "az acılı" and s.stage == f.CONFIRM
+    r = run(s, ex(clear_note=True))
+    assert s.note == "" and "Siparişiniz" in r and s.stage == f.CONFIRM
+
+
+@pytest.mark.parametrize("first", [
+    {"add_items": [{"id": 7, "quantity": 2, "variant": "Rindfleisch"}]},   # -> CART
+    {"add_items": [{"id": 7, "quantity": 2}]},                             # -> VARIANT
+    {"add_items": [{"id": 7, "quantity": 2, "variant": "Rindfleisch"}], "wants_checkout": True},  # -> ADDRESS
+    {},                                                                    # nothing ordered yet
+    {"add_items": [{"id": 7, "quantity": 2, "variant": "Rindfleisch"}], "wants_menu": True},
+])
+def test_note_is_kept_whatever_the_bot_was_asking(first):
+    s = f.Session()
+    run(s, ex(note="Nussallergie", **first))
+    run(s, ex(variant_choice="Rindfleisch"), ex(note="2. Stock klingeln"),
+        ex(add_items=[{"id": 2, "quantity": 1}], wants_checkout=True))
+    r = run(s, ex(address="Kortumstr. 1"))
+    assert s.stage == f.CONFIRM and "Nussallergie; 2. Stock klingeln" in r
+    assert f.order_for_storage(MENU, s)["customer_note"] == "Nussallergie; 2. Stock klingeln"
+
+
+def test_products_named_together_with_a_menu_request_are_kept():
+    s = f.Session()
+    r = run(s, ex(add_items=[{"id": 2, "quantity": 2}], wants_menu=True))
+    assert "2x Tavuk Şiş" in r
+
+
+# --- removing one of several variants --------------------------------------------
+
+def two_doner(**state):
+    return f.Session(lang="tr", cart=[f.CartLine(7, 1, "Rindfleisch"), f.CartLine(7, 1, "Hähnchenfleisch")],
+                     **state)
+
+
+def test_remove_takes_the_named_variant():
+    s = two_doner()
+    run(s, ex(remove_items=[{"id": 7, "quantity": 1, "variant": "Hähnchenfleisch"}]))
+    assert [(l.variant, l.qty) for l in s.cart] == [("Rindfleisch", 1)]
+    # A variant that is not in the cart removes nothing.
+    run(s, ex(remove_items=[{"id": 7, "quantity": None, "variant": "Hähnchenfleisch"}]))
+    assert len(s.cart) == 1
+
+
+def test_remove_all_of_a_product_takes_every_variant():
+    s = two_doner()
+    run(s, ex(remove_items=[{"id": 7, "quantity": None}]))
+    assert s.cart == []
+
+
+def test_unclear_removal_asks_and_never_confirms_meanwhile():
+    s = two_doner(stage=f.CONFIRM, checkout_requested=True, address="X 1")
+    r = run(s, ex(remove_items=[{"id": 7, "quantity": 1}]))
+    assert "hangi" in r and len(s.cart) == 2
+    s = f.Session.from_dict(json.loads(json.dumps(s.to_dict())))  # survives storage
+    assert "REMOVED" in f.build_pending_prompt(MENU, s)
+    run(s, ex(answer="yes"))  # not an answer to the question: summary again, not DONE
+    assert s.stage == f.CONFIRM and s.pending_remove is None
+    run(s, ex(remove_items=[{"id": 7, "quantity": 1}]), ex(variant_choice="Hähnchenfleisch"))
+    assert [(l.variant, l.qty) for l in s.cart] == [("Rindfleisch", 1)]
+
+
+def test_swapping_a_variant_removes_the_old_one():
+    s = f.Session(cart=[f.CartLine(7, 1, "Rindfleisch")])
+    run(s, ex(remove_items=[{"id": 7, "quantity": 1}],
+              add_items=[{"id": 7, "quantity": 1, "variant": "Hähnchenfleisch"}]))
+    assert [(l.variant, l.qty) for l in s.cart] == [("Hähnchenfleisch", 1)]
 
 
 def test_stored_session_of_old_flow_continues_to_summary():

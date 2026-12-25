@@ -18,7 +18,7 @@ import json
 import logging
 import threading
 import time
-from datetime import datetime, timedelta
+from datetime import datetime, timedelta, timezone
 
 from dotenv import load_dotenv
 from flask import Flask, abort, request
@@ -78,6 +78,16 @@ MAX_HISTORY = 10  # customer messages kept per number (only for language detecti
 MAX_QUANTITY_PER_ITEM = order_flow.MAX_QTY_PER_LINE  # blocks prank orders like "1000 Döner"
 # A conversation untouched for this long counts as abandoned and starts fresh.
 CONVERSATION_TTL = timedelta(hours=2)
+# An order the owner has not decided: remind the owner after REMIND_OWNER_AFTER,
+# then tell the customer after TELL_CUSTOMER_AFTER more. The order stays open:
+# the kitchen may be cooking without having tapped "accept".
+REMIND_OWNER_AFTER = timedelta(minutes=5)
+TELL_CUSTOMER_AFTER = timedelta(minutes=10)
+# After a long outage the owner is no longer sent an order this old as if it
+# were fresh; the customer is told that it was not confirmed.
+FOLLOWUP_MAX_AGE = timedelta(hours=1)
+# How long "where is my food?" and "cancel" refer to the last order.
+RECENT_ORDER = timedelta(hours=3)
 
 app = Flask(__name__)
 
@@ -159,11 +169,14 @@ SUPPORTED_LANGS = ("de", "tr", "en")
 
 # Owner-notification labels, in each restaurant's owner language (owner_lang).
 OWNER_LABELS = {
-    "en": {"new_order": "🆕 New order", "address": "Address", "note": "Note",
+    "en": {"new_order": "🆕 New order", "reminder": "⏰ Still waiting: order",
+           "address": "Address", "note": "Note",
            "total": "Total", "customer_lang": "Customer language"},
-    "de": {"new_order": "🆕 Neue Bestellung", "address": "Adresse", "note": "Anmerkung",
+    "de": {"new_order": "🆕 Neue Bestellung", "reminder": "⏰ Noch offen: Bestellung",
+           "address": "Adresse", "note": "Anmerkung",
            "total": "Gesamt", "customer_lang": "Kundensprache"},
-    "tr": {"new_order": "🆕 Yeni sipariş", "address": "Adres", "note": "Not",
+    "tr": {"new_order": "🆕 Yeni sipariş", "reminder": "⏰ Hâlâ bekliyor: sipariş",
+           "address": "Adres", "note": "Not",
            "total": "Toplam", "customer_lang": "Müşteri Dili"},
 }
 
@@ -421,10 +434,12 @@ def validate_order(restaurant: tenants.Restaurant, order: dict):
 # ---------------------------------------------------------------------------
 
 def save_order(restaurant: tenants.Restaurant, sender: str, order: dict, total: float,
-               lang: str) -> int:
+               lang: str):
     """
-    Store a validated order and return the restaurant's order number. Unit
-    prices are taken from the menu, never from the model.
+    Store a validated order, close the conversation in the same transaction
+    and return the restaurant's order number (None if another request already
+    confirmed this conversation). Unit prices come from the menu, never from
+    the model.
     """
     menu_by_id = restaurant.menu_by_id
     items = [
@@ -448,6 +463,7 @@ def save_order(restaurant: tenants.Restaurant, sender: str, order: dict, total: 
         subtotal=order.get("subtotal"),
         discounts=order.get("discounts") or [],
         menu_version=restaurant.menu_version,
+        close_conversation=True,
     )
 
 
@@ -526,11 +542,12 @@ def owner_window_open(restaurant: tenants.Restaurant, now: datetime = None) -> b
 
 
 def owner_summary_text(restaurant: tenants.Restaurant, order_no: int, sender: str, order: dict,
-                       total: float, lang: str, with_help: bool = True) -> str:
+                       total: float, lang: str, with_help: bool = True,
+                       reminder: bool = False) -> str:
     """Free-form (multi-line) order summary for the owner, in the owner's language."""
     olang = owner_lang(restaurant)
     labels = OWNER_LABELS[olang]
-    lines = [f"{labels['new_order']} #{order_no} ({db.bare_number(sender)}):"]
+    lines = [f"{labels['reminder' if reminder else 'new_order']} #{order_no} ({db.bare_number(sender)}):"]
     for item in order.get("items", []):
         lines.append(f"- {item.get('quantity')}x {item.get('name')}")
     lines.append(f"{labels['address']}: {order.get('delivery_address', '-')}")
@@ -550,11 +567,12 @@ def owner_summary_text(restaurant: tenants.Restaurant, order_no: int, sender: st
 
 
 def notify_owner(restaurant: tenants.Restaurant, order_no: int, sender: str, order: dict,
-                 total: float, lang: str = DEFAULT_LANG) -> bool:
+                 total: float, lang: str = DEFAULT_LANG, reminder: bool = False) -> bool:
     """
-    Tell this restaurant's owner about a new order. Returns True if the owner
-    was told. owner_notify = panel (reserved for the owner panel, refused by
-    admin.py until it exists) is treated as whatsapp, so no order goes unseen.
+    Tell this restaurant's owner about a new order (or remind them of an
+    undecided one). Returns True if the owner was told. owner_notify = panel
+    (reserved for the owner panel, refused by admin.py until it exists) is
+    treated as whatsapp, so no order goes unseen.
 
     - Owner wrote to the number within the last 24 h: a free-form message
       with the summary and buttons [accept 30] [accept 45] [reject]. It is a
@@ -572,7 +590,7 @@ def notify_owner(restaurant: tenants.Restaurant, order_no: int, sender: str, ord
         olang = owner_lang(restaurant)
         payload = whatsapp_cloud.buttons_payload(
             restaurant.owner_phone, owner_summary_text(restaurant, order_no, sender, order, total, lang,
-                                                       with_help=False),
+                                                       with_help=False, reminder=reminder),
             menu_lists.owner_buttons(order_no, olang))
         wamid = send(restaurant, payload, "buttons")
         if wamid:
@@ -590,9 +608,17 @@ def notify_owner(restaurant: tenants.Restaurant, order_no: int, sender: str, ord
         logger.warning("Owner template failed for %s order #%s; trying a free-form message.",
                        restaurant.slug, order_no)
     wamid = send_text(restaurant, restaurant.owner_phone,
-                      owner_summary_text(restaurant, order_no, sender, order, total, lang))
+                      owner_summary_text(restaurant, order_no, sender, order, total, lang,
+                                         reminder=reminder))
     db.set_owner_notice(restaurant.id, order_no, "text" if wamid else "failed", wamid)
     return bool(wamid)
+
+
+def stored_order(order: dict) -> dict:
+    """An order read from the database, in the shape the notification helpers take."""
+    return {"items": [{"name": i["name"], "quantity": i["quantity"]} for i in order["items"]],
+            "delivery_address": order["delivery_address"],
+            "customer_note": order["customer_note"], "discounts": order["discounts"]}
 
 
 def handle_failed_delivery(restaurant: tenants.Restaurant, failed: dict) -> None:
@@ -606,13 +632,13 @@ def handle_failed_delivery(restaurant: tenants.Restaurant, failed: dict) -> None
     order = db.order_for_owner_wamid(restaurant.id, failed["id"])
     if order is None:
         return  # a customer message that did not arrive: nothing to recover
+    if order["status"] != db.ORDER_NEW:
+        return  # decided or cancelled meanwhile: do not send it as a new order
     order_no = order["order_no"]
     notice = order.get("owner_notice")
     logger.error("Owner notification (%s) for %s order #%s failed after sending (code %s).",
                  notice, restaurant.slug, order_no, failed.get("code"))
-    stored = {"items": [{"name": i["name"], "quantity": i["quantity"]} for i in order["items"]],
-              "delivery_address": order["delivery_address"],
-              "customer_note": order["customer_note"], "discounts": order["discounts"]}
+    stored = stored_order(order)
     if notice == "text" and restaurant.owner_template_name:
         payload = whatsapp_cloud.template_payload(
             restaurant.owner_phone, restaurant.owner_template_name,
@@ -699,6 +725,90 @@ def handle_owner_message(restaurant: tenants.Restaurant, incoming: str, reply_id
     return "" if tap else answer
 
 
+# ---------------------------------------------------------------------------
+# Orders already sent: status, cancelling, follow-up when nobody decides
+# ---------------------------------------------------------------------------
+
+def order_status_text(restaurant: tenants.Restaurant, order: dict, lang: str) -> str:
+    """Where the customer's last order stands (answer to "where is my food?")."""
+    status, eta = order["status"], order.get("eta_minutes")
+    if status == db.ORDER_ACCEPTED and eta:
+        at = datetime.fromisoformat(order["status_updated_at"]).astimezone(restaurant.tz)
+        return owner_commands.customer_text("status_accepted_eta", lang, id=order["order_no"],
+                                            time=at.strftime("%H:%M"), eta=eta)
+    key = {db.ORDER_ACCEPTED: "accepted", db.ORDER_REJECTED: "rejected",
+           db.ORDER_CANCELLED: "order_cancelled"}.get(status, "status_new")
+    return owner_commands.customer_text(key, lang, id=order["order_no"])
+
+
+def handle_cancel(restaurant: tenants.Restaurant, sender: str, word_lang: str) -> str:
+    """
+    The customer's cancel command. An open cart is emptied first; without one
+    it means the last order, which can be cancelled until the owner accepts.
+    """
+    state = db.get_flow_state(restaurant.id, sender) or {}
+    order = db.latest_order(restaurant.id, sender, RECENT_ORDER)
+    lang = normalize_lang(state.get("lang") or (order or {}).get("customer_lang") or word_lang)
+    db.clear_history(restaurant.id, sender)
+    if state.get("cart") or order is None:
+        logger.info("Cart cancelled (%s, %s).", restaurant.slug, mask(sender))
+        reply = msg("cancelled", lang)
+        if order and order["status"] == db.ORDER_NEW:
+            reply += owner_commands.customer_text("other_order_open", lang, id=order["order_no"])
+        return reply
+
+    order_no = order["order_no"]
+    if db.set_order_status(restaurant.id, order_no, db.ORDER_CANCELLED):
+        logger.info("%s order #%s cancelled by the customer.", restaurant.slug, order_no)
+        if not send_text(restaurant, restaurant.owner_phone, owner_commands.owner_text(
+                "customer_cancelled", owner_lang(restaurant), id=order_no)):
+            logger.error("Owner of %s was NOT told that order #%s is cancelled.",
+                         restaurant.slug, order_no)
+        return owner_commands.customer_text("order_cancelled", lang, id=order_no)
+    order = db.get_order(restaurant.id, order_no)  # decided meanwhile or before
+    if order["status"] == db.ORDER_ACCEPTED:
+        return owner_commands.customer_text("too_late_to_cancel", lang, id=order_no)
+    return order_status_text(restaurant, order, lang)
+
+
+def follow_up(restaurant_id: int, order_no: int, step: int) -> None:
+    """
+    One due step of an order the owner has not decided: tell the owner (if a
+    crash prevented it), remind the owner once, then tell the customer.
+    """
+    restaurant = tenants.for_id(restaurant_id)
+    order = db.get_order(restaurant_id, order_no)
+    if restaurant is None or order is None:
+        logger.error("Undecided order #%s of restaurant %s cannot be followed up: no active number.",
+                     order_no, restaurant_id)
+        db.schedule_followup(restaurant_id, order_no)
+        return
+    age = datetime.now(timezone.utc) - datetime.fromisoformat(order["created_at"])
+    if step != db.FOLLOWUP_TELL_CUSTOMER and age <= FOLLOWUP_MAX_AGE:
+        reminder = step == db.FOLLOWUP_REMIND_OWNER
+        if not notify_owner(restaurant, order_no, order["phone"], stored_order(order), order["total"],
+                            order["customer_lang"], reminder=reminder):
+            logger.error("Owner of %s was NOT reached about order #%s.", restaurant.slug, order_no)
+        if reminder:
+            db.schedule_followup(restaurant_id, order_no, db.FOLLOWUP_TELL_CUSTOMER, TELL_CUSTOMER_AFTER)
+        else:
+            db.schedule_followup(restaurant_id, order_no, db.FOLLOWUP_REMIND_OWNER, REMIND_OWNER_AFTER)
+        return
+    logger.error("%s order #%s is still undecided; telling the customer.", restaurant.slug, order_no)
+    send_text(restaurant, order["phone"], owner_commands.customer_text(
+        "still_open", normalize_lang(order["customer_lang"]), id=order_no))
+    db.schedule_followup(restaurant_id, order_no)
+
+
+def run_followups() -> int:
+    """Handle every due follow-up. Returns how many."""
+    handled = 0
+    while True:
+        due = db.claim_followup()
+        if due is None:
+            return handled
+        follow_up(*due)
+        handled += 1
 
 
 # ---------------------------------------------------------------------------
@@ -767,6 +877,12 @@ def reply_part(restaurant: tenants.Restaurant, session: order_flow.Session, answ
     body = (greeting + "\n" + answer) if greeting else answer
     if greeting and menu_pdf_url(restaurant):
         body += menu_lists.pdf_line(menu_pdf_url(restaurant), lang)
+    if session.pending_remove:
+        # Which variant to take out: the ones in the cart as buttons.
+        item_id = session.pending_remove["id"]
+        choice = menu_lists.variant_choice(menu, item_id, body, lang,
+                                           only=order_flow.cart_variants(session, item_id))
+        return {**choice, "fallback": body}
     if session.stage == order_flow.CART and session.cart:
         return {"list": menu_lists.category_list(menu, lang, body=body, checkout=True),
                 "fallback": body + order_flow.text("checkout_typed", lang)}
@@ -849,7 +965,7 @@ def typed_yes_is_stale(session: order_flow.Session, extraction: dict, sent_at) -
     if session.stage != order_flow.CONFIRM or extraction.get("answer") != "yes":
         return False
     if extraction.get("add_items") or extraction.get("remove_items") \
-            or extraction.get("address") or extraction.get("note"):
+            or extraction.get("address") or extraction.get("note") or extraction.get("clear_note"):
         return False  # a change: the flow shows the new summary anyway
     if not session.summary_at:
         return False
@@ -892,21 +1008,21 @@ def handle_message(restaurant: tenants.Restaurant, sender: str, incoming: str,
         logger.info("Suspicious message blocked (%s, %s).", restaurant.slug, mask(sender))
         return [{"body": msg("suspicious", lang)}]
 
-    # "iptal" (cancel) — reset this customer's cart at this restaurant.
-    # BEFORE the working-hours check, so the customer can clear the cart even when
-    # closed (they cannot start a new order, but cancel always works).
-    # The Turkish uppercase "İ" does not lower() to "iptal"; since the phone may
-    # auto-capitalize to "İptal", we first normalize İ->I.
-    if incoming.replace("İ", "I").strip().lower() == "iptal":
-        db.clear_history(restaurant.id, sender)
-        logger.info("Cart cancelled (%s, %s).", restaurant.slug, mask(sender))
-        return [{"body": msg("cancelled", lang)}]
+    # "stornieren" / "iptal" / "cancel": empty the cart, or cancel the order just
+    # sent. BEFORE the working-hours check, so it works even when closed.
+    cancel_lang = None if reply_id else owner_commands.parse_cancel(incoming)
+    if cancel_lang:
+        return [{"body": handle_cancel(restaurant, sender, cancel_lang)}]
 
     # Working-hours check — if closed, reject without ever calling Claude.
     if not is_within_working_hours(restaurant):
         wh = restaurant.menu.get("working_hours", {})
         logger.info("Message outside working hours (%s).", restaurant.slug)
-        return [{"body": msg("closed", lang, open=wh.get("open"), close=wh.get("close"))}]
+        body = msg("closed", lang, open=wh.get("open"), close=wh.get("close"))
+        order = db.latest_order(restaurant.id, sender, RECENT_ORDER)
+        if order:  # ordered shortly before closing and asks about it now
+            body = order_status_text(restaurant, order, lang) + "\n" + body
+        return [{"body": body}]
 
     # A new conversation: nothing stored for this customer at this restaurant
     # (first contact, after a finished or cancelled order, or after
@@ -974,7 +1090,16 @@ def handle_message(restaurant: tenants.Restaurant, sender: str, incoming: str,
         db.save_flow_state(restaurant.id, sender, session.to_dict())
         # Greet in the language Claude just detected, not the first guess.
         greeting = welcome_text(restaurant, session.lang) if is_new else ""
-        if extraction.get("wants_menu") or (is_new and not session.cart):
+        if not session.cart and not extraction.get("wants_menu") \
+                and (extraction.get("off_topic") or extraction.get("answer") != "none"):
+            # Nothing in the cart and nothing ordered: "wo bleibt mein Essen?",
+            # "danke" or a second "ja" is about the order just sent.
+            order = db.latest_order(restaurant.id, sender, RECENT_ORDER)
+            if order:
+                return [{"body": order_status_text(restaurant, order, session.lang)
+                         + owner_commands.customer_text("new_order_hint", session.lang)}]
+        if order_flow.menu_only(extraction) \
+                or (not session.cart and (is_new or extraction.get("wants_menu"))):
             # e.g. "Hallo" or "Speisekarte": greet (if new) and show the
             # categories, all in one list message.
             return [categories_part(restaurant, session.lang, 1, greeting, pdf=True)]
@@ -990,15 +1115,16 @@ def handle_message(restaurant: tenants.Restaurant, sender: str, incoming: str,
         db.clear_history(restaurant.id, sender)
         return [{"body": msg("error", session.lang)}]
 
-    # Only the request that removes the conversation may save: a double "ja"
-    # sent at the same moment creates one order, not two.
-    if not db.claim_conversation(restaurant.id, sender):
+    # Saving and closing the conversation are one transaction: a double "ja"
+    # creates one order, and an error here leaves the cart for the retry.
+    order_no = save_order(restaurant, sender, order, total, session.lang)
+    if order_no is None:
         logger.info("Confirmation already handled (%s, %s).", restaurant.slug, mask(sender))
         return []
-    order_no = save_order(restaurant, sender, order, total, session.lang)
     logger.info("%s order #%s saved (%s).", restaurant.slug, order_no, mask(sender))
     if not notify_owner(restaurant, order_no, sender, order, total, session.lang):
         logger.error("Owner of %s was NOT notified about order #%s.", restaurant.slug, order_no)
+    db.schedule_followup(restaurant.id, order_no, db.FOLLOWUP_REMIND_OWNER, REMIND_OWNER_AFTER)
 
     return [{"body": answer}]
 
@@ -1074,6 +1200,7 @@ def _worker_loop() -> None:
         try:
             db.prune_inbox()
             drain_inbox()
+            run_followups()
         except Exception:
             logger.exception("Inbox worker error.")
         # Woken by each webhook; the timeout also picks up rows left by a

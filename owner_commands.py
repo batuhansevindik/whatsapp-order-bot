@@ -1,5 +1,5 @@
 """
-Restaurant-owner replies: accept or reject an order over WhatsApp.
+Fixed commands: the owner's accept/reject over WhatsApp, the customer's cancel.
 
 The owner answers the new-order notification with a short command:
 
@@ -26,6 +26,29 @@ ACCEPT_WORDS = ("kabul", "onay", "onayla", "accept", "ok", "annehmen", "annahme"
 REJECT_WORDS = ("red", "ret", "reddet", "reject", "ablehnen", "abgelehnt")
 
 MAX_ETA_MINUTES = 240
+
+# A customer's "cancel everything" is recognised in code, without the model:
+# one cancel word plus filler words only. "Döner stornieren" or "nicht
+# stornieren" contain other words and go to Claude like any message.
+CANCEL_WORDS = {
+    "de": {"stornieren", "storniere", "storno", "abbrechen"},
+    "tr": {"iptal"},
+    "en": {"cancel"},
+}
+_CANCEL_FILLERS = set(
+    "ich möchte will würde gerne bitte meine die alles ganze komplette bestellung wieder "
+    "sipariş siparişi siparişimi lütfen et edin eder misiniz etmek istiyorum hepsini "
+    "i want to would like please my the whole order everything".split())
+
+
+def parse_cancel(message: str) -> Optional[str]:
+    """The language of the cancel word if the whole message is a cancel command, else None."""
+    words = re.findall(r"\w+", (message or "").replace("İ", "I").lower())
+    for lang, cancel_words in CANCEL_WORDS.items():
+        rest = [w for w in words if w not in cancel_words]
+        if len(rest) < len(words) and all(w in _CANCEL_FILLERS for w in rest):
+            return lang
+    return None
 
 _WORDS_RE = "|".join(sorted(ACCEPT_WORDS + REJECT_WORDS, key=len, reverse=True))
 _COMMAND_RE = re.compile(
@@ -96,6 +119,13 @@ OWNER_TEXTS = {
     },
     "status_accepted": {"tr": "onaylanmış", "de": "angenommen", "en": "accepted"},
     "status_rejected": {"tr": "reddedilmiş", "de": "abgelehnt", "en": "rejected"},
+    "status_cancelled": {"tr": "müşteri tarafından iptal edilmiş", "de": "vom Kunden storniert",
+                         "en": "cancelled by the customer"},
+    "customer_cancelled": {
+        "tr": "🚫 Müşteri #{id} numaralı siparişi iptal etti. Lütfen hazırlamayın.",
+        "de": "🚫 Der Kunde hat Bestellung #{id} storniert. Bitte nicht zubereiten.",
+        "en": "🚫 The customer cancelled order #{id}. Please do not prepare it.",
+    },
     "status_archived": {"tr": "arşivlenmiş", "de": "archiviert", "en": "archived"},
     "no_pending": {
         "tr": "Bekleyen sipariş yok.",
@@ -137,6 +167,53 @@ CUSTOMER_TEXTS = {
         "de": "✅ Ihre Bestellung #{id} wurde vom Restaurant angenommen und wird zubereitet.",
         "tr": "✅ #{id} numaralı siparişiniz restoran tarafından onaylandı ve hazırlanıyor.",
         "en": "✅ Your order #{id} has been accepted by the restaurant and is being prepared.",
+    },
+    # Answers about an order that was already sent to the restaurant.
+    "status_new": {
+        "de": "Ihre Bestellung #{id} liegt dem Restaurant vor, ist aber noch nicht bestätigt. "
+              "Zum Stornieren schreiben Sie 'stornieren'.",
+        "tr": "#{id} numaralı siparişiniz restorana iletildi ama henüz onaylanmadı. "
+              "İptal etmek için 'iptal' yazın.",
+        "en": "Your order #{id} is with the restaurant but not confirmed yet. "
+              "To cancel it, type 'cancel'.",
+    },
+    "status_accepted_eta": {
+        "de": "Ihre Bestellung #{id} wurde um {time} Uhr angenommen, Lieferzeit ca. {eta} Minuten.",
+        "tr": "#{id} numaralı siparişiniz saat {time} itibarıyla onaylandı, teslimat yaklaşık {eta} dakika.",
+        "en": "Your order #{id} was accepted at {time}, delivery takes about {eta} minutes.",
+    },
+    "new_order_hint": {
+        "de": "\nNeue Bestellung? Schreiben Sie 'menu'.",
+        "tr": "\nYeni sipariş için 'menü' yazın.",
+        "en": "\nNew order? Type 'menu'.",
+    },
+    "still_open": {
+        "de": "⏳ Das Restaurant hat Ihre Bestellung #{id} noch nicht bestätigt. "
+              "Sie können weiter warten oder mit 'stornieren' absagen.",
+        "tr": "⏳ Restoran #{id} numaralı siparişinizi henüz onaylamadı. "
+              "Bekleyebilir ya da 'iptal' yazarak vazgeçebilirsiniz.",
+        "en": "⏳ The restaurant has not confirmed your order #{id} yet. "
+              "You can keep waiting or type 'cancel' to call it off.",
+    },
+    "order_cancelled": {
+        "de": "Ihre Bestellung #{id} wurde storniert.",
+        "tr": "#{id} numaralı siparişiniz iptal edildi.",
+        "en": "Your order #{id} has been cancelled.",
+    },
+    "too_late_to_cancel": {
+        "de": "Ihre Bestellung #{id} wurde bereits angenommen und kann hier nicht mehr storniert "
+              "werden. Bitte wenden Sie sich direkt an das Restaurant.",
+        "tr": "#{id} numaralı siparişiniz onaylandığı için buradan iptal edilemiyor. "
+              "Lütfen doğrudan restoranla iletişime geçin.",
+        "en": "Your order #{id} has already been accepted and can no longer be cancelled here. "
+              "Please contact the restaurant directly.",
+    },
+    "other_order_open": {
+        "de": "\nIhre bereits gesendete Bestellung #{id} bleibt bestehen. Um auch sie zu stornieren, "
+              "schreiben Sie noch einmal 'stornieren'.",
+        "tr": "\nDaha önce gönderdiğiniz #{id} numaralı sipariş duruyor. Onu da iptal etmek için "
+              "tekrar 'iptal' yazın.",
+        "en": "\nYour order #{id}, already sent, still stands. To cancel it too, type 'cancel' again.",
     },
     "rejected": {
         "de": "❌ Leider kann das Restaurant Ihre Bestellung #{id} gerade nicht annehmen. "
