@@ -26,7 +26,7 @@ DEFAULT_DB_PATH = os.path.join(os.path.dirname(os.path.abspath(__file__)), "data
 
 _db_path = os.environ.get("DB_PATH") or DEFAULT_DB_PATH
 
-SCHEMA_VERSION = 5
+SCHEMA_VERSION = 6
 
 SCHEMA = """
 CREATE TABLE IF NOT EXISTS restaurants (
@@ -91,6 +91,16 @@ CREATE TABLE IF NOT EXISTS closures (
 );
 
 CREATE INDEX IF NOT EXISTS idx_closures_restaurant ON closures(restaurant_id);
+
+-- Products that ran out. They stay on the menu; the order flow hides and
+-- refuses them. Kept outside the menu document: no new menu version, and the
+-- cached prompt stays the same.
+CREATE TABLE IF NOT EXISTS unavailable_items (
+    restaurant_id  INTEGER NOT NULL REFERENCES restaurants(id),
+    menu_item_id   INTEGER NOT NULL,
+    until          TEXT,                   -- ISO-8601, UTC; NULL = until someone sells it again
+    PRIMARY KEY (restaurant_id, menu_item_id)
+);
 
 -- Menus are versioned JSON documents (same shape as menu.json). Exactly one
 -- version per restaurant is active. Orders keep their own name/price copy.
@@ -552,7 +562,11 @@ def remove_closure(restaurant_id: int, closure_id: int) -> bool:
 # ---------------------------------------------------------------------------
 
 def save_menu(restaurant_id: int, menu: dict) -> int:
-    """Store a new menu version and make it the active one. Returns the version."""
+    """
+    Store a new menu version and make it the active one. Returns the version.
+    "Sold out" marks of products that are no longer on the menu are dropped.
+    """
+    ids = [int(item["id"]) for item in menu["items"]]
     with connect() as conn:
         version = conn.execute(
             "SELECT coalesce(max(version), 0) + 1 FROM menus WHERE restaurant_id = ?",
@@ -563,6 +577,8 @@ def save_menu(restaurant_id: int, menu: dict) -> int:
             "INSERT INTO menus (restaurant_id, version, json, is_active, imported_at) VALUES (?, ?, ?, 1, ?)",
             (restaurant_id, version, json.dumps(menu, ensure_ascii=False), _stamp()),
         )
+        conn.execute("DELETE FROM unavailable_items WHERE restaurant_id = ? "
+                     f"AND menu_item_id NOT IN ({', '.join('?' * len(ids))})", (restaurant_id, *ids))
         return version
 
 
@@ -574,6 +590,31 @@ def get_active_menu(restaurant_id: int):
             (restaurant_id,),
         ).fetchone()
         return (row["version"], json.loads(row["json"])) if row else None
+
+
+def set_unavailable(restaurant_id: int, menu_item_id: int, until: datetime = None) -> None:
+    """The product ran out: until this moment (aware), or until set_available()."""
+    until = until.astimezone(timezone.utc).isoformat(timespec="seconds") if until else None
+    with connect() as conn:
+        conn.execute("INSERT INTO unavailable_items (restaurant_id, menu_item_id, until) VALUES (?, ?, ?) "
+                     "ON CONFLICT(restaurant_id, menu_item_id) DO UPDATE SET until = excluded.until",
+                     (restaurant_id, menu_item_id, until))
+
+
+def set_available(restaurant_id: int, menu_item_id: int) -> bool:
+    """Sell it again. False if it was not marked."""
+    with connect() as conn:
+        return conn.execute("DELETE FROM unavailable_items WHERE restaurant_id = ? AND menu_item_id = ?",
+                            (restaurant_id, menu_item_id)).rowcount == 1
+
+
+def get_unavailable(restaurant_id: int) -> dict:
+    """{menu_item_id: until (UTC) or None} of the products that are sold out now."""
+    with connect() as conn:
+        return {r["menu_item_id"]: datetime.fromisoformat(r["until"]) if r["until"] else None
+                for r in conn.execute(
+                    "SELECT menu_item_id, until FROM unavailable_items WHERE restaurant_id = ? "
+                    "AND (until IS NULL OR until > ?)", (restaurant_id, _stamp()))}
 
 
 # ---------------------------------------------------------------------------

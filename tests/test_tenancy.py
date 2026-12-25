@@ -54,7 +54,7 @@ TENANT_FUNCTIONS = [
     "finish_inbound", "inbox_counts", "primary_sender", "latest_order", "schedule_followup",
     "restaurant_row_for_sending", "amend_order", "set_update_notice", "order_for_update_wamid",
     "set_opening_hours", "clear_opening_hours", "get_opening_hours", "add_closed_days", "add_pause",
-    "list_closures", "remove_closure",
+    "list_closures", "remove_closure", "set_unavailable", "set_available", "get_unavailable",
 ]
 
 
@@ -324,6 +324,16 @@ def test_closures_and_weekday_hours_are_per_restaurant(b):
     assert restaurant().schedule.is_open(monday) and not restaurant(B_PNID).schedule.is_open(monday)
     db.add_pause(b, timedelta(minutes=30))
     assert restaurant().schedule.pauses == [] and len(restaurant(B_PNID).schedule.pauses) == 1
+
+
+def test_sold_out_products_are_per_restaurant(b):
+    db.set_unavailable(b, 6)
+    assert db.get_unavailable(RID) == {} and restaurant().menu["unavailable"] == []
+    assert db.get_unavailable(b) == {6: None} and restaurant(B_PNID).menu["unavailable"] == [6]
+    assert not db.set_available(RID, 6) and db.get_unavailable(b)
+    db.save_menu(RID, {**copy.deepcopy(MENU_FILE), "items": MENU_FILE["items"][:1], "campaigns": []})
+    assert db.get_unavailable(b) == {6: None}  # a new menu at A drops only A's marks
+    assert db.set_available(b, 6) and db.get_unavailable(b) == {}
 
 
 def test_minimum_order_comes_from_the_restaurant(b):

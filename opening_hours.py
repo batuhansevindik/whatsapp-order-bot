@@ -89,6 +89,18 @@ class Schedule:
                 return shift
         return None
 
+    def end_of_day(self, now: datetime = None) -> datetime:
+        """
+        When "sold out today" ends (UTC): with the shift running now, else with
+        the one that starts today, else at midnight. Never in the past.
+        """
+        now = self._utc(now)
+        today = now.astimezone(self.tz).date()
+        shift = self.current_shift(now) or self.shift(today)
+        if shift and shift[1] > now:
+            return shift[1]
+        return _at(today + timedelta(days=1), "00:00", self.tz)
+
     def is_paused(self, now: datetime = None) -> bool:
         now = self._utc(now)
         return any(start <= now < end for start, end in self.pauses)

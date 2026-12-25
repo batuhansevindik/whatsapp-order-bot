@@ -1305,6 +1305,33 @@ def handle_message(restaurant: tenants.Restaurant, sender: str, incoming: str,
     is_new = db.get_flow_state(restaurant.id, sender) is None \
         and not db.get_history(restaurant.id, sender)
     session = load_session(restaurant, sender, lang)
+    order_flow.drop_sold_out(restaurant.menu, session)
+    parts = handle_order_message(restaurant, sender, session, incoming, reply_id, sent_at, is_new)
+    return add_notice(parts, order_flow.sold_out_notice(restaurant.menu, session))
+
+
+def add_notice(parts: list, notice: str) -> list:
+    """
+    Put a notice in front of the last part, in the same message (messages cost
+    money). Only if WhatsApp would cut the text does it go out on its own.
+    """
+    if not notice or not parts:
+        return parts
+    part = dict(parts[-1])
+    interactive = part["list"]["body"] if part.get("list") else part.get("body") if part.get("buttons") else ""
+    if interactive and len(notice + interactive) > whatsapp_cloud.BODY_MAX:
+        return parts[:-1] + [{"body": notice.strip()}, part]
+    if part.get("list"):
+        part["list"] = {**part["list"], "body": notice + part["list"]["body"]}
+    for key in ("body", "fallback"):
+        if part.get(key):
+            part[key] = notice + part[key]
+    return parts[:-1] + [part]
+
+
+def handle_order_message(restaurant: tenants.Restaurant, sender: str, session: order_flow.Session,
+                         incoming: str, reply_id: str, sent_at, is_new: bool) -> list:
+    """A message to the order flow while the restaurant takes orders. Returns the parts to send."""
     now = datetime.now(restaurant.tz)  # decides day-based campaigns
     menu = restaurant.menu
 

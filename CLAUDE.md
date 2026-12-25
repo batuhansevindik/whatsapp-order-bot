@@ -41,7 +41,8 @@ python app.py                # local server on :5000 (needs .env)
    product/variant validity are computed in code from `menu.json`. Never let a
    model output reach a price, a discount or a saved order unchecked.
 2. **The flow lives in `order_flow.py`, not in the prompt.** New steps are new
-   states/transitions with tests, not new prompt instructions.
+   states/transitions with tests, not new prompt instructions. What is sold out
+   (`menu["unavailable"]`) stays out of the prompt: the code refuses it, the cache stays valid.
 3. **Customer-facing text is fixed templates** (TR/DE/EN). The model never
    writes free text to the customer.
 4. **Order-only bot.** Meta bans general-purpose AI assistants on the WhatsApp

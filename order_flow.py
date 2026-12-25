@@ -98,6 +98,10 @@ class Session:
     # Part of the summary token: whoever wrote "nut allergy" then must see the
     # summary (without it) again before the order can be confirmed.
     missed: int = 0
+    # Sold-out products (ids) of the message being handled: taken out of the
+    # cart, or asked for and refused. Told to the customer once (sold_out_notice).
+    sold_out_removed: list = field(default_factory=list)
+    sold_out_refused: list = field(default_factory=list)
 
     def to_dict(self) -> dict:
         return asdict(self)
@@ -413,6 +417,16 @@ TEXTS = {
         "tr": "Bu konuda size yardımcı olamam. Sipariş vermek isterseniz menüden seçim yapabilirsiniz.",
         "en": "I can't help with that. If you'd like to order, you can choose from the menu.",
     },
+    "sold_out_removed": {
+        "de": "Nicht mehr verfügbar und aus dem Warenkorb entfernt: {items}.\n",
+        "tr": "Tükendi ve sepetinizden çıkarıldı: {items}.\n",
+        "en": "No longer available and removed from your cart: {items}.\n",
+    },
+    "sold_out_refused": {
+        "de": "Im Moment leider nicht verfügbar: {items}.\n",
+        "tr": "Şu an maalesef yok: {items}.\n",
+        "en": "Sorry, not available right now: {items}.\n",
+    },
     "menu_header": {"de": "Unsere Speisekarte:", "tr": "Menümüz:", "en": "Our menu:"},
     "cancel_hint": {
         "de": "\n(Um Ihren Warenkorb zu leeren, schreiben Sie 'stornieren'.)",
@@ -433,6 +447,11 @@ def text(key: str, lang: str, **fmt) -> str:
 
 def _menu_index(menu: dict) -> dict:
     return {int(item["id"]): item for item in menu["items"]}
+
+
+def sellable_items(menu: dict) -> list:
+    """The products a customer can order now: the menu without what is sold out."""
+    return [item for item in menu["items"] if int(item["id"]) not in menu.get("unavailable", ())]
 
 
 DEFAULT_CURRENCY = "EUR"
@@ -504,12 +523,16 @@ def category_name(menu: dict, category_id: str, lang: str) -> str:
 
 
 def menu_categories(menu: dict) -> list:
-    """Category ids in display order: menu["categories"] first, then any others used by items."""
+    """
+    Category ids in display order: menu["categories"] first, then any others
+    used by items. Without categories where everything is sold out.
+    """
+    items = sellable_items(menu)
     order = [c["id"] for c in menu.get("categories") or []]
-    for item in menu["items"]:
+    for item in items:
         if item.get("category") and item["category"] not in order:
             order.append(item["category"])
-    return [c for c in order if any(i.get("category") == c for i in menu["items"])]
+    return [c for c in order if any(i.get("category") == c for i in items)]
 
 
 def format_menu(menu: dict, lang: str) -> str:
@@ -518,7 +541,7 @@ def format_menu(menu: dict, lang: str) -> str:
     for cat in menu_categories(menu):
         rows.append(f"\n*{category_name(menu, cat, lang)}*")
         rows += [f"{item['name']} - {money(menu, item['price'], lang)}"
-                 for item in menu["items"] if item.get("category") == cat]
+                 for item in sellable_items(menu) if item.get("category") == cat]
     return "\n".join(rows)
 
 
@@ -533,7 +556,7 @@ def first_line_missing_variant(menu: dict, session: Session) -> Optional[CartLin
 def offers_drink(menu: dict, session: Session) -> bool:
     """The summary offers a drink when the menu has drinks and the cart has none."""
     return not has_drink(menu, session) and any(
-        i.get("category") == DRINK_CATEGORY for i in menu["items"])
+        i.get("category") == DRINK_CATEGORY for i in sellable_items(menu))
 
 
 def summary_token(menu: dict, session: Session, now: Optional[datetime] = None) -> str:
@@ -563,6 +586,8 @@ def stale_confirm(menu: dict, session: Session, now: Optional[datetime] = None) 
     if now is None:
         now = campaigns.restaurant_now(menu)
     session.stage = _next_stage(menu, session)
+    if session.stage != CONFIRM:  # e.g. below the minimum now: nothing to confirm yet
+        return _prompt_for(menu, session, now)
     return text("stale_confirm", session.lang) + _prompt_for(menu, session, now)
 
 
@@ -605,6 +630,51 @@ def sync_menu_version(menu: dict, session: Session) -> bool:
         kept.append(line)
     session.cart = kept
     return changed
+
+
+def drop_sold_out(menu: dict, session: Session) -> None:
+    """
+    Call for every message, right after loading the session: products that sold
+    out since the last message leave the cart. The old summary can no longer
+    be confirmed, by tap (its token changes) or by typing.
+    """
+    gone = set(menu.get("unavailable", ()))
+    session.sold_out_refused = []
+    session.sold_out_removed = sorted({line.id for line in session.cart} & gone)
+    if not session.sold_out_removed:
+        return
+    session.cart = [line for line in session.cart if line.id not in gone]
+    if session.pending_remove and session.pending_remove["id"] in gone:
+        session.pending_remove = None
+    if session.stage == CONFIRM:
+        session.summary_at = UNSEEN
+    if not session.cart:
+        session.stage = CART
+        session.checkout_requested = False
+
+
+def refuse_sold_out(menu: dict, session: Session, extraction: dict) -> dict:
+    """The extraction without sold-out products to add; they are remembered for the notice."""
+    gone, kept = set(menu.get("unavailable", ())), []
+    for raw in extraction.get("add_items") or []:
+        try:
+            item_id = int(raw["id"])
+        except (KeyError, TypeError, ValueError):
+            continue  # apply_cart_changes ignores it too
+        if item_id not in gone:
+            kept.append(raw)
+        elif item_id not in session.sold_out_refused:
+            session.sold_out_refused.append(item_id)
+    return {**extraction, "add_items": kept}
+
+
+def sold_out_notice(menu: dict, session: Session) -> str:
+    """What to tell the customer about sold-out products, in front of the answer ("" = nothing)."""
+    index = _menu_index(menu)
+    refused = [i for i in session.sold_out_refused if i not in session.sold_out_removed]
+    return "".join(
+        text(key, session.lang, items=", ".join(index[i]["name"] for i in ids if i in index))
+        for key, ids in (("sold_out_removed", session.sold_out_removed), ("sold_out_refused", refused)) if ids)
 
 
 def reconcile_menu(menu: dict, session: Session, now: Optional[datetime] = None) -> Optional[str]:
@@ -815,11 +885,11 @@ def _prompt_for(menu: dict, session: Session, now: Optional[datetime] = None) ->
                      note=note, total=format_total(menu, session, now))
         drink_hint = note_hint = ""
         if offers_drink(menu, session):
-            drinks = [i for i in menu["items"] if i.get("category") == DRINK_CATEGORY]
+            drinks = [i for i in sellable_items(menu) if i.get("category") == DRINK_CATEGORY]
             drink_hint = text("drink_hint", lang, options=", ".join(
                 f"{d['name']} {money(menu, d['price'], lang)}" for d in drinks))
             hint = campaigns.free_item_hint(menu, session.cart, now)
-            if hint:
+            if hint and set(map(int, hint["item_ids"])) - set(menu.get("unavailable", ())):
                 drink_hint += text("free_item_hint", lang, name=campaigns.rule_name(hint, lang))
         if not session.note:
             note_hint = text("note_hint", lang)
@@ -878,7 +948,10 @@ def advance(menu: dict, session: Session, extraction: dict, now: Optional[dateti
         extraction = {**extraction, "variant_choice": None, "add_items": [], "remove_items": [
             {**removal, "variant": extraction["variant_choice"]}]}
 
-    cart_changed = apply_cart_changes(menu, session, extraction)
+    extraction = refuse_sold_out(menu, session, extraction)
+    # A refused product counts as a change: "yes, and an Ayran" must not
+    # confirm the order without the Ayran.
+    cart_changed = apply_cart_changes(menu, session, extraction) or bool(session.sold_out_refused)
 
     note_changed = update_note(session, extraction, message)
 
