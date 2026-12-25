@@ -10,8 +10,8 @@ header.shut{background:#b3231b}
 header p{margin:0}
 /* One line in every language: the buttons below must not move when the state changes. */
 h1{font-size:clamp(23px,7.2vw,40px);line-height:1.08;margin:8px 0 6px}
-nav{display:grid;grid-template-columns:repeat(2,minmax(0,1fr))}
-nav a{padding:14px 4px;text-align:center;font-weight:600;text-decoration:none;color:var(--dim);border-bottom:3px solid var(--line)}
+nav{display:flex}
+nav a{flex:1 1 auto;padding:14px 2px;font-size:clamp(14px,4.2vw,16px);text-align:center;font-weight:600;text-decoration:none;color:var(--dim);border-bottom:3px solid var(--line)}
 nav a[aria-current]{color:var(--key);border-color:var(--key)}
 main{padding-block:20px 60px}
 h2{font-size:20px;margin:30px 0 8px}
@@ -37,7 +37,8 @@ button small{display:block;font-weight:400;font-size:14px;color:var(--dim)}
 .row{display:flex;align-items:center;justify-content:space-between;gap:10px;min-height:56px;padding:4px 0;border-bottom:1px solid var(--line);color:inherit;text-decoration:none}
 .row b{font-variant-numeric:tabular-nums}
 .row small{display:block;font-size:14px;color:var(--dim)}
-.row>b{white-space:nowrap}
+.row>b{flex:none;white-space:nowrap}
+.row>span{min-width:0}
 .miss{color:var(--miss)}
 .dim{color:var(--dim);font-size:14px}
 .note{background:var(--soft);border-radius:10px;padding:10px 12px;margin:0 0 18px}
@@ -64,3 +65,6 @@ legend{font-weight:600;padding:0 4px}
 [name=closed]{margin-top:24px;height:auto}
 .leave{margin-top:44px}
 .leave button{color:var(--dim)}
+.after{margin-top:20px}
+.pick{display:grid;grid-template-columns:minmax(0,1fr) 76px;gap:10px}
+.big{font-size:clamp(28px,9vw,44px);font-weight:700;line-height:1.1;margin:0 0 8px}

@@ -1,0 +1,9 @@
+{% extends "panel/base.html" %}
+{% block heading %}{{ t('new_campaign') }}{% endblock %}
+{% block main %}
+<h2>{{ t('choose_type') }}</h2>
+{% for kind in types %}
+<a class="row" href="{{ url_for('panel.new_campaign_form', kind=kind) }}"><span><b>{{ t('type_' + kind) }}</b><small>{{ t('about_' + kind) }}</small></span></a>
+{% endfor %}
+<a class="button more" href="{{ url_for('panel.campaigns') }}">{{ t('back') }}</a>
+{% endblock %}

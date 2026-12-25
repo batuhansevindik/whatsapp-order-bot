@@ -1,0 +1,15 @@
+{% extends "panel/base.html" %}
+{% block heading %}{{ t('tab_summary') }}{% endblock %}
+{% block main %}
+<h2>{{ t('saved_this_month') }}</h2>
+{% if this_month.saved %}<p class="big">{{ this_month.saved }}</p>{% endif %}
+<p>{{ this_month.orders }}</p>
+<h2>{{ t('last_month') }}</h2>
+<p>{% if last_month.saved %}<b>{{ last_month.saved }}</b><br>{% endif %}{{ last_month.orders }}</p>
+<h2><label for="rate">{{ t('rate_label') }}</label></h2>
+<form class="inline" method="post" action="{{ url_for('panel.save_rate') }}"><input type="hidden" name="key" value="{{ form_key }}">
+<input id="rate" name="rate" inputmode="decimal" autocomplete="off" value="{{ rate }}" aria-describedby="rate-hint"><button class="go">{{ t('save') }}</button>
+</form>
+<p class="dim" id="rate-hint">{{ t('rate_hint') }}</p>
+<p class="note">{{ t('estimate') }}</p>
+{% endblock %}

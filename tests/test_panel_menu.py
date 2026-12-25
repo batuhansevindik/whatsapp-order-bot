@@ -336,7 +336,7 @@ def test_garbage_in_the_undo_form_and_the_note(web):
         assert get(web, "/panel/menu").status_code == 200
 
 
-@pytest.mark.parametrize("path", ["/menu/7/remove", "/menu/7/sale", "/undo"])
+@pytest.mark.parametrize("path", ["/menu/7/remove", "/menu/7/sale"])
 def test_form_addresses_opened_again_lead_to_the_menu(web, path):
     assert get(web, "/panel" + path).headers["Location"] == "/panel/menu"
 

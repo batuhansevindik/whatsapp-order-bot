@@ -36,6 +36,7 @@ from datetime import date, datetime, timedelta, timezone
 import allergens
 import db
 import opening_hours
+import panel_summary
 import tenants
 
 SETTABLE = [f for f in db.RESTAURANT_FIELDS
@@ -191,6 +192,10 @@ def cmd_set(args) -> None:
                 fail("min_order must be a number")
             if value < 0:
                 fail("min_order cannot be negative")
+        elif key == "commission_rate":
+            value = panel_summary.parse_rate(value)
+            if value is None:
+                fail("commission_rate must be a percentage between 1 and 50")
         elif key == "active":
             value = 1 if value.lower() in ("1", "true", "yes", "on") else 0
         elif value == "":

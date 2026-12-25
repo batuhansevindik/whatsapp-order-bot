@@ -158,7 +158,7 @@ def test_minimum_order_uses_subtotal_before_discount():
 def test_changed_price_before_yes_shows_summary_again():
     menu = menu_with({"id": "mon", "type": "percent", "percent": 10, "days": ["mon"]})
     s, summary = to_summary(menu, MONDAY)
-    assert "🎁 Rabatt = -1,75 €" in summary  # unnamed rule gets a generic label
+    assert "🎁 10 % Rabatt = -1,75 €" in summary  # unnamed rule gets a generic label
     assert s.quoted_total == 15.75
     r = f.advance(menu, s, ex(answer="yes"), TUESDAY)  # discount ended at midnight
     assert s.stage == f.CONFIRM and "geändert" in r and "17,50 €" in r

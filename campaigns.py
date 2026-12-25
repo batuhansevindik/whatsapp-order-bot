@@ -16,7 +16,8 @@ Supported rule types (see README, "Campaigns"):
                 Percentage off what is left after the rules above.
 
 Every rule may also have:
-    "name":        {"de": "...", "tr": "...", "en": "..."}  shown as the discount line
+    "name":        {"de": "...", "tr": "...", "en": "..."}  shown as the discount line;
+                   without it the name is written from the rule (rule_name)
     "days":        ["mon", "tue", ...]  weekdays it is valid, in the restaurant's time zone
     "valid_from" / "valid_until": "YYYY-MM-DD" (inclusive)
     "active":      false to switch a rule off without deleting it
@@ -30,6 +31,8 @@ from __future__ import annotations
 from datetime import date, datetime
 from typing import Iterable, Optional
 from zoneinfo import ZoneInfo
+
+from amounts import money
 
 WEEKDAYS = ("mon", "tue", "wed", "thu", "fri", "sat", "sun")
 DEFAULT_TZ = "Europe/Berlin"
@@ -53,11 +56,46 @@ def _is_active(rule: dict, now: datetime) -> bool:
     return True
 
 
-def rule_name(rule: dict, lang: str) -> str:
+def weekdays(rule: dict) -> list:
+    """The weekdays a rule is limited to (0 = Monday); [] = every day."""
+    days = sorted({WEEKDAYS.index(d.lower()[:3]) for d in rule.get("days") or []})
+    return days if len(days) < 7 else []
+
+
+def rule_name(rule: dict, lang: str, menu: dict) -> str:
+    """The name from the menu file, else one written from the rule, so it is always true."""
     name = rule.get("name")
     if isinstance(name, dict):
-        return name.get(lang) or name.get("de") or next(iter(name.values()), "")
-    return name or {"de": "Rabatt", "tr": "İndirim", "en": "Discount"}.get(lang, "Rabatt")
+        name = name.get(lang) or name.get("de") or next(iter(name.values()), "")
+    return name or _written_name(rule, lang if lang in _WRITTEN else "de", menu)
+
+
+_WRITTEN = {
+    "de": {"bundle": "{items} für {price}", "free_item": "Ab {minimum} gratis: {items}", "or": " oder ",
+           "more": "{count} weitere", "percent": "{percent} % Rabatt", "minimum": " ab {minimum}"},
+    "tr": {"bundle": "{items}, birlikte {price}", "free_item": "{minimum} ve üzeri bedava: {items}", "or": " veya ",
+           "more": "{count} ürün daha", "percent": "%{percent} indirim", "minimum": ", {minimum} ve üzeri"},
+    "en": {"bundle": "{items} for {price}", "free_item": "Free from {minimum}: {items}", "or": " or ",
+           "more": "{count} more", "percent": "{percent}% off", "minimum": " from {minimum}"},
+}
+NAMED_FREE_ITEMS = 3  # more would make every summary long
+
+
+def _written_name(rule: dict, lang: str, menu: dict) -> str:
+    words, products = _WRITTEN[lang], {int(i["id"]): i["name"] for i in menu["items"]}
+    minimum = money(menu, float(rule.get("min_subtotal") or 0), lang)
+    if rule["type"] == "bundle":
+        parts = [(int(p.get("qty", 1)), products.get(int(p["id"]), "?")) for p in rule.get("items", [])]
+        return words["bundle"].format(items=" + ".join(f"{qty} {name}" for qty, name in parts),
+                                      price=money(menu, float(rule["price"]), lang))
+    if rule["type"] == "free_item":
+        named = [products.get(int(i), "?") for i in rule.get("item_ids", [])]
+        if len(named) > NAMED_FREE_ITEMS + 1:
+            named = named[:NAMED_FREE_ITEMS] + [words["more"].format(count=len(named) - NAMED_FREE_ITEMS)]
+        return words["free_item"].format(minimum=minimum, items=words["or"].join(named))
+    percent = f"{float(rule['percent']):g}".replace(".", "," if lang != "en" else ".")
+    return words["percent"].format(percent=percent) \
+        + (words["minimum"].format(minimum=minimum) if rule.get("min_subtotal") else "")
 
 
 def _r(amount: float) -> float:
@@ -88,7 +126,7 @@ def compute(menu: dict, cart: Iterable, lang: str = "de", now: Optional[datetime
         amount = _r(min(amount, subtotal - sum(d["amount"] for d in discounts)))
         if amount > 0:
             discounts.append({"campaign": rule.get("id", rule["type"]),
-                              "name": rule_name(rule, lang), "amount": amount})
+                              "name": rule_name(rule, lang, menu), "amount": amount})
 
     for rule in menu.get("campaigns") or []:
         if not _is_active(rule, now):

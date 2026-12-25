@@ -296,7 +296,7 @@ def test_campaign_with_days_and_dates_survives_edits_and_counts_the_bundle_check
     _, text = save(web, 1, price="6,50")  # 2 x 6.50 = 13
     assert "kapanan kampanya: Mittwoch" in toast(text)
     _, text = remove(web, 2)
-    assert "Silinen kampanya: İndirim" in toast(text)
+    assert "Silinen kampanya: 20,00 € ve üzeri bedava: Cola" in toast(text)
     assert [r["id"] for r in restaurant().menu["campaigns"]] == ["mi", "alles"]
     for _ in range(3):
         undo_last(web)
@@ -645,7 +645,7 @@ def test_message_names_every_changed_field(web, lang, words):
 def test_removal_message_and_the_form_agree(web):
     before = page(web, f"/menu/{AYRAN}")
     assert "Yalnızca bu ürünle çalışan kampanya da silinir" in before
-    assert "kampanya" not in page(web, f"/menu/{KUNEFE}").lower()
+    assert "kampanya" not in page(web, f"/menu/{KUNEFE}").split("<main>")[1].lower()
 
 
 def test_error_page_never_carries_the_success_of_another_change(web):

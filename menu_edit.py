@@ -173,23 +173,27 @@ def remove_item(document: dict, item_id: int, seen: str):
         raise Refused("error_changed")
     if len(document["items"]) == 1:
         raise Refused("error_last_item")
-    document = copy.deepcopy(document)
+    old_document, document = document, copy.deepcopy(document)
     document["items"] = [i for i in document["items"] if int(i["id"]) != item_id]
     kept, gone, left = [], [], []
     for rule in document.get("campaigns") or []:
+        name = names(old_document, rule)
         if rule.get("type") == "free_item":
             others = [i for i in rule.get("item_ids", []) if int(i) != item_id]
             keep = bool(others)
             if keep and len(others) < len(rule["item_ids"]):
-                left.append(_names(rule))
+                left.append(name)
             rule["item_ids"] = others
         else:
             keep = not any(int(p["id"]) == item_id for p in rule.get("items") or [])
-        (kept if keep else gone).append(rule)
+        if keep:
+            kept.append(rule)
+        else:
+            gone.append(name)
     if gone:
         document["campaigns"] = kept
     return document, "removed", {"id": item_id, "name": item["name"], "price": float(item["price"]),
-                                 "campaigns_removed": [_names(r) for r in gone], "campaigns_left": left}
+                                 "campaigns_removed": gone, "campaigns_left": left}
 
 
 def campaigns_with(document: dict, item_id: int) -> list:
@@ -200,13 +204,14 @@ def campaigns_with(document: dict, item_id: int) -> list:
 
 def bundles_with(document: dict, item_id: int) -> list:
     """The bundles with this product: names, their price, what the products cost alone, switched on?"""
-    return [{"names": _names(r), "price": float(r["price"]), "regular": campaigns.regular_price(document, r),
+    return [{"names": names(document, r), "own_name": bool(r.get("name")), "price": float(r["price"]), "regular": campaigns.regular_price(document, r),
              "active": r.get("active") is not False}
             for r in campaigns_with(document, item_id) if r.get("type") == "bundle"]
 
 
-def _names(rule: dict) -> dict:
-    return {lang: campaigns.rule_name(rule, lang) for lang in ("de", "tr", "en")}
+def names(document: dict, rule: dict) -> dict:
+    """What customers read as the name of a campaign, by language."""
+    return {lang: campaigns.rule_name(rule, lang, document) for lang in ("de", "tr", "en")}
 
 
 def _switch_off_bundles(document: dict) -> list:
@@ -216,7 +221,7 @@ def _switch_off_bundles(document: dict) -> list:
         if rule.get("type") == "bundle" and rule.get("active") is not False \
                 and float(rule["price"]) >= campaigns.regular_price(document, rule):
             rule["active"] = False
-            off.append(_names(rule))
+            off.append(names(document, rule))
     return off
 
 

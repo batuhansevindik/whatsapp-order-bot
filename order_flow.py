@@ -34,6 +34,7 @@ from typing import Optional
 
 import allergens
 import campaigns
+from amounts import money
 
 # ---------------------------------------------------------------------------
 # Stages
@@ -453,6 +454,7 @@ TEXTS = {
         "tr": "Menüde değişti: {items}.\n",
         "en": "Changed on the menu: {items}.\n",
     },
+    "discount": {"de": "Rabatt", "tr": "İndirim", "en": "Discount"},
     "allergen_news": {
         "de": "Allergen-Angaben geändert:\n{items}\n",
         "tr": "Alerjen bilgisi değişti:\n{items}\n",
@@ -495,23 +497,6 @@ def _menu_index(menu: dict) -> dict:
 def sellable_items(menu: dict) -> list:
     """The products a customer can order now: the menu without what is sold out."""
     return [item for item in menu["items"] if int(item["id"]) not in menu.get("unavailable", ())]
-
-
-DEFAULT_CURRENCY = "EUR"
-
-
-def money(menu: dict, amount: float, lang: str = DEFAULT_LANG) -> str:
-    """
-    Format an amount for customers. EUR follows local habits: German and
-    Turkish write "7,50 €", English writes "€7.50". Other currencies fall back
-    to "7.50 XYZ".
-    """
-    currency = menu.get("currency", DEFAULT_CURRENCY)
-    if currency == "EUR":
-        if lang == "en":
-            return f"€{amount:.2f}"
-        return f"{amount:.2f}".replace(".", ",") + " €"
-    return f"{amount:.2f} {currency}"
 
 
 def line_name(menu: dict, line: CartLine) -> str:
@@ -696,8 +681,9 @@ def sync_menu_version(menu: dict, session: Session, old_menu: Optional[dict] = N
     changed = stale and bool(session.cart)
     if changed and all(line.id in old for line in session.cart):
         before, changed = _shown(old_menu, session, now), False
+        saved = price_cart(old_menu, session, now)["discount_total"]
     else:
-        before = None
+        before, saved = None, 0
     asked = next((line for line in session.cart
                   if (old or index).get(line.id, {}).get("variants") and not line.variant), None)
 
@@ -739,6 +725,11 @@ def sync_menu_version(menu: dict, session: Session, old_menu: Optional[dict] = N
             changed = True
             session.allergen_news += allergens.product_lines([item], session.lang) \
                 or [allergens.missing_line([item], session.lang)]
+    if saved and not session.left_cart and not session.cart_news:
+        saves = price_cart(menu, session, now)["discount_total"]
+        if saves < saved:  # they may have read the campaign in an earlier cart
+            session.cart_news.append(text("discount", session.lang) + ": " + " → ".join(
+                money(menu, amount, session.lang) for amount in (saved, saves)))
     return changed or before is not None and before != _shown(menu, session, now)
 
 
@@ -1050,7 +1041,7 @@ def _prompt_for(menu: dict, session: Session, now: Optional[datetime] = None) ->
                 f"{d['name']} {money(menu, d['price'], lang)}" for d in drinks))
             hint = campaigns.free_item_hint(menu, session.cart, now)
             if hint and set(map(int, hint["item_ids"])) - set(menu.get("unavailable", ())):
-                drink_hint += text("free_item_hint", lang, name=campaigns.rule_name(hint, lang))
+                drink_hint += text("free_item_hint", lang, name=campaigns.rule_name(hint, lang, menu))
         if not session.note:
             note_hint = text("note_hint", lang)
         cancel = text("cancel_hint", lang)
