@@ -1,0 +1,10 @@
+{% extends "panel/base.html" %}
+{% block heading %}{{ t('changes') }}{% endblock %}
+{% block main %}
+{% if not changes %}<p>{{ t('no_changes') }}</p>{% else %}<p class="dim">{{ t('changes_hint') }}</p>{% endif %}
+{% for c in changes %}
+<div class="row"><span>{% if c.undone %}<s>{{ c.text }}</s>{% else %}{{ c.text }}{% endif %}<small>{{ c.when }}{% if c.undone %}, {{ t('undone') }}{% endif %}</small></span>
+{% if c.undoable %}<form method="post" action="{{ url_for('panel.undo') }}"><input type="hidden" name="key" value="{{ form_key }}"><input type="hidden" name="change" value="{{ c.id }}"><button class="x">{{ t('undo') }}</button></form>{% endif %}</div>
+{% endfor %}
+<a class="button more" href="{{ url_for('panel.menu') }}">{{ t('tab_menu') }}</a>
+{% endblock %}

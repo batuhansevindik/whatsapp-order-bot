@@ -5,6 +5,8 @@ Admin CLI: add restaurants, route numbers, import menus, read usage.
         --sender +4923412345 --phone-number-id 1234567890 \
         --owner-phone +4915112345678 --menu menu.json
     python admin.py import-menu --slug lezzet-bochum --menu menu.json
+    python admin.py export-menu --slug lezzet-bochum > menu.json     (with the owner's changes)
+    python admin.py pdf-updated --slug lezzet-bochum                 (a new menu PDF is in place)
     python admin.py set --slug lezzet-bochum owner_template_name=new_order owner_template_lang=tr
     python admin.py set-token --slug lezzet-bochum   (only for a number in the restaurant's own WABA)
     python admin.py add-sender --slug lezzet-bochum --sender +4923499999 --phone-number-id 987...
@@ -128,6 +130,9 @@ def cmd_add_restaurant(args) -> None:
 def cmd_import_menu(args) -> None:
     row = restaurant_or_fail(args.slug)
     menu = load_menu_file(args.menu)
+    if db.menu_edited_in_panel(row["id"]) and not args.force:
+        fail("the owner changed the menu in the panel, this file would undo that. Get the current menu with "
+             f"admin.py export-menu --slug {args.slug}, or use --force")
     version = db.save_menu(row["id"], menu)
     print(f"menu version {version} is now active for {args.slug}")
     warn_missing_allergens(menu)
@@ -137,6 +142,20 @@ def cmd_import_menu(args) -> None:
     if ignored:
         print(f"warning: {', '.join(ignored)} in the menu file differ from the restaurant's "
               f"settings and are ignored. Change them with: admin.py set --slug {args.slug} ...")
+
+
+def cmd_export_menu(args) -> None:
+    row = restaurant_or_fail(args.slug)
+    active = db.get_active_menu(row["id"])
+    if active is None:
+        fail(f"{args.slug} has no menu")
+    print(json.dumps(active[1], ensure_ascii=False, indent=2))
+
+
+def cmd_pdf_updated(args) -> None:
+    """The panel stops the PDF when the owner changes the menu; a new file has to be reported here."""
+    db.set_pdf_current(restaurant_or_fail(args.slug)["id"])
+    print(f"the menu PDF of {args.slug} is sent again")
 
 
 def cmd_set(args) -> None:
@@ -166,6 +185,8 @@ def cmd_set(args) -> None:
         db.update_restaurant(row["id"], **fields)
     except ValueError as exc:
         fail(str(exc))
+    if fields.get("pdf_url"):
+        db.set_pdf_current(row["id"])
     print(f"{args.slug} updated: {', '.join(fields)}")
 
 
@@ -387,7 +408,16 @@ def build_parser() -> argparse.ArgumentParser:
     p = sub.add_parser("import-menu", help="activate a new menu version")
     p.add_argument("--slug", required=True)
     p.add_argument("--menu", required=True)
+    p.add_argument("--force", action="store_true", help="also if the owner changed the menu in the panel")
     p.set_defaults(func=cmd_import_menu)
+
+    p = sub.add_parser("export-menu", help="print the active menu, with the owner's changes")
+    p.add_argument("--slug", required=True)
+    p.set_defaults(func=cmd_export_menu)
+
+    p = sub.add_parser("pdf-updated", help="the menu PDF is up to date again: send it")
+    p.add_argument("--slug", required=True)
+    p.set_defaults(func=cmd_pdf_updated)
 
     p = sub.add_parser("set", help="change settings: key=value ...")
     p.add_argument("--slug", required=True)

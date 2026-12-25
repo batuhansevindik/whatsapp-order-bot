@@ -146,6 +146,12 @@ def free_item_hint(menu: dict, cart: Iterable, now: Optional[datetime] = None) -
     return None
 
 
+def regular_price(menu: dict, rule: dict) -> float:
+    """What the products of a bundle cost without it."""
+    prices = {int(i["id"]): float(i["price"]) for i in menu["items"]}
+    return _r(sum(prices.get(int(p["id"]), 0) * int(p.get("qty", 1)) for p in rule.get("items", [])))
+
+
 def validate_rules(menu: dict) -> list:
     """Return a list of problems in menu["campaigns"] (empty = fine). Run at startup."""
     ids = {int(i["id"]) for i in menu["items"]}
@@ -171,9 +177,10 @@ def validate_rules(menu: dict) -> list:
             if int(i) not in ids:
                 problems.append(f"{where}: item id {i} is not on the menu")
         if kind == "bundle":
-            regular = sum(next(x["price"] for x in menu["items"] if int(x["id"]) == int(p["id"]))
-                          * int(p.get("qty", 1)) for p in rule.get("items", []) if int(p["id"]) in ids)
-            if "price" not in rule or float(rule["price"]) <= 0 or float(rule["price"]) >= regular:
+            regular = regular_price(menu, rule)
+            # The panel switches a bundle off when it is no longer cheaper; such a menu stays importable.
+            too_expensive = rule.get("active") is not False and float(rule.get("price", 0)) >= regular
+            if "price" not in rule or float(rule["price"]) <= 0 or too_expensive:
                 problems.append(f"{where}: price must be above 0 and below the regular {regular:.2f}")
         if kind == "percent" and not 0 < float(rule.get("percent", 0)) < 100:
             problems.append(f"{where}: percent must be between 0 and 100")

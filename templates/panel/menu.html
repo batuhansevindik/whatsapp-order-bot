@@ -1,0 +1,15 @@
+{% extends "panel/base.html" %}
+{% block heading %}{{ t('tab_menu') }}{% endblock %}
+{% block main %}
+<a class="button go" href="{{ url_for('panel.new_item') }}">{{ t('add_item') }}</a>
+<p class="dim">{{ t('menu_hint') }}</p>
+{% if some_missing %}<p class="note warn">{{ t('some_missing') }}</p>{% endif %}
+{% if pdf_stopped %}<p class="note warn">{{ t('pdf_stopped') }}</p>{% endif %}
+{% for c in categories %}
+<h2>{{ c.name }}</h2>
+{% for i in c['items'] %}
+<a class="row" href="{{ url_for('panel.item', item_id=i.id) }}"><span>{% if i.off %}<s>{{ i.name }}</s>{% else %}{{ i.name }}{% endif %}<small>{% if i.off %}<b>{{ i.off }}.</b> {% endif %}<span{% if i.missing %} class="miss"{% endif %}>{{ i.allergens }}</span></small></span><b>{{ i.price }}</b></a>
+{% endfor %}
+{% endfor %}
+<a class="button more" href="{{ url_for('panel.changes') }}">{{ t('changes') }}</a>
+{% endblock %}

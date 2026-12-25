@@ -30,7 +30,9 @@ from flask import Blueprint, abort, g, make_response, redirect, render_template,
 import db
 import opening_hours
 import order_flow
+import panel_menu
 import tenants
+from panel_menu import amount_text, parse_amount
 
 LOGIN_LIFETIME = timedelta(minutes=10)
 SESSION_LIFETIME = timedelta(days=30)
@@ -149,6 +151,8 @@ TEXTS = {
                         "de": "Nicht gespeichert: Betrag zwischen 0 und 200, z.B. 12,50.",
                         "en": "Not saved: enter an amount between 0 and 200, e.g. 12.50."},
 }
+
+TEXTS.update(panel_menu.TEXTS)
 
 DONE = ("paused", "closed", "removed", "resumed", "hours", "min_order")
 
@@ -272,7 +276,7 @@ def status_view(restaurant: tenants.Restaurant, now: datetime, lang: str, closed
         "max_day": (now.date() + CLOSE_AHEAD).isoformat(),
         "closures": closures(db.list_closures(restaurant.id) + ([removed] if removed else []), schedule, now, lang),
         "customer_reads": closed_text(restaurant, lang) if restaurant.active and not is_open else "",
-        "weekly": weekly, "min_order": f"{restaurant.min_order:.2f}".replace(".", "," if lang != "en" else "."),
+        "weekly": weekly, "min_order": amount_text(restaurant.min_order, lang),
     }
 
 
@@ -290,18 +294,15 @@ def parse_day(value: str):
         return None
 
 
-def parse_amount(value: str):
-    """12.5 from "12,50", "12.5" or "12,50 €"; None if it is not such an amount."""
-    value = (value or "").replace("€", "").strip()
-    return float(value.replace(",", ".")) if re.fullmatch(r"\d{1,4}([.,]\d{1,2})?", value, re.ASCII) else None
-
-
 # ---------------------------------------------------------------------------
 # Pages
 # ---------------------------------------------------------------------------
 
-def create_blueprint(closed_text, base_url: str) -> Blueprint:
-    """`closed_text(restaurant, lang)`: what a customer is told while no orders are taken."""
+def create_blueprint(closed_text, base_url: str, stored_pdf_url) -> Blueprint:
+    """
+    `closed_text(restaurant, lang)`: what a customer is told while no orders
+    are taken. `stored_pdf_url(restaurant)`: the menu PDF, also an outdated one.
+    """
     secure_cookie = urlsplit(base_url).scheme != "http"  # http only works on this machine, see usable_base_url
     bp = Blueprint("panel", __name__, url_prefix="/panel")
 
@@ -341,20 +342,28 @@ def create_blueprint(closed_text, base_url: str) -> Blueprint:
         response.set_cookie(name, value, max_age=lifetime, path=path, secure=secure_cookie, httponly=True,
                             samesite="Lax")
 
-    def done(what: str = "", start: str = "", end: str = ""):
+    def go(endpoint: str, *note: str, **values):
         """
         Redirect after a change, so that reloading does not repeat it. What
         the next page confirms goes into a cookie, not into the address: a
         reopened tab or a link must not claim something that is not so.
         """
-        response = make_response(redirect(url_for("panel.status"), 303))
-        if what:
-            set_cookie(response, NOTE_COOKIE, "|".join((what, start, end)), NOTE_LIFETIME)
+        response = make_response(redirect(url_for(endpoint, **values), 303))
+        if note:
+            set_cookie(response, NOTE_COOKIE, "|".join(note), NOTE_LIFETIME)
         return response
+
+    def done(*note: str):
+        return go("panel.status", *note)
+
+    def read_note() -> list:
+        """What the change before left for this page. Read once, `protect` deletes it."""
+        g.note_read = True
+        return request.cookies.get(NOTE_COOKIE, "").split("|")
 
     def status_page(error: str = "", code: int = 200):
         now = datetime.now(g.restaurant.tz)
-        what, start, end = (request.cookies.get(NOTE_COOKIE, "").split("|") + ["", ""])[:3]
+        what, start, end = (read_note() + ["", ""])[:3]
         first, last = parse_day(start), parse_day(end)
         note, removed, undo = "", None, None
         if error or what not in DONE:
@@ -368,15 +377,15 @@ def create_blueprint(closed_text, base_url: str) -> Blueprint:
             note = text("done_" + what, g.lang, days=days_text(first, last, g.lang))
             if what == "removed":
                 removed = {"id": None, "first_day": start, "last_day": end}
-                undo = {"first": max(first, g.restaurant.schedule.business_day(now)).isoformat(), "last": end}
-        response = make_response(page("status", code, restaurant=g.restaurant, error=error, done=note, undo=undo,
-                                      **status_view(g.restaurant, now, g.lang, closed_text, removed)))
-        if what:
-            response.delete_cookie(NOTE_COOKIE, path="/panel")
-        return response
+                undo = {"action": url_for("panel.close"), "fields": {
+                    "first": max(first, g.restaurant.schedule.business_day(now)).isoformat(), "last": end}}
+        return page("status", code, restaurant=g.restaurant, tab="status", error=error, done=note, undo=undo,
+                    **status_view(g.restaurant, now, g.lang, closed_text, removed))
 
     @bp.after_request
     def protect(response):
+        if g.get("note_read") and NOTE_COOKIE in request.cookies:
+            response.delete_cookie(NOTE_COOKIE, path="/panel")
         response.headers["Content-Security-Policy"] = (
             "default-src 'none'; style-src 'self'; form-action 'self'; base-uri 'none'; frame-ancestors 'none'")
         response.headers["Cache-Control"] = "no-store"
@@ -482,7 +491,7 @@ def create_blueprint(closed_text, base_url: str) -> Blueprint:
         return hours_page(weekday, current is None, *(current or ("11:00", "22:00")))
 
     def hours_page(weekday, closed, open_time, close_time, error="", code=200):
-        return page("hours", code, restaurant=g.restaurant, error=error, weekday=weekday, closed=closed,
+        return page("hours", code, restaurant=g.restaurant, tab="status", error=error, weekday=weekday, closed=closed,
                     name=opening_hours.weekday_name(weekday, g.lang), open_time=open_time, close_time=close_time)
 
     @bp.post("/hours/<int:weekday>")
@@ -492,12 +501,16 @@ def create_blueprint(closed_text, base_url: str) -> Blueprint:
             abort(404)
         closed = bool(request.form.get("closed"))  # the button "always closed", not a state
         times = request.form.get("open", ""), request.form.get("close", "")
+        old = g.restaurant.schedule.hours(weekday)
         try:
             if not closed and not all(times):
                 raise ValueError("times missing")
             db.set_opening_hours(g.restaurant.id, weekday, *((None, None) if closed else times))
         except ValueError:
-            return hours_page(weekday, g.restaurant.schedule.hours(weekday) is None, *times, "error_hours", 400)
+            return hours_page(weekday, old is None, *times, "error_hours", 400)
+        new = None if closed else times
+        if new != old:
+            db.log_panel_change(g.restaurant.id, "hours", {"weekday": weekday, "old": old, "new": new})
         return done("hours")
 
     @bp.post("/min-order")
@@ -507,6 +520,9 @@ def create_blueprint(closed_text, base_url: str) -> Blueprint:
         if amount is None or amount > MAX_MIN_ORDER:
             return status_page("error_min_order", 400)
         db.update_restaurant(g.restaurant.id, min_order=amount)
+        if amount != g.restaurant.min_order:
+            db.log_panel_change(g.restaurant.id, "min_order", {"old": g.restaurant.min_order, "new": amount})
         return done("min_order")
 
+    panel_menu.add_routes(bp, logged_in, page, go, read_note, stored_pdf_url)
     return bp

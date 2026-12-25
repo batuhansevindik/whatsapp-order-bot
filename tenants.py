@@ -48,6 +48,7 @@ class Restaurant:
     owner_notify: str                                       # whatsapp | panel
     owner_last_inbound_at: Optional[str]                    # ISO-8601 UTC
     menu_version: int
+    pdf_stale: bool                                         # the owner changed the menu, the PDF is older
     active: bool
     menu: dict = field(repr=False, compare=False, hash=False)
     schedule: opening_hours.Schedule = field(repr=False, compare=False, hash=False)
@@ -105,7 +106,7 @@ def from_row(row: dict, sender: str, phone_number_id: str) -> Optional["Restaura
         meta_access_token=row.get("meta_access_token") or None,
         owner_notify=row.get("owner_notify") or "whatsapp",
         owner_last_inbound_at=row.get("owner_last_inbound_at") or None,
-        menu_version=version, active=bool(row["active"]),
+        menu_version=version, pdf_stale=db.menu_pdf_stale(row["id"]), active=bool(row["active"]),
         menu=build_menu(row, version, document), schedule=build_schedule(row),
     )
 

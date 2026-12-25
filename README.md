@@ -154,6 +154,7 @@ not answered.
 | `restaurant_senders` | the WhatsApp number(s) routed to it with their Meta `phone_number_id`; a number can be moved or retired |
 | `opening_hours` | own hours of single weekdays; other days use the restaurant's general hours |
 | `closures` | closed days, or a pause of up to 24 hours; always with an end |
+| `panel_changes` | what the owner changed in the panel, with old and new values |
 | `panel_sessions` | login links and sessions of the owner panel, only as hashes |
 | `unavailable_items` | sold-out products, for today or until they are back |
 | `menus` | versioned menu documents (same shape as `menu.json`), one active |
@@ -197,6 +198,8 @@ python admin.py add-restaurant --slug lezzet-bochum --sender +4923412345 \
     --phone-number-id 123456789012345 \
     --owner-phone +4915112345678 --owner-lang tr --menu menu.json
 python admin.py import-menu --slug lezzet-bochum --menu menu.json     # new menu version
+python admin.py export-menu --slug lezzet-bochum > menu.json          # with the owner's changes
+python admin.py pdf-updated --slug lezzet-bochum                      # a new menu PDF is in place
 python admin.py set --slug lezzet-bochum min_order=15 open_time=11:00 close_time=23:00 \
     owner_template_name=new_order owner_template_lang=tr pdf_url=https://example.com/menu.pdf
 python admin.py set-hours --slug lezzet-bochum mon=closed fri=11:00-02:00 sat=default
@@ -250,8 +253,25 @@ link to `PUBLIC_BASE_URL/panel`. There is no password:
 
 On the page the owner can stop orders for an hour, today, tomorrow or a range of
 days, take that back, set the hours of each weekday and the minimum order (up
-to 200 €). Changes count from the customer's next message. Menu, campaigns and
-savings follow; until then they are changed with `admin.py`.
+to 200 €). Changes count from the customer's next message.
+
+The menu page:
+
+- **Sold out:** today, or until the owner changes it.
+- **Products:** change name, price, category, options and allergens, add and remove
+  products. A price that is more than 30 % off has to be confirmed. A new product
+  needs its allergens, or "none of them, I checked".
+- **Undo:** every change of the menu is a new menu version. "Latest changes" lists
+  what was changed and makes the version before active again, step by step.
+- **Campaigns:** a bundle that is no longer cheaper than its products is switched
+  off. A removed product leaves its campaigns. The owner is told both.
+- **Menu PDF:** it is no longer sent once the menu differs from it. With a new file:
+  `admin.py set ... pdf_url=...`, or `admin.py pdf-updated --slug ...`.
+- `admin.py import-menu` refuses to overwrite the owner's changes (`--force` does).
+  `admin.py export-menu` prints the menu with them.
+
+Campaigns, the savings summary and new categories follow; until then they are changed
+with `admin.py`.
 
 The bot hides login links in its own log. If a proxy in front of it keeps an access
 log, hide `/panel/login/...` there too: until it is used or 10 minutes old, whoever

@@ -1032,6 +1032,11 @@ STATIC_MENU_DIR = os.path.join(BASE_DIR, "static", "menus")
 
 
 def menu_pdf_url(restaurant: tenants.Restaurant):
+    """The menu PDF customers get, or None: none is better than one with old prices."""
+    return None if restaurant.pdf_stale else stored_pdf_url(restaurant)
+
+
+def stored_pdf_url(restaurant: tenants.Restaurant):
     """
     Public URL of this restaurant's menu PDF, or None. Its own pdf_url wins;
     otherwise static/menus/<slug>.pdf is served by this app when
@@ -1658,7 +1663,7 @@ def webhook():
     return "", 200
 
 
-app.register_blueprint(panel.create_blueprint(closed_text, PUBLIC_BASE_URL))
+app.register_blueprint(panel.create_blueprint(closed_text, PUBLIC_BASE_URL, stored_pdf_url))
 
 
 @app.route("/", methods=["GET"])
