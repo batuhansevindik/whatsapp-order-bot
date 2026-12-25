@@ -130,12 +130,16 @@ def cmd_add_restaurant(args) -> None:
 def cmd_import_menu(args) -> None:
     row = restaurant_or_fail(args.slug)
     menu = load_menu_file(args.menu)
-    if db.menu_edited_in_panel(row["id"]) and not args.force:
+    exported, active = menu.pop("exported_version", None), db.get_active_menu(row["id"])
+    if db.menu_edited_in_panel(row["id"]) and exported != active[0] and not args.force:
         fail("the owner changed the menu in the panel, this file would undo that. Get the current menu with "
-             f"admin.py export-menu --slug {args.slug}, or use --force")
+             f"admin.py export-menu --slug {args.slug}, change that file and import it, or use --force")
     version = db.save_menu(row["id"], menu)
     print(f"menu version {version} is now active for {args.slug}")
     warn_missing_allergens(menu)
+    if tenants.for_id(row["id"]).pdf_stale:
+        print("note: the menu PDF differs from this menu and is not sent. With a new file: "
+              f"admin.py pdf-updated --slug {args.slug}")
     if db.get_unavailable(row["id"]):
         print(f"note: some products are still marked as sold out, see: admin.py items --slug {args.slug}")
     ignored = tenants.ignored_settings(row, menu)
@@ -149,7 +153,8 @@ def cmd_export_menu(args) -> None:
     active = db.get_active_menu(row["id"])
     if active is None:
         fail(f"{args.slug} has no menu")
-    print(json.dumps(active[1], ensure_ascii=False, indent=2))
+    # import-menu checks that the owner changed nothing after this export.
+    print(json.dumps({"exported_version": active[0], **active[1]}, ensure_ascii=False, indent=2))
 
 
 def cmd_pdf_updated(args) -> None:

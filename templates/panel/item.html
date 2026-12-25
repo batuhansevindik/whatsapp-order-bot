@@ -12,13 +12,14 @@
 <input type="hidden" name="seen" value="{{ form.seen }}">
 <label>{{ t('name') }}<input name="name" autocomplete="off" value="{{ form.name }}" required></label>
 <label>{{ t('price') }}<input name="price" inputmode="decimal" autocomplete="off" placeholder="{{ '7.50' if lang == 'en' else '7,50' }}" value="{{ form.price }}" required></label>
-{% if confirm %}<label class="check note warn"><input type="checkbox" name="price_ok" value="{{ confirm_value }}">{{ confirm }}</label>{% endif %}
-<label>{{ t('category') }}<select name="category">{% for id, name in categories %}<option value="{{ id }}"{% if id == form.category %} selected{% endif %}>{{ name }}</option>{% endfor %}</select></label>
+{% if confirm %}<label class="check note warn"><input type="checkbox" name="price_ok" value="{{ confirm_value }}"{% if price_ok %} checked{% endif %}>{{ confirm }}</label>{% endif %}
+<label>{{ t('category') }}<select name="category" required>{% if not item %}<option value="">{{ t('choose') }}</option>{% endif %}{% for id, name in categories %}<option value="{{ id }}"{% if id == form.category %} selected{% endif %}>{{ name }}</option>{% endfor %}</select></label>
 <label>{{ t('variants') }}<textarea name="variants" rows="3" aria-describedby="variants-hint">
 {{ form.variants }}</textarea></label>
 <p class="dim" id="variants-hint">{{ t('variants_hint') }}</p>
 <h2>{{ t('allergens') }}</h2>
 <p class="dim">{{ t('allergens_hint') }}</p>
+{% if allergens_token %}<label class="check note warn"><input type="checkbox" name="allergens_ok" value="{{ allergens_token }}"{% if allergens_ok %} checked{% endif %}>{{ t('allergens_are_right') }}</label>{% endif %}
 <label class="check"><input type="checkbox" name="none" value="1"{% if form.none %} checked{% endif %}>{{ t('none_checked') }}</label>
 {% for group, codes in groups %}
 <fieldset><legend>{{ t(group) }}</legend>

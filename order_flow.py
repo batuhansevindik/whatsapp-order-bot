@@ -27,6 +27,7 @@ from __future__ import annotations
 
 import json
 import re
+import unicodedata
 from dataclasses import dataclass, field, fields, asdict
 from datetime import datetime
 from typing import Optional
@@ -68,6 +69,7 @@ class CartLine:
     id: int
     qty: int
     variant: Optional[str] = None
+    was: Optional[str] = None  # the variant chosen before the owner took it off the menu
 
 
 @dataclass
@@ -83,8 +85,8 @@ class Session:
     # (e.g. a day-based discount ends at midnight), the summary is shown again.
     quoted_total: Optional[float] = None
     # Version of the restaurant's menu this session was built on. If the owner
-    # imports a new menu mid-conversation, stale lines are dropped and a pending
-    # summary is shown again before anything can be confirmed.
+    # changes the menu mid-conversation, lines of removed products are dropped,
+    # and a summary that is no longer right is shown again (sync_menu_version).
     menu_version: Optional[int] = None
     # Token of the summary last sent and when it was sent (unix seconds). A
     # typed "yes" written before that moment was meant for an older summary.
@@ -100,9 +102,14 @@ class Session:
     # summary (without it) again before the order can be confirmed.
     missed: int = 0
     # Sold-out products (ids) of the message being handled: taken out of the
-    # cart, or asked for and refused. Told to the customer once (sold_out_notice).
+    # cart, or asked for and refused. Told to the customer once (menu_notice).
     sold_out_removed: list = field(default_factory=list)
     sold_out_refused: list = field(default_factory=list)
+    # What a menu change did to the cart, told in the same notice: names of
+    # products that left it, new names and prices, corrected allergens.
+    left_cart: list = field(default_factory=list)
+    cart_news: list = field(default_factory=list)
+    allergen_news: list = field(default_factory=list)
     # Products whose allergens the message being handled asks about, next to
     # something else ([] = the whole menu, None = no question).
     allergens_asked: Optional[list] = None
@@ -437,9 +444,21 @@ TEXTS = {
     },
     "sold_out_removed": {
         "de": "Nicht mehr verfügbar und aus dem Warenkorb entfernt: {items}.\n",
-        "tr": "Tükendi ve sepetinizden çıkarıldı: {items}.\n",
+        "tr": "Şu an yok ve sepetinizden çıkarıldı: {items}.\n",
         "en": "No longer available and removed from your cart: {items}.\n",
     },
+    "cart_news": {
+        "de": "Auf der Speisekarte geändert: {items}.\n",
+        "tr": "Menüde değişti: {items}.\n",
+        "en": "Changed on the menu: {items}.\n",
+    },
+    "allergen_news": {
+        "de": "Allergen-Angaben geändert:\n{items}\n",
+        "tr": "Alerjen bilgisi değişti:\n{items}\n",
+        "en": "Allergen information changed:\n{items}\n",
+    },
+    "variant_was": {"de": "{item} (bisher {variant})", "tr": "{item} (önceki: {variant})",
+                    "en": "{item} (was {variant})"},
     "sold_out_refused": {
         "de": "Im Moment leider nicht verfügbar: {items}.\n",
         "tr": "Şu an maalesef yok: {items}.\n",
@@ -624,50 +643,118 @@ def _match_variant(item: dict, value: Optional[str]) -> Optional[str]:
     if not value:
         return None
     for v in item.get("variants") or []:
-        if v.lower() == value.strip().lower():
+        if _plain(v) == _plain(value):
             return v
     return None
 
 
-def sync_menu_version(menu: dict, session: Session) -> bool:
+def _plain(value: str) -> str:
+    """For comparing names: "ä" can be stored as one character or as two."""
+    return unicodedata.normalize("NFC", value).strip().casefold()
+
+
+def answered_variant(menu: dict, session: Session, message: str) -> Optional[dict]:
+    """The tap (menu_lists.parse_selection) that a typed answer to the open variant question stands for, or None."""
+    if session.pending_remove:
+        item_id = session.pending_remove["id"]
+    else:
+        line = first_line_missing_variant(menu, session) if session.stage == VARIANT else None
+        if line is None:
+            return None
+        item_id = line.id
+    variant = _match_variant(_menu_index(menu)[item_id], message)
+    return {"kind": "variant", "id": item_id, "variant": variant} if variant else None
+
+
+def _shown(menu: dict, session: Session, now: datetime) -> tuple:
+    """What a summary tells about the menu: names, prices, discounts, the total and the allergy warning."""
+    return (format_cart(menu, session, now), format_total(menu, session, now), _allergy_warning(menu, session))
+
+
+def sync_menu_version(menu: dict, session: Session, old_menu: Optional[dict] = None,
+                      now: Optional[datetime] = None) -> bool:
     """
-    Bring a session onto the menu's current version. Lines whose product was
-    removed, or whose variant no longer exists, are dropped / reset. Returns
-    True if the session was built on an older menu version.
+    Bring a session onto the menu's current version. Lines of removed products
+    are dropped, a variant that is gone is asked for again. `old_menu` is the
+    version the session was built on: with it the customer is told what changed
+    (menu_notice). Returns True if what the customer has read about the cart is
+    no longer right; without `old_menu`, on every new version.
     """
+    now = now or campaigns.restaurant_now(menu)
     version = menu.get("version")
-    changed = session.menu_version is not None and version is not None \
-        and session.menu_version != version
+    stale = None not in (version, session.menu_version) and session.menu_version != version
     if version is not None:
         session.menu_version = version
-    index = _menu_index(menu)
-    kept = []
+    session.left_cart, session.cart_news, session.allergen_news = [], [], []
+    index, old = _menu_index(menu), _menu_index(old_menu) if stale and old_menu else {}
+    changed = stale and bool(session.cart)
+    if changed and all(line.id in old for line in session.cart):
+        before, changed = _shown(old_menu, session, now), False
+    else:
+        before = None
+    asked = next((line for line in session.cart
+                  if (old or index).get(line.id, {}).get("variants") and not line.variant), None)
+
+    kept, had = [], len(session.cart)
     for line in session.cart:
         item = index.get(line.id)
         if item is None:
             changed = True
+            if line.id in old and old[line.id]["name"] not in session.left_cart:
+                session.left_cart.append(old[line.id]["name"])
             continue
         if line.variant and line.variant not in (item.get("variants") or []):
-            line.variant = None
-            changed = True
-        kept.append(line)
+            line.was, line.variant, changed = line.variant, None, True
+        if not item.get("variants"):
+            line.was = None
+        same = next((k for k in kept if k.id == line.id), None)
+        if same and not item.get("variants"):  # beef and chicken are one product now
+            same.qty = min(same.qty + line.qty, MAX_QTY_PER_LINE)
+        else:
+            kept.append(line)
     session.cart = kept
-    return changed
+    if session.pending_remove and session.pending_remove["id"] not in index:
+        session.pending_remove = None
+    if session.stage == VARIANT and first_line_missing_variant(menu, session) is not asked:
+        session.stage = CART  # "Rindfleisch" was the answer for that product, not for the next one
+    if had and not session.cart:
+        _cart_emptied(session)
+
+    for item_id in dict.fromkeys(line.id for line in kept if line.id in old):
+        was, item = old[item_id], index[item_id]
+        name = item["name"] if was["name"] == item["name"] else f"{was['name']} → {item['name']}"
+        if float(was["price"]) != float(item["price"]):
+            name += ": " + " → ".join(money(menu, float(i["price"]), session.lang) for i in (was, item))
+        if name != item["name"]:
+            session.cart_news.append(name)
+        # A correction. Whoever read "not entered" was told to ask, nothing was wrong there.
+        if was.get("allergens") is not None and set(was["allergens"]) != set(item.get("allergens") or []) \
+                or was.get("allergens") == [] and item.get("allergens") is None:
+            changed = True
+            session.allergen_news += allergens.product_lines([item], session.lang) \
+                or [allergens.missing_line([item], session.lang)]
+    return changed or before is not None and before != _shown(menu, session, now)
+
+
+def _cart_emptied(session: Session) -> None:
+    """The owner's change took the last product out of the cart."""
+    session.stage = CART
+    session.checkout_requested = False
+    # Still this order: what the customer writes next is not about one already sent.
+    session.new_order = True
 
 
 def drop_sold_out(menu: dict, session: Session) -> None:
     """
-    Call for every message, right after loading the session: products that sold
-    out since the last message leave the cart. The old summary can no longer
-    be confirmed, by tap (its token changes) or by typing.
+    Products that sold out since the last message leave the cart. The old
+    summary can no longer be confirmed, by tap (its token changes) or by typing.
     """
     gone = set(menu.get("unavailable", ()))
     session.sold_out_refused = []
     session.sold_out_removed = sorted({line.id for line in session.cart} & gone)
     if not session.sold_out_removed:
         return
-    index = _menu_index(menu)
-    asked = next((line for line in session.cart if index.get(line.id, {}).get("variants") and not line.variant), None)
+    asked = first_line_missing_variant(menu, session)
     if session.stage == VARIANT and asked and asked.id in gone:
         session.stage = CART  # "Rindfleisch" was the answer for this product, not for the next one
     session.cart = [line for line in session.cart if line.id not in gone]
@@ -676,10 +763,7 @@ def drop_sold_out(menu: dict, session: Session) -> None:
     if session.stage == CONFIRM:
         session.summary_at = UNSEEN
     if not session.cart:
-        session.stage = CART
-        session.checkout_requested = False
-        # Still this order: what the customer writes next is not about one already sent.
-        session.new_order = True
+        _cart_emptied(session)
 
 
 def refuse_sold_out(menu: dict, session: Session, extraction: dict) -> dict:
@@ -697,27 +781,56 @@ def refuse_sold_out(menu: dict, session: Session, extraction: dict) -> dict:
     return {**extraction, "add_items": kept}
 
 
-def sold_out_notice(menu: dict, session: Session) -> str:
-    """What to tell the customer about sold-out products, in front of the answer ("" = nothing)."""
+def menu_notice(menu: dict, session: Session) -> str:
+    """
+    What the owner's changes did to this cart or message, in front of the
+    answer ("" = nothing): sold out, removed, new names and prices, allergens.
+    """
     index = _menu_index(menu)
-    refused = [i for i in session.sold_out_refused if i not in session.sold_out_removed]
-    return "".join(
-        text(key, session.lang, items=", ".join(index[i]["name"] for i in ids if i in index))
-        for key, ids in (("sold_out_removed", session.sold_out_removed), ("sold_out_refused", refused)) if ids)
+    removed = session.left_cart + [index[i]["name"] for i in session.sold_out_removed if i in index]
+    refused = [index[i]["name"] for i in session.sold_out_refused
+               if i in index and i not in session.sold_out_removed]
+    return "".join(text(key, session.lang, items=sep.join(items)) for key, sep, items in (
+        ("sold_out_removed", ", ", removed), ("sold_out_refused", ", ", refused),
+        ("cart_news", ", ", session.cart_news), ("allergen_news", "\n", session.allergen_news)) if items)
 
 
 def reconcile_menu(menu: dict, session: Session, now: Optional[datetime] = None) -> Optional[str]:
     """
-    Call right after loading a stored session, before anything else reads it.
-    Returns a reply when the customer must see a fresh summary because the
-    menu changed while they were at CONFIRM; None to continue normally.
+    Safety net of advance(): a session that did not go through catch_up() and
+    was built on another menu version gets a fresh summary at CONFIRM.
     """
-    if sync_menu_version(menu, session) and session.stage == CONFIRM:
-        if now is None:
-            now = campaigns.restaurant_now(menu)
-        session.stage = _next_stage(menu, session)
-        return text("menu_changed", session.lang) + _prompt_for(menu, session, now)
-    return None
+    at_summary = session.stage == CONFIRM
+    if menu.get("version") is None or session.menu_version == menu["version"] and _on_menu(menu, session):
+        return None
+    changed = sync_menu_version(menu, session, now=now)
+    return _new_summary(menu, session, now) if changed and at_summary else None
+
+
+def _on_menu(menu: dict, session: Session) -> bool:
+    index = _menu_index(menu)
+    return all(line.id in index and (not line.variant or line.variant in (index[line.id].get("variants") or []))
+               for line in session.cart)
+
+
+def _new_summary(menu: dict, session: Session, now: Optional[datetime]) -> str:
+    session.stage = _next_stage(menu, session)
+    prompt = _prompt_for(menu, session, now or campaigns.restaurant_now(menu))
+    return text("menu_changed", session.lang) + prompt if session.cart else prompt
+
+
+def catch_up(menu: dict, session: Session, old_menu: Optional[dict] = None,
+             now: Optional[datetime] = None) -> Optional[str]:
+    """
+    Call for every message, right after loading the session: takes over what
+    the owner changed since the last one (menu, sold out). Returns a reply if
+    the customer was at the summary and has to see a new one because of a menu
+    change; None to continue normally. menu_notice() tells the rest.
+    """
+    at_summary = session.stage == CONFIRM
+    changed = sync_menu_version(menu, session, old_menu, now)
+    drop_sold_out(menu, session)
+    return _new_summary(menu, session, now) if changed and at_summary else None
 
 
 # ---------------------------------------------------------------------------
@@ -725,8 +838,8 @@ def reconcile_menu(menu: dict, session: Session, now: Optional[datetime] = None)
 # ---------------------------------------------------------------------------
 
 def cart_variants(session: Session, item_id: int) -> list:
-    """The chosen variants of one product in the cart, in cart order."""
-    return [line.variant for line in session.cart if line.id == item_id and line.variant]
+    """The chosen variants of one product in the cart, in cart order, by the names the customer knows."""
+    return [line.variant or line.was for line in session.cart if line.id == item_id and (line.variant or line.was)]
 
 
 def _remove_units(session: Session, lines: list, qty: Optional[int]) -> bool:
@@ -759,8 +872,10 @@ def _remove_item(menu: dict, session: Session, raw: dict) -> bool:
     if not lines or (qty is not None and qty <= 0):
         return False
     variant = _match_variant(_menu_index(menu)[item_id], raw.get("variant"))
-    if variant:
-        return _remove_units(session, [line for line in lines if line.variant == variant], qty)
+    named = [line for line in lines if raw.get("variant")
+             and _plain(line.variant or line.was or "") == _plain(raw["variant"])]
+    if variant or named:
+        return _remove_units(session, named, qty)
     if qty is not None and len(lines) > 1 and qty < sum(line.qty for line in lines):
         undecided = [line for line in lines if not line.variant]
         if undecided and qty <= undecided[0].qty:
@@ -877,6 +992,12 @@ def _next_stage(menu: dict, session: Session) -> str:
     return CONFIRM
 
 
+def _allergy_warning(menu: dict, session: Session) -> str:
+    index = _menu_index(menu)
+    return allergens.warning([index[i] for i in dict.fromkeys(line.id for line in session.cart)],
+                             [part for part in note_parts(session.note) if is_allergy(part)], session.lang)
+
+
 def _prompt_for(menu: dict, session: Session, now: Optional[datetime] = None) -> str:
     lang = session.lang
     stage = session.stage
@@ -899,15 +1020,15 @@ def _prompt_for(menu: dict, session: Session, now: Optional[datetime] = None) ->
     if stage == VARIANT:
         line = first_line_missing_variant(menu, session)
         item = index[line.id]
-        return text("ask_variant", lang, item=item["name"], options=" / ".join(item["variants"]))
+        name = text("variant_was", lang, item=item["name"], variant=line.was) if line.was else item["name"]
+        return text("ask_variant", lang, item=name, options=" / ".join(item["variants"]))
 
     if stage == ADDRESS:
         return text("ask_address", lang)
 
     if stage == CONFIRM:
         note = text("note_label", lang) + session.note if session.note else ""
-        warning = allergens.warning([index[i] for i in dict.fromkeys(line.id for line in session.cart)],
-                                    [part for part in note_parts(session.note) if is_allergy(part)], lang)
+        warning = _allergy_warning(menu, session)
         if warning:
             note += "\n" + warning
         session.quoted_total = price_cart(menu, session, now)["total"]
@@ -988,7 +1109,7 @@ def advance(menu: dict, session: Session, extraction: dict, now: Optional[dateti
     if lang in SUPPORTED_LANGS:
         session.lang = lang
 
-    # Safety net for callers that skipped reconcile_menu: never let a "yes"
+    # Safety net for callers that skipped catch_up: never let a "yes"
     # confirm a summary built from an older menu.
     changed_reply = reconcile_menu(menu, session, now)
     if changed_reply is not None:
@@ -1003,6 +1124,13 @@ def advance(menu: dict, session: Session, extraction: dict, now: Optional[dateti
     # The answer to "which variant should I remove?". Any other message drops
     # the question; the reply then shows the unchanged cart or summary.
     removal, session.pending_remove = session.pending_remove, None
+    if extraction.get("variant_item") is not None:
+        # A tap says which product it is about: the second tap of a double tap
+        # must not answer the question about the next product.
+        line = first_line_missing_variant(menu, session) if stage == VARIANT else None
+        asked = removal["id"] if removal else line.id if line else None
+        if extraction["variant_item"] != asked:
+            extraction = {**extraction, "variant_choice": None}
     if removal and extraction.get("variant_choice"):
         extraction = {**extraction, "variant_choice": None, "add_items": [], "remove_items": [
             {**removal, "variant": extraction["variant_choice"]}]}
@@ -1033,6 +1161,7 @@ def advance(menu: dict, session: Session, extraction: dict, now: Optional[dateti
         line = first_line_missing_variant(menu, session)
         if line:
             line.variant = _match_variant(_menu_index(menu)[line.id], extraction.get("variant_choice"))
+            line.was = None if line.variant else line.was
             # merge into an identical line if one already exists
             for other in session.cart:
                 if other is not line and other.id == line.id and other.variant == line.variant:

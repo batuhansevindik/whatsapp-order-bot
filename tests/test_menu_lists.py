@@ -149,7 +149,7 @@ def test_tap_category_sends_item_list_without_claude(client, fake_claude, open_n
 def test_tap_item_adds_to_cart_without_claude(client, fake_claude, open_now):
     r = send(client, "Tavuk Şiş", reply_id="item:2")
     assert fake_claude.calls == []
-    assert db.get_flow_state(RID, SENDER)["cart"] == [{"id": 2, "qty": 1, "variant": None}]
+    assert db.get_flow_state(RID, SENDER)["cart"] == [{"id": 2, "qty": 1, "variant": None, "was": None}]
     assert "Tavuk Şiş" in r
     # free text keeps working afterwards
     fake_claude.queue(add_items=[{"id": 6, "quantity": 2}])

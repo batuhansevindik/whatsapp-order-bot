@@ -199,7 +199,8 @@ def test_removed_product_leaves_an_open_cart(client, fake_claude, web):
     to_summary(client, fake_claude)
     act(web, "/menu/2/remove", seen=fields(web, "/menu/2")["seen"])
     fake_claude.queue(answer="yes")
-    assert "Tavuk" not in send(client, "ja") and db.get_order(RID, 1) is None
+    reply = send(client, "ja")
+    assert "aus dem Warenkorb entfernt: Tavuk Şiş" in reply and "Gesamt" not in reply and db.get_order(RID, 1) is None
 
 
 def test_last_product_stays(web):
@@ -247,9 +248,14 @@ def test_two_phones_change_two_products_at_the_same_moment(client, web):
 def test_product_that_is_gone(web):
     data = fields(web, "/menu/5")
     act(web, "/menu/5/remove", seen=data["seen"])
-    for path in ("/menu/5", "/menu/5/remove", "/menu/5/sale"):
+    for path in ("/menu/5", "/menu/5/sale"):
         code, text = submit(web, path, data)
         assert code == 404 and "artık menüde yok" in text
+    code, text = submit(web, "/menu/5/remove", data)  # the second tap of a double tap
+    assert code == 303 and "Künefe kaldırıldı" in text and "Geri al" in text
+    save(web, DONER, price="8")
+    code, text = submit(web, "/menu/5/remove", data)
+    assert code == 404 and "artık menüde yok" in text
     assert get(web, "/panel/menu/5").status_code == 404 and get(web, "/panel/menu/" + "9" * 30).status_code == 404
 
 
@@ -322,7 +328,8 @@ def test_settings_are_listed_but_not_undoable(web):
 def test_garbage_in_the_undo_form_and_the_note(web):
     save(web, DONER, price="8")
     for change in ("", "x", "9" * 40, "-1", "²"):
-        assert act(web, "/undo", change=change)[0] == 303
+        code, text = act(web, "/undo", change=change)
+        assert code == 400 and "Geri alınmadı" in text
     assert product(DONER)["price"] == 8
     for note in ("change", "change|x", "undone|99", "change|1|2|3"):
         web.set_cookie("panel_note", note, domain="bot.example.com", path="/panel")
@@ -379,7 +386,15 @@ def test_menu_file_does_not_overwrite_the_owners_changes(web, tmp_path, capsys):
     capsys.readouterr()
     admin.main(["export-menu", "--slug", "test"])
     exported = capsys.readouterr().out
-    assert json.loads(exported) == db.get_active_menu(RID)[1]
+    version, menu = db.get_active_menu(RID)
+    assert json.loads(exported) == {"exported_version": version, **menu}
+    path.write_text(exported, encoding="utf-8")
+    admin.main(["import-menu", "--slug", "test", "--menu", str(path)])  # nothing changed since the export
+    assert db.get_active_menu(RID)[1] == menu
+    save(web, DONER, price="8,50")
+    with pytest.raises(SystemExit):
+        admin.main(["import-menu", "--slug", "test", "--menu", str(path)])
+    path.write_text(json.dumps(MENU_FILE), encoding="utf-8")
     admin.main(["import-menu", "--slug", "test", "--menu", str(path), "--force"])
     assert product(DONER)["price"] == 7.5
     admin.main(["import-menu", "--slug", "test", "--menu", str(path)])  # the file is current now

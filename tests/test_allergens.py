@@ -206,11 +206,11 @@ def test_allergy_only_the_model_recognises_is_kept_for_kitchen_and_warning(clien
     assert db.get_order(RID, 1)["customer_note"] == "Allergie: yumurtaya karsi alrjm var"
 
 
-def test_allergy_about_an_order_of_an_older_menu_is_not_checked_against_the_new_one(client, fake_claude):
+def test_allergy_about_an_order_is_checked_against_the_menu_it_was_ordered_from(client, fake_claude):
     place(client, fake_claude)
     db.save_menu(RID, menu_with({**DATA, TAVUK: []}))
     reply = say(client, fake_claude, "Milchallergie", note=["Milchallergie"])
-    assert "Keine Allergen-Angaben: Tavuk Şiş" in reply
+    assert "Tavuk Şiş enthält: " in reply and "Milch" in reply
 
 
 def test_keyword_when_everything_is_sold_out(client, fake_claude):

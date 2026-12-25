@@ -18,6 +18,7 @@ NAME_MAX = 24           # the title of a WhatsApp list row (menu_lists.TITLE_MAX
 VARIANT_MAX = 20        # a WhatsApp button (menu_lists.BUTTON_MAX)
 MAX_VARIANTS = 10       # rows of one list message (menu_lists.MAX_ROWS)
 MAX_PRICE = 500.0
+JOINER = "\u200d"        # holds emojis like 👨‍🍳 together
 FIELDS = ("name", "price", "category", "variants", "allergens")
 
 
@@ -30,9 +31,18 @@ class Refused(Exception):
 
 
 def clean(value: str) -> str:
-    """One line without control characters. Names go into messages, templates and the model's prompt."""
-    kept = (c if unicodedata.category(c)[0] != "C" or c == "\u200d" else " " for c in value or "")
-    return " ".join("".join(kept).split())
+    """
+    One line without control characters, "ä" always as one character. Names go
+    into messages, templates and the model's prompt.
+    """
+    kept = (c if c == JOINER or unicodedata.category(c)[0] != "C" else "" if unicodedata.category(c) == "Cf" else " "
+            for c in unicodedata.normalize("NFC", value or ""))
+    return " ".join("".join(kept).split()).strip(JOINER)
+
+
+def _same_name(one: str, other: str) -> bool:
+    """Two names a customer cannot tell apart."""
+    return len({unicodedata.normalize("NFKC", clean(n)).replace(JOINER, "").casefold() for n in (one, other)}) == 1
 
 
 def find(document: dict, item_id: int):
@@ -42,8 +52,8 @@ def find(document: dict, item_id: int):
 def values_of(item: dict) -> dict:
     """What the owner can change of a product. "allergens" is None if nobody entered them."""
     codes = item.get("allergens")
-    return {"name": item["name"], "price": float(item["price"]), "category": item.get("category"),
-            "variants": list(item.get("variants") or []),
+    return {"name": clean(item["name"]), "price": float(item["price"]), "category": item.get("category"),
+            "variants": [clean(v) for v in item.get("variants") or []],
             "allergens": None if codes is None else [c for c in allergens.NAMES if c in codes]}
 
 
@@ -67,7 +77,21 @@ def unusual_price(document: dict, item, price: float) -> bool:
     return bool(prices) and not min(prices) / 3 <= price <= max(prices) * 2
 
 
-def check(document: dict, item, values: dict, confirmed_price=None) -> None:
+def allergens_token(values: dict) -> str:
+    """What the owner confirms with "the allergens are still right"."""
+    return hashlib.sha256(json.dumps([values[k] for k in ("name", "variants", "allergens")]).encode()).hexdigest()[:16]
+
+
+def _other_food(old: dict, values: dict) -> bool:
+    """
+    A new name or a new variant can stand for something else ("Cola" becomes
+    "Almond cake"): allergens entered before must not be taken over unread.
+    """
+    return bool(old["allergens"] is not None and values["allergens"] == old["allergens"]
+                and (not _same_name(old["name"], values["name"]) or set(values["variants"]) - set(old["variants"])))
+
+
+def check(document: dict, item, values: dict, confirmed_price=None, confirmed_allergens: str = "") -> None:
     """Raise Refused if `values` cannot be saved for this product (None = a new one)."""
     old = values_of(item) if item else dict.fromkeys(FIELDS)
     name, price, variants, codes = (values[k] for k in ("name", "price", "variants", "allergens"))
@@ -76,7 +100,7 @@ def check(document: dict, item, values: dict, confirmed_price=None) -> None:
             raise Refused("error_name")
         if len(name) > NAME_MAX:
             raise Refused("error_name_long")
-        if any(i is not item and i["name"].casefold() == name.casefold() for i in document["items"]):
+        if any(i is not item and _same_name(i["name"], name) for i in document["items"]):
             raise Refused("error_name_taken")
     if price is None or price != old["price"] and not 0 < price <= MAX_PRICE:
         raise Refused("error_price")
@@ -92,25 +116,28 @@ def check(document: dict, item, values: dict, confirmed_price=None) -> None:
         raise Refused("error_allergens")
     if codes and any(c not in allergens.NAMES for c in codes):
         raise Refused("error_allergens")
+    if item and _other_food(old, values) and confirmed_allergens != allergens_token(values):
+        raise Refused("error_allergens_check")
     if price != old["price"] and confirmed_price != price and unusual_price(document, item, price):
         raise Refused("error_price_check")
 
 
-def save_item(document: dict, item_id, values: dict, new_id: int, seen: str = "", confirmed_price=None):
+def save_item(document: dict, item_id, values: dict, new_id: int, seen: str = "", confirmed_price=None,
+              confirmed_allergens: str = ""):
     """
     Add (item_id None) or change a product. Returns (document, kind, details),
     or None if nothing would change, e.g. on a second tap. `seen` is the
     fingerprint of the product when the form was opened.
     """
     if item_id is None:
-        same = next((i for i in document["items"] if i["name"].casefold() == values["name"].casefold()), None)
+        same = next((i for i in document["items"] if _same_name(i["name"], values["name"])), None)
         if same and values_of(same) == values:
             return None
         check(document, None, values, confirmed_price)
         document = copy.deepcopy(document)
         item = {"id": new_id}
         document["items"].append(item)
-        kind, details = "added", {"name": values["name"], "price": values["price"]}
+        kind, details = "added", {"id": new_id, "name": values["name"], "price": values["price"]}
     else:
         item = find(document, item_id)
         if item is None:
@@ -120,10 +147,10 @@ def save_item(document: dict, item_id, values: dict, new_id: int, seen: str = ""
             return None
         if fingerprint(item) != seen:
             raise Refused("error_changed")
-        check(document, item, values, confirmed_price)
+        check(document, item, values, confirmed_price, confirmed_allergens)
         document = copy.deepcopy(document)
         item = find(document, item_id)
-        kind, details = "changed", {"name": values["name"],
+        kind, details = "changed", {"id": item_id, "name": values["name"],
                                     "fields": {k: [old[k], values[k]] for k in FIELDS if old[k] != values[k]}}
     item.update({k: values[k] for k in ("name", "price", "category")})
     for key, empty in (("variants", []), ("allergens", None)):
@@ -131,7 +158,9 @@ def save_item(document: dict, item_id, values: dict, new_id: int, seen: str = ""
             item.pop(key, None)
         else:
             item[key] = values[key]
-    details["campaigns_off"] = _switch_off_bundles(document)
+    details["campaigns_off"] = off = _switch_off_bundles(document)
+    if "price" in details.get("fields", ()):  # a bundle keeps its price: the discount changed
+        details["bundles"] = [b for b in bundles_with(document, item_id) if b["names"] not in off]
     return document, kind, details
 
 
@@ -146,24 +175,34 @@ def remove_item(document: dict, item_id: int, seen: str):
         raise Refused("error_last_item")
     document = copy.deepcopy(document)
     document["items"] = [i for i in document["items"] if int(i["id"]) != item_id]
-    kept, gone = [], []
+    kept, gone, left = [], [], []
     for rule in document.get("campaigns") or []:
         if rule.get("type") == "free_item":
-            rule["item_ids"] = [i for i in rule.get("item_ids", []) if int(i) != item_id]
-            keep = bool(rule["item_ids"])
+            others = [i for i in rule.get("item_ids", []) if int(i) != item_id]
+            keep = bool(others)
+            if keep and len(others) < len(rule["item_ids"]):
+                left.append(_names(rule))
+            rule["item_ids"] = others
         else:
             keep = not any(int(p["id"]) == item_id for p in rule.get("items") or [])
         (kept if keep else gone).append(rule)
     if gone:
         document["campaigns"] = kept
-    return document, "removed", {"name": item["name"], "price": float(item["price"]),
-                                 "campaigns_removed": [_names(r) for r in gone]}
+    return document, "removed", {"id": item_id, "name": item["name"], "price": float(item["price"]),
+                                 "campaigns_removed": [_names(r) for r in gone], "campaigns_left": left}
 
 
 def campaigns_with(document: dict, item_id: int) -> list:
     """The campaigns a product is part of."""
     return [r for r in document.get("campaigns") or []
             if item_id in [int(i) for i in r.get("item_ids") or []] + [int(p["id"]) for p in r.get("items") or []]]
+
+
+def bundles_with(document: dict, item_id: int) -> list:
+    """The bundles with this product: names, their price, what the products cost alone, switched on?"""
+    return [{"names": _names(r), "price": float(r["price"]), "regular": campaigns.regular_price(document, r),
+             "active": r.get("active") is not False}
+            for r in campaigns_with(document, item_id) if r.get("type") == "bundle"]
 
 
 def _names(rule: dict) -> dict:
@@ -181,7 +220,8 @@ def _switch_off_bundles(document: dict) -> list:
     return off
 
 
-def outdates_pdf(kind: str, details: dict) -> bool:
-    """Does the PDF menu say something else now? Entering missing allergens does not count."""
-    return kind != "changed" or any(key != "allergens" or old is not None
-                                    for key, (old, _) in details["fields"].items())
+def differs_on_paper(printed: dict, document: dict) -> bool:
+    """Would the PDF made for `printed` be wrong for `document`? Allergens entered since do not count."""
+    old, new = ({int(i["id"]): values_of(i) for i in d["items"]} for d in (printed, document))
+    return old.keys() != new.keys() or any(
+        old[i][k] != new[i][k] for i in old for k in FIELDS if k != "allergens" or old[i][k] is not None)

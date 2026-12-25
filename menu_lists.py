@@ -163,6 +163,8 @@ def variant_choice(menu: dict, item_id: int, body: str, lang: str, only: list = 
         return {"body": body}  # too many to tap: the question is answered by typing
     options = [{"id": f"{VARIANT_PREFIX}{item['id']}:{n}", "title": t} for n, t in enumerate(variant_titles(variants))
                if only is None or variants[n] in only]
+    if not options:  # the variants in the cart are no longer on the menu
+        return {"body": body}
     if len(options) <= MAX_BUTTONS:
         return {"body": body, "buttons": options}
     rows = [{"id": o["id"], "item": o["title"]} for o in options]
@@ -321,7 +323,9 @@ def _parse_id(menu: dict, list_id: str, title: str = "") -> Optional[dict]:
             item_id = int(list_id[len(ITEM_PREFIX):])
         except ValueError:
             return None
-        if any(int(i["id"]) == item_id for i in menu["items"]):
+        item = next((i for i in menu["items"] if int(i["id"]) == item_id), None)
+        # Renamed since: the customer picked what the old row said, not this.
+        if item and title in ("", _cut(item["name"], TITLE_MAX)):
             return {"kind": "item", "id": item_id}
         return None
     if list_id.startswith(CATEGORY_PREFIX):

@@ -36,6 +36,7 @@ from panel_menu import amount_text, parse_amount
 
 LOGIN_LIFETIME = timedelta(minutes=10)
 SESSION_LIFETIME = timedelta(days=30)
+FORM_MAX_BYTES = 64 * 1024
 NOTE_LIFETIME = timedelta(minutes=1)
 COOKIE = "panel"
 LOGIN_COOKIE = "panel_login"    # which browser opened the link
@@ -381,6 +382,11 @@ def create_blueprint(closed_text, base_url: str, stored_pdf_url) -> Blueprint:
                     "first": max(first, g.restaurant.schedule.business_day(now)).isoformat(), "last": end}}
         return page("status", code, restaurant=g.restaurant, tab="status", error=error, done=note, undo=undo,
                     **status_view(g.restaurant, now, g.lang, closed_text, removed))
+
+    @bp.before_request
+    def refuse_huge_forms():
+        if (request.content_length or 0) > FORM_MAX_BYTES:
+            abort(413)
 
     @bp.after_request
     def protect(response):

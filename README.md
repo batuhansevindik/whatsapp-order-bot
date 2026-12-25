@@ -178,9 +178,11 @@ and are sent with one System User token (`META_ACCESS_TOKEN`). A restaurant
 whose number lives in its own WhatsApp Business Account (later: onboarding
 through Embedded Signup) gets its own token with `admin.py set-token`.
 
-**If the menu changes mid-order** (new menu imported while a customer is
-ordering), removed products leave the cart, and a customer already looking at
-the summary sees the new one before they can confirm.
+**If the menu changes mid-order**, an open cart follows it with the next message.
+The customer is told, in front of the normal answer, which products left the
+cart, got a new name or price, or have corrected allergens; an option that is
+gone is asked for again. A summary is only sent again if it is no longer right,
+so a change of another product interrupts nobody.
 
 **Database:** SQLite (WAL) on one server is enough for the first ~20
 restaurants; keep `data/` on a local disk (not a network share) and back it up
@@ -260,15 +262,19 @@ The menu page:
 - **Sold out:** today, or until the owner changes it.
 - **Products:** change name, price, category, options and allergens, add and remove
   products. A price that is more than 30 % off has to be confirmed. A new product
-  needs its allergens, or "none of them, I checked".
+  needs its allergens, or "none of them, I checked". A new name or a new option can
+  mean other food, so the allergens entered before have to be confirmed for it.
 - **Undo:** every change of the menu is a new menu version. "Latest changes" lists
   what was changed and makes the version before active again, step by step.
 - **Campaigns:** a bundle that is no longer cheaper than its products is switched
-  off. A removed product leaves its campaigns. The owner is told both.
-- **Menu PDF:** it is no longer sent once the menu differs from it. With a new file:
-  `admin.py set ... pdf_url=...`, or `admin.py pdf-updated --slug ...`.
+  off. A removed product leaves its campaigns. The owner is told both, and after a
+  price change what each bundle costs next to its products.
+- **Menu PDF:** it is only sent while the menu is the one it was made for, also after an
+  import. With a new file: `admin.py set ... pdf_url=...`, or
+  `admin.py pdf-updated --slug ...`.
 - `admin.py import-menu` refuses to overwrite the owner's changes (`--force` does).
-  `admin.py export-menu` prints the menu with them.
+  `admin.py export-menu` prints the menu with them; that file, changed, can be imported
+  as long as the owner changes nothing in between.
 
 Campaigns, the savings summary and new categories follow; until then they are changed
 with `admin.py`.
