@@ -59,7 +59,7 @@ def save(web, where, **changes):
 
 
 def act(web, number, what, **data):
-    kept = {k: v for k, v in form(web, number).items() if k in ("key", "seen")}
+    kept = {k: v for k, v in form(web, number).items() if k in ("key", "seen", "version")}
     return submit(web, f"/campaigns/{number}/{what}", {**kept, **data})
 
 
@@ -148,8 +148,8 @@ def test_added_campaign_counts_for_the_next_customer(client, fake_claude, web):
     ("percent", dict(percent="0"), "1 ile 99"), ("percent", dict(percent="-5"), "1 ile 99"),
     ("percent", dict(percent="10", min="abc"), "En az sepet tutarını"),
     ("percent", dict(percent="10", until=YESTERDAY), "geçmişte"), ("percent", dict(percent="10", until="31.12."), "geçerli bir tarih"),
-    ("percent", dict(percent="60"), "yarıdan fazla"), ("bundle", dict(product=["2"], qty=["1"], price="1,30"), "yarıdan fazla"),
-    ("free_item", dict(free=["2"], min="15"), "yarıdan fazla"),
+    ("percent", dict(percent="60"), "indirime kadar"), ("bundle", dict(product=["2"], qty=["1"], price="1,30"), "indirime kadar"),
+    ("free_item", dict(free=["2"], min="15"), "indirime kadar"),
 ])
 def test_refused_with_what_was_typed(web, kind, sent, message):
     code, text = save(web, kind, **sent)
@@ -265,7 +265,7 @@ def test_expired_campaign_is_shown_as_expired_and_can_be_renewed(web):
 
 
 def test_delete_twice_and_undo(web):
-    sent = {k: v for k, v in form(web, DRINK).items() if k in ("key", "seen")}
+    sent = {k: v for k, v in form(web, DRINK).items() if k in ("key", "seen", "version")}
     first, again = (submit(web, f"/campaigns/{DRINK}/remove", sent) for _ in range(2))
     assert first[0] == again[0] == 303 and "Kampanya silindi: 25 €" in toast(first[1]) and toast(again[1]) == toast(first[1])
     assert len(rules()) == 2
@@ -373,7 +373,7 @@ def test_campaigns_that_take_more_than_half_together_are_confirmed(web):
     only(percent(40, days=["mon"]), percent(20, days=["mon"], active=False), percent(40, days=["mon"], active=False))
     assert save(web, "percent", percent="40", days=["1"])[0] == 303  # never on the same day
     code, text = save(web, "percent", percent="30", days=["0", "2"])
-    assert code == 400 and "birlikte yarıdan fazla" in alert(text)
+    assert code == 400 and "%58 indirime kadar" in alert(text)
     tick = re.search(r'name="discount_ok" value="(\w+)"', text).group(1)
     assert save(web, "percent", percent="30", days=["0", "2"], discount_ok=tick)[0] == 303
 
@@ -391,7 +391,7 @@ def test_double_tap_with_twins_touches_one(web):
     twin = percent(10)
     only({**twin, "name": "Neujahr"}, {**twin, "name": "Stammkunden"}, dict(twin), dict(twin))
     for number, left in ((0, 3), (1, 2)):
-        sent = {k: v for k, v in form(web, number).items() if k in ("key", "seen")}
+        sent = {k: v for k, v in form(web, number).items() if k in ("key", "seen", "version")}
         first, again = (submit(web, f"/campaigns/{number}/remove", sent) for _ in range(2))
         assert first[0] == again[0] == 303 and len(rules()) == left
     assert rules()[0]["name"] == "Stammkunden"
@@ -476,6 +476,63 @@ def test_lost_discount_is_told_in_the_language_of_the_answer(client, fake_claude
     say(client, fake_claude, "...", add_items=[{"id": DONER, "quantity": 2, "variant": "Rindfleisch"}, {"id": AYRAN, "quantity": 1}])
     act(web, BUNDLE, "remove")
     assert "İndirim: 2,50 € → 0,00 €" in say(client, fake_claude, "tamam bu kadar", language="tr", wants_checkout=True)
+
+
+# --- the second review ---------------------------------------------------------------------------------------------
+
+def test_two_deletes_at_the_same_moment_both_say_deleted(web, monkeypatch):
+    sent = {k: v for k, v in form(web, 0).items() if k in ("key", "seen", "version")}
+    real, first = db.change_menu, []
+
+    def together(*args):  # the other tap gets in after the check at the start
+        monkeypatch.setattr(db, "change_menu", real)
+        first.append(submit(web, "/campaigns/0/remove", sent))
+        return real(*args)
+    monkeypatch.setattr(db, "change_menu", together)
+    code, text = submit(web, "/campaigns/0/remove", sent)
+    assert code == first[0][0] == 303 and toast(text) == toast(first[0][1]) and "silindi" in toast(text)
+    assert len(rules()) == 2
+
+
+def test_two_equal_changes_from_two_pages_are_two_changes(web):
+    only(percent(10), percent(10), percent(30))
+    assert act(web, 0, "remove")[0] == act(web, 0, "remove")[0] == 303
+    assert len(rules()) == 1
+    only(percent(10), percent(20))
+    save(web, 0, percent="15")
+    code, text = save(web, 1, percent="15")
+    assert code == 400 and "listede zaten var" in alert(text)
+
+
+def test_confirmation_counts_only_for_the_discount_that_was_shown(web):
+    only(percent(40, active=False), percent(30))
+    _, text = act(web, 0, "switch", state="on")
+    old = re.search(r'name="discount_ok" value="(\w+)"', text).group(1)
+    save(web, 1, percent="50")
+    code, text = act(web, 0, "switch", state="on", discount_ok=old)
+    assert code == 400 and "%70 indirime kadar" in alert(text)
+
+
+def test_imported_campaign_with_uneven_numbers_can_be_confirmed(web):
+    only(percent(40), percent(33.333, active=False))
+    _, text = act(web, 1, "switch", state="on")
+    ok = re.search(r'name="discount_ok" value="(\w+)"', text).group(1)
+    assert act(web, 1, "switch", state="on", discount_ok=ok)[0] == 303
+    only(percent(33.333))
+    assert save(web, 0, days=["1"])[0] == 303 and rules()[0]["percent"] == 33.33
+
+
+def test_changes_logged_before_campaigns_could_be_changed_are_still_shown(web):
+    db.log_panel_change(RID, "changed", {"id": DONER, "name": "Döner", "fields": {"price": [7.5, 8.0]}, "bundles": [
+        {"names": {"de": "Menü", "tr": "Menü", "en": "Menu"}, "price": 15.0, "regular": 18.5, "active": True}]})
+    assert "Kampanya: Menü 15,00 € (ayrı ayrı 18,50 €)" in page(web, "/changes")
+
+
+@pytest.mark.parametrize("name, product, untrue", [
+    ('Gratis Cola "XL" ab 25 €', 'Cola "XL"', True), ("Gratis Getränk zum kleinen Preis", "Eis", False),
+    ({"de": "Gratis ayran"}, "Ayran", True), (None, "Ayran", False)])
+def test_own_name_mentions_a_product(name, product, untrue):
+    assert campaigns.names_product({"name": name}, product) == untrue
 
 
 # --- the pure part ---------------------------------------------------------------------------------------

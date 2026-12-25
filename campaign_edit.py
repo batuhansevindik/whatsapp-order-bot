@@ -9,6 +9,7 @@ ones may have no id, and an old page must not change another one.
 import copy
 import hashlib
 import json
+import math
 from datetime import date, timedelta
 
 import campaigns
@@ -21,6 +22,14 @@ FIELDS = {"bundle": ("items", "price"), "free_item": ("item_ids", "min_subtotal"
 BIG_DISCOUNT = 0.5  # more has to be confirmed: a typo (1,50 for 15,00) or campaigns that add up
 
 
+class BigDiscount(Refused):
+    """Not saved yet: customers could save this many percent. `token` confirms exactly that."""
+
+    def __init__(self, percent: int, token: str):
+        super().__init__("error_discount_check")
+        self.percent, self.token = percent, token
+
+
 def _day(value):
     return date.fromisoformat(value).isoformat() if value else None  # an imported "20261231" fits no date field
 
@@ -30,11 +39,11 @@ def values_of(rule: dict) -> dict:
     values = {"type": rule["type"], "days": campaigns.weekdays(rule),
               "valid_from": _day(rule.get("valid_from")), "valid_until": _day(rule.get("valid_until"))}
     if rule["type"] == "bundle":
-        return {**values, "items": [[i, n] for i, n in campaigns.bundle_units(rule).items()], "price": float(rule["price"])}
-    values["min_subtotal"] = float(rule.get("min_subtotal") or 0)
+        return {**values, "items": [[i, n] for i, n in campaigns.bundle_units(rule).items()], "price": round(float(rule["price"]), 2)}
+    values["min_subtotal"] = round(float(rule.get("min_subtotal") or 0), 2)
     if rule["type"] == "free_item":
         return {**values, "item_ids": sorted({int(i) for i in rule.get("item_ids") or []})}
-    return {**values, "percent": float(rule["percent"])}
+    return {**values, "percent": round(float(rule["percent"]), 2)}
 
 
 def fingerprint(values) -> str:
@@ -90,7 +99,7 @@ def biggest_discount(document: dict, values: dict, others: list, today: date) ->
         paid = 1 - max(bundles, default=0)
         for v in together:
             if v["type"] == "free_item":
-                paid -= max(prices[i] for i in v["item_ids"]) / max(v["min_subtotal"], 0.01)
+                paid -= max((prices[i] for i in v["item_ids"]), default=0) / max(v["min_subtotal"], 0.01)
         for v in together:
             if v["type"] == "percent":
                 paid *= 1 - v["percent"] / 100
@@ -123,15 +132,18 @@ def check_values(document: dict, values: dict, old: dict) -> None:
 def check_running(document: dict, values: dict, others: list, today: date, confirmed: str) -> None:
     """
     Raise Refused if the campaign could never count, or would save customers more than
-    `BIG_DISCOUNT` together with `others` (rules). `confirmed`: the fingerprint of values for which that is right.
+    `BIG_DISCOUNT` together with `others` (rules). `confirmed`: the token of a BigDiscount that is right.
     """
     if values["valid_until"] and values["valid_until"] < today.isoformat():
         raise Refused("error_expired")
     if not any(_counts_together(today, weekday, values) for weekday in range(7)):
         raise Refused("error_no_day")
     running = [values_of(r) for r in others if r.get("active") is not False]
-    if confirmed != fingerprint(values) and biggest_discount(document, values, running, today) > BIG_DISCOUNT:
-        raise Refused("error_discount_check")
+    discount = biggest_discount(document, values, running, today)
+    percent = math.ceil(discount * 100 - 1e-6)
+    token = fingerprint([values, percent])
+    if discount > BIG_DISCOUNT and confirmed != token:
+        raise BigDiscount(percent, token)
 
 
 def _rule(values: dict) -> dict:

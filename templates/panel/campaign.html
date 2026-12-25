@@ -1,5 +1,5 @@
 {% extends "panel/base.html" %}
-{% macro key() %}<input type="hidden" name="key" value="{{ form_key }}"><input type="hidden" name="seen" value="{{ form.seen }}">{% endmacro %}
+{% macro key() %}<input type="hidden" name="key" value="{{ form_key }}"><input type="hidden" name="seen" value="{{ form.seen }}"><input type="hidden" name="version" value="{{ restaurant.menu.version }}">{% endmacro %}
 {% block heading %}{{ t('type_' + kind) }}{% endblock %}
 {% block main %}
 {% if n is not none %}

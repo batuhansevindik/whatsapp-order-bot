@@ -773,7 +773,7 @@ def list_panel_changes(restaurant_id: int, limit: int = 50) -> list:
     with connect() as conn:
         rows = conn.execute(
             """
-            SELECT c.id, c.created_at, c.kind, c.details, c.undone_at,
+            SELECT c.id, c.created_at, c.kind, c.details, c.undone_at, c.base_version,
                    c.undone_at IS NULL AND m.version IS NOT NULL AS undoable
             FROM panel_changes AS c LEFT JOIN menus AS m ON m.restaurant_id = c.restaurant_id
                  AND m.version = c.menu_version AND m.is_active = 1

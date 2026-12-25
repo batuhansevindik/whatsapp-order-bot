@@ -138,7 +138,7 @@ def bundle_text(bundle: dict, menu: dict, lang: str) -> str:
     name = names_text([bundle["names"]], lang)
     if not bundle["active"]:
         return text("campaign_off", lang, name=name)
-    return text("bundle_price" if bundle["own_name"] else "discount_text", lang, name=name, **{
+    return text("bundle_price" if bundle.get("own_name", True) else "discount_text", lang, name=name, **{
         k: order_flow.money(menu, bundle[k], lang) for k in ("price", "regular")})
 
 
@@ -232,10 +232,14 @@ class Changes:
             "action": url_for("panel.undo"), "fields": {"change": change["id"]}} if change["undoable"] else None}
 
     @staticmethod
-    def just_changed(kind: str, **details):
-        """The id (as text) of the menu's latest change, if it is this one and only just made."""
+    def just_changed(kind: str, base: str = None, **details):
+        """
+        The id (as text) of the menu's latest change, if it is this one and only just made.
+        `base`: the menu version of the page it was made on. A second change that looks the
+        same comes from a newer page.
+        """
         latest = next((c for c in db.list_panel_changes(g.restaurant.id) if c["undoable"]), None)
-        if latest and latest["kind"] == kind and _just_now(latest["created_at"]) \
+        if latest and latest["kind"] == kind and base in (None, str(latest["base_version"])) and _just_now(latest["created_at"]) \
                 and all(latest["details"].get(k) == v for k, v in details.items()):
             return str(latest["id"])
         return None

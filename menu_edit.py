@@ -183,7 +183,7 @@ def remove_item(document: dict, item_id: int, seen: str):
             keep = bool(others)
             if keep and len(others) < len(rule["item_ids"]):
                 left.append(name)
-                if item["name"].casefold() in json.dumps(rule.get("name", ""), ensure_ascii=False).casefold():
+                if campaigns.names_product(rule, item["name"]):
                     rule.pop("name")  # "Free Ayran" is no longer true
             rule["item_ids"] = others
         else:

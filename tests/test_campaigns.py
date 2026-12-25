@@ -254,3 +254,29 @@ def test_very_many_overlapping_rules_stay_fast():
     start = time.perf_counter()
     assert rule_total(rules, {i: 20 for i in ids})["discount_total"] > 0
     assert time.perf_counter() - start < 1
+
+
+def test_large_order_with_several_bundles_is_the_cheapest():
+    rng = random.Random(3)
+    prices = {int(i["id"]): float(i["price"]) for i in MENU["items"]}
+    rules = [{"type": "bundle", "items": [{"id": a, "qty": rng.randint(1, 3)}, {"id": b, "qty": rng.randint(1, 3)}]}
+             for a, b in [(7, 6), (7, 9), (8, 6), (8, 9)]]
+    for rule in rules:
+        rule["price"] = round(sum(prices[p["id"]] * p["qty"] for p in rule["items"]) * rng.uniform(.7, .9), 1)
+    cart = {7: 10, 8: 6, 6: 7, 9: 14}
+    best = campaigns.compute(menu_with(*rules), [{"id": i, "qty": q} for i, q in cart.items()], now=MONDAY)["discount_total"]
+    units = [campaigns.bundle_units(r) for r in rules]
+    saves = [sum(prices[i] * q for i, q in need.items()) - r["price"] for need, r in zip(units, rules)]
+    wanted = max(sum(n * s for n, s in zip(times, saves)) for times in itertools.product(range(11), repeat=4)
+                 if all(sum(n * need.get(i, 0) for n, need in zip(times, units)) <= q for i, q in cart.items()))
+    assert best == pytest.approx(wanted, abs=.02)
+
+
+@pytest.mark.parametrize("rule, problem", [
+    ({"type": "free_item", "item_ids": []}, "item_ids is empty"),
+    ({"type": "bundle", "items": [{"id": 7, "qty": 0}], "price": 5}, "qty must be at least 1")])
+def test_rules_that_could_never_work_stop_the_import(rule, problem):
+    menu = menu_with(rule)
+    assert problem in " ".join(campaigns.validate_rules(menu))
+    campaigns.compute(menu, cart((7, 2)), now=TUESDAY)
+    assert "more than 50" in campaigns.validate_rules(menu_with(*[{"type": "percent", "percent": 1}] * 51))[0]

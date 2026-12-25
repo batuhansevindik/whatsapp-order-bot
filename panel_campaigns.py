@@ -98,10 +98,10 @@ TEXTS = {
     "error_date": {"tr": "Kaydedilmedi: Bu geçerli bir tarih değil.", "de": "Nicht gespeichert: Das ist kein gültiges Datum.",
                    "en": "Not saved: this is not a valid date."},
     "error_discount_check": {
-        "tr": "Henüz kaydedilmedi: Aynı anda geçerli kampanyalarla birlikte yarıdan fazla indirim olabilir. Doğruysa aşağıda onayla.",
-        "de": "Noch nicht gespeichert: Zusammen mit gleichzeitigen Aktionen ist mehr als die Hälfte Rabatt möglich. Wenn es "
+        "tr": "Henüz kaydedilmedi: Aynı anda geçerli kampanyalarla birlikte %{percent} indirime kadar çıkabilir. Doğruysa aşağıda onayla.",
+        "de": "Noch nicht gespeichert: Zusammen mit gleichzeitigen Aktionen sind bis zu {percent} % Rabatt möglich. Wenn es "
               "stimmt, unten bestätigen.",
-        "en": "Not saved yet: together with offers that count at the same time, this can be more than half off. If it is "
+        "en": "Not saved yet: together with offers that count at the same time, this can be up to {percent}% off. If it is "
               "right, confirm it below."},
     "error_campaign_exists": {"tr": "Kaydedilmedi: Aynı kampanya listede zaten var.",
                               "de": "Nicht gespeichert: Dieselbe Aktion steht schon in der Liste.",
@@ -186,21 +186,22 @@ def add_routes(bp, logged_in, page, go, changes) -> None:
         return page("campaigns", code, restaurant=g.restaurant, tab="campaigns", error=error, rows=rows,
                     **changes.confirmation())
 
-    def form_page(form, number=None, error="", code=200, switching=False):
+    def form_page(form, number=None, refused=None, switching=False):
         menu, lang = g.restaurant.menu, g.lang
         rule = campaign_edit.rules_of(menu)[number] if number is not None else None
-        try:
-            token = campaign_edit.fingerprint(values_from(form))
-        except Refused:
-            token = ""
+        big = isinstance(refused, campaign_edit.BigDiscount)
         rows = form["items"] + [("", "1")] * (BUNDLE_ROWS - len(form["items"]))
         return page(
-            "campaign", code, restaurant=g.restaurant, tab="campaigns", error=error, form=form, n=number, rows=rows,
+            "campaign", 400 if refused else 200, restaurant=g.restaurant, tab="campaigns", form=form, n=number, rows=rows,
+            error=refused.key if refused else "", error_values={"percent": refused.percent} if big else {},
+            confirm=refused.token if big else "", switching=switching, kind=form["type"], today=today().isoformat(),
             state=campaign_edit.state(rule, today()) if rule else "", name=campaigns.rule_name(rule, lang, menu) if rule else "",
-            kind=form["type"], confirm=token if error == "error_discount_check" else "", switching=switching, today=today().isoformat(),
             weekdays=[(n, opening_hours.weekday_name(n, lang)) for n in range(7)],
             products=[(str(int(i["id"])), i["name"], order_flow.money(menu, float(i["price"]), lang)) for i in menu["items"]],
-            **(changes.confirmation() if not error else {}))
+            **(changes.confirmation() if not refused else {}))
+
+    def just_changed(kind, **details):
+        return changes.just_changed(kind, base=request.form.get("version", ""), **details)
 
     def known_kind(kind):
         return kind if kind in campaign_edit.TYPES else abort(404)
@@ -251,7 +252,7 @@ def add_routes(bp, logged_in, page, go, changes) -> None:
         except Refused as refused:
             try:  # the second tap of a double tap finds its own change
                 mark = campaign_edit.fingerprint(values_from(form))
-                change_id = changes.just_changed("campaign_added" if number is None else "campaign_changed", mark=mark)
+                change_id = just_changed("campaign_added" if number is None else "campaign_changed", mark=mark)
             except Refused:
                 change_id = None
             if not change_id:
@@ -259,7 +260,7 @@ def add_routes(bp, logged_in, page, go, changes) -> None:
                 place = number if number is None else campaign_edit.find(g.restaurant.menu, number, form["seen"])
                 if refused.key == "error_campaign_changed" or number is not None and place is None:
                     return list_page("error_campaign_changed", 409)
-                return form_page(form, place, refused.key, 400)
+                return form_page(form, place, refused)
         return go("panel.campaigns", "change", str(change_id)) if change_id else go("panel.campaigns", "same")
 
     @bp.post("/campaigns/<int:number>/switch")
@@ -275,25 +276,29 @@ def add_routes(bp, logged_in, page, go, changes) -> None:
             place = campaign_edit.find(g.restaurant.menu, number, seen)
             if place is None:
                 return list_page("error_campaign_changed", 409)
-            return form_page(opened(place), place, refused.key, 400, switching=True)
+            return form_page(opened(place), place, refused, switching=True)
         change_id = change_id or changes.just_changed("campaign_on" if on else "campaign_off", key=seen)
         place = campaign_edit.find(tenants.for_id(g.restaurant.id).menu, number, seen)
+        if place is None:
+            return go("panel.campaigns")
         # The same page again: the buttons stay in their place, a second tap changes nothing.
-        return go("panel.campaign", *(["change", str(change_id)] if change_id else []), number=place or 0)
+        return go("panel.campaign", *(["change", str(change_id)] if change_id else []), number=place)
 
     @bp.post("/campaigns/<int:number>/remove")
     @logged_in
     def remove_campaign(number):
         seen = request.form.get("seen", "")
         # First the double tap: its second tap must not find a campaign that is the same.
-        change_id = changes.just_changed("campaign_removed", key=seen)
+        change_id = just_changed("campaign_removed", key=seen)
         if not change_id:
             try:
                 change_id = db.change_menu(
                     g.restaurant.id, lambda document, _: campaign_edit.remove_campaign(document, number, seen))
             except Refused as refused:
-                g.restaurant = tenants.for_id(g.restaurant.id)
-                return list_page(refused.key, 409)
+                change_id = just_changed("campaign_removed", key=seen)  # both taps at the same moment
+                if not change_id:
+                    g.restaurant = tenants.for_id(g.restaurant.id)
+                    return list_page(refused.key, 409)
         return go("panel.campaigns", "change", str(change_id))
 
     @bp.get("/campaigns/<int:number>/remove")

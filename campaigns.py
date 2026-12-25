@@ -30,6 +30,7 @@ before discounts.
 
 from __future__ import annotations
 
+import re
 from datetime import date, datetime
 from typing import Iterable, Optional
 from zoneinfo import ZoneInfo
@@ -80,6 +81,7 @@ _WRITTEN = {
     "en": {"bundle": "{items} for {price}", "free_item": "Free from {minimum}: {items}", "or": " or ",
            "more": "{count} more", "percent": "{percent}% off", "minimum": " from {minimum}"},
 }
+MAX_RULES = 50
 NAMED_FREE_ITEMS = 3  # more would make every summary long
 
 
@@ -112,7 +114,14 @@ def _r(amount: float) -> float:
     return round(amount + 1e-9, 2)
 
 
-MAX_STEPS = 2000  # of the search below; a few milliseconds
+def names_product(rule: dict, product: str) -> bool:
+    """Does the own name of a campaign ("Free Ayran") mention this product?"""
+    name = rule.get("name") or ""
+    words = re.compile(rf"(?<!\w){re.escape(product.strip())}(?!\w)", re.IGNORECASE)
+    return any(words.search(str(n)) for n in (name.values() if isinstance(name, dict) else [name]))
+
+
+MAX_STEPS = 3000  # of the search below; a few milliseconds
 
 
 def _best_combination(rules: list, units: dict, prices: dict) -> dict:
@@ -126,7 +135,7 @@ def _best_combination(rules: list, units: dict, prices: dict) -> dict:
     for number, rule in enumerate(rules):
         if rule.get("type") == "bundle":
             need = bundle_units(rule)
-            if need and all(units.get(i, 0) >= qty for i, qty in need.items()):
+            if need and all(units.get(i, 0) >= qty > 0 for i, qty in need.items()):
                 saves = sum(prices[i] * qty for i, qty in need.items()) - float(rule["price"])
                 if saves > 0:
                     tried.append((number, need, saves, []))
@@ -136,19 +145,26 @@ def _best_combination(rules: list, units: dict, prices: dict) -> dict:
                 tried.append((number, None, prices[ids[-1]], ids))
     # Free items last, those with the fewest choices first.
     tried.sort(key=lambda t: (t[1] is None, len(t[3]), -t[2], sorted((t[1] or {}).items()), t[3]))
-    most = [saves * min(units[i] // qty for i, qty in need.items()) if need else saves for _, need, saves, _ in tried]
-    best, steps = (0.0, {}), 0
+    best, seen, steps = (0.0, {}), {}, 0
+
+    def times_left(need: dict, left: dict) -> int:
+        return min(left[i] // qty for i, qty in need.items())
 
     def search(n: int, left: dict, saved: float, used: dict) -> None:
         nonlocal best, steps
         steps += 1
         if saved > best[0] + 1e-6:
             best = (saved, used)
-        if n == len(tried) or steps > MAX_STEPS or saved + sum(most[n:]) <= best[0] + 1e-6:
+        if n == len(tried) or steps > MAX_STEPS:
             return
+        most = sum(saves * times_left(need, left) if need else saves for _, need, saves, _ in tried[n:])
+        state = (n, tuple(left.values()))
+        if saved + most <= best[0] + 1e-6 or saved <= seen.get(state, -1):
+            return
+        seen[state] = saved
         number, need, saves, ids = tried[n]
         if need:
-            for times in range(min(left[i] // qty for i, qty in need.items()), 0, -1):
+            for times in range(times_left(need, left), 0, -1):
                 rest = {i: qty - need.get(i, 0) * times for i, qty in left.items()}
                 search(n + 1, rest, saved + saves * times, {**used, number: saves * times})
         else:
@@ -212,14 +228,15 @@ def free_item_hint(menu: dict, cart: Iterable, now: Optional[datetime] = None) -
     lines = list(cart)
     priced = compute(menu, lines, now=now)
     in_cart = {int(l["id"] if isinstance(l, dict) else l.id) for l in lines}
-    sold_out = set(menu.get("unavailable") or ())
+    sold_out = {int(i["id"]): i["name"] for i in menu["items"] if int(i["id"]) in (menu.get("unavailable") or ())}
     for rule in menu.get("campaigns") or []:
         if rule.get("type") == "free_item" and _is_active(rule, now) \
                 and priced["subtotal"] >= float(rule.get("min_subtotal") or 0) \
                 and not in_cart & {int(i) for i in rule.get("item_ids", [])}:
             left = [i for i in rule.get("item_ids", []) if int(i) not in sold_out]
             if left:
-                return {**rule, "item_ids": left}
+                untrue = any(names_product(rule, name) for name in sold_out.values())
+                return {**rule, "item_ids": left, "name": None if untrue else rule.get("name")}
     return None
 
 
@@ -232,7 +249,7 @@ def regular_price(menu: dict, rule: dict) -> float:
 def validate_rules(menu: dict) -> list:
     """Return a list of problems in menu["campaigns"] (empty = fine). Run at startup."""
     ids = {int(i["id"]) for i in menu["items"]}
-    problems = []
+    problems = [] if len(menu.get("campaigns") or []) <= MAX_RULES else [f"more than {MAX_RULES} campaigns"]
     for n, rule in enumerate(menu.get("campaigns") or []):
         where = f"campaign #{n + 1} ({rule.get('id', '?')})"
         kind = rule.get("type")
@@ -253,6 +270,10 @@ def validate_rules(menu: dict) -> list:
         for i in refs:
             if int(i) not in ids:
                 problems.append(f"{where}: item id {i} is not on the menu")
+        if kind == "free_item" and not refs:
+            problems.append(f"{where}: item_ids is empty")
+        if kind == "bundle" and any(int(p.get("qty", 1)) < 1 for p in rule.get("items", [])):
+            problems.append(f"{where}: qty must be at least 1")
         if kind == "bundle":
             regular = regular_price(menu, rule)
             # The panel switches a bundle off when it is no longer cheaper; such a menu stays importable.
