@@ -57,7 +57,7 @@ TENANT_FUNCTIONS = [
     "list_closures", "remove_closure", "set_unavailable", "set_available", "get_unavailable",
     "extend_pause", "create_panel_login", "end_panel_sessions",
     "change_menu", "log_panel_change", "list_panel_changes", "undo_menu_change", "menu_edited_in_panel",
-    "get_menu", "set_pdf_current",
+    "get_menu", "set_pdf_version",
 ]
 
 
@@ -354,7 +354,7 @@ def test_panel_changes_are_per_restaurant(b):
     assert db.get_menu(RID, 2) and db.get_menu(b, 2) is None and db.get_menu(b, 1) == before[1]
     one, other = (admin.tenants.for_id(i) for i in (RID, b))
     assert one.pdf_stale and not other.pdf_stale and other.menu_at(2) is None
-    db.set_pdf_current(b)
+    db.set_pdf_version(b, 1)
     assert admin.tenants.for_id(RID).pdf_stale
     assert not db.undo_menu_change(b, change) and db.menu_edited_in_panel(RID)
     db.log_panel_change(b, "min_order", {"old": 1, "new": 2})

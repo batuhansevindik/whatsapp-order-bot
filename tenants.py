@@ -89,7 +89,7 @@ def build_menu(row: dict, version: int, document: dict) -> dict:
 
 
 def pdf_is_stale(row: dict, version: int, document: dict) -> bool:
-    """Does the menu differ from the version its PDF was made for (see db.set_pdf_current)?"""
+    """Does the menu differ from the version its PDF was made for (see db.set_pdf_version)?"""
     printed = row.get("pdf_menu_version")
     if printed in (None, version):
         return False

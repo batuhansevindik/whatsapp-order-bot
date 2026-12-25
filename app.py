@@ -818,6 +818,9 @@ def ordered_products(restaurant: tenants.Restaurant, order: dict) -> list:
     """
     The products of an order with their allergens: from the menu it was ordered
     from, and from the current one, where the owner may have added some since.
+    Renamed or without allergens now, the product counts as unknown
+    ("allergens" None); what was entered for it once is still warned about
+    ("once_entered"), but finding nothing there proves nothing.
     """
     ordered = restaurant.menu_at(order["menu_version"])
     then, now = ({int(i["id"]): i for i in (m or {}).get("items", [])} for m in (ordered, restaurant.menu))
@@ -825,9 +828,11 @@ def ordered_products(restaurant: tenants.Restaurant, order: dict) -> list:
     for line in order["items"]:
         product = {"name": line["name"], **then.get(line["menu_item_id"], {})}
         same = now.get(line["menu_item_id"])
-        if same and same["name"] == product["name"]:  # otherwise the id may stand for something else
-            known = [i["allergens"] for i in (product, same) if i.get("allergens") is not None]
-            product["allergens"] = sorted(set().union(*known)) if known else None
+        if same:
+            renamed = same["name"] != product["name"]  # the id may stand for something else now
+            entered = set(product.get("allergens") or []) | set(() if renamed else same.get("allergens") or [])
+            unknown = renamed or same.get("allergens") is None
+            product.update(allergens=None if unknown else sorted(entered), once_entered=sorted(entered))
         products.append(product)
     return products
 
@@ -1507,7 +1512,7 @@ def handle_order_message(restaurant: tenants.Restaurant, sender: str, session: o
         changed = order_flow.catch_up(menu, session, seen_menu, now)
         if changed is not None:
             answer = changed
-        elif session.sold_out_removed:
+        elif session.sold_out_removed or not order_flow.can_confirm(menu, session):
             answer = order_flow.stale_confirm(menu, session, now)
         else:
             session.stage = order_flow.DONE

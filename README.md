@@ -271,7 +271,8 @@ The menu page:
   price change what each bundle costs next to its products.
 - **Menu PDF:** it is only sent while the menu is the one it was made for, also after an
   import. With a new file: `admin.py set ... pdf_url=...`, or
-  `admin.py pdf-updated --slug ...`.
+  `admin.py pdf-updated --slug ...`; add `--menu-version N` if the owner has changed the
+  menu since the file was made.
 - `admin.py import-menu` refuses to overwrite the owner's changes (`--force` does).
   `admin.py export-menu` prints the menu with them; that file, changed, can be imported
   as long as the owner changes nothing in between.

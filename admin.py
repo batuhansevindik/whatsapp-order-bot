@@ -41,6 +41,7 @@ import tenants
 SETTABLE = [f for f in db.RESTAURANT_FIELDS
             if f not in ("slug", "meta_access_token")]
 # Settings that may be cleared with "key=" (NULL in the database).
+EXPORTED = "exported_from"  # key that export-menu adds and import-menu checks
 NULLABLE = ("open_time", "close_time", "pdf_url", "owner_template_name", "owner_template_lang")
 TIME_RE = re.compile(r"^([01]\d|2[0-3]):[0-5]\d$")
 
@@ -121,6 +122,7 @@ def cmd_add_restaurant(args) -> None:
         db.add_sender(restaurant_id, args.sender, args.phone_number_id)
     except ValueError as exc:
         fail(str(exc))
+    menu.pop(EXPORTED, None)  # the menu of another restaurant as a start
     version = db.save_menu(restaurant_id, menu)
     print(f"restaurant {args.slug} created (id {restaurant_id}), number {db.bare_number(args.sender)}, "
           f"menu version {version}")
@@ -130,14 +132,14 @@ def cmd_add_restaurant(args) -> None:
 def cmd_import_menu(args) -> None:
     row = restaurant_or_fail(args.slug)
     menu = load_menu_file(args.menu)
-    exported, active = menu.pop("exported_version", None), db.get_active_menu(row["id"])
-    if db.menu_edited_in_panel(row["id"]) and exported != active[0] and not args.force:
-        fail("the owner changed the menu in the panel, this file would undo that. Get the current menu with "
+    exported, active = menu.pop(EXPORTED, None), db.get_active_menu(row["id"])
+    if (exported or db.menu_edited_in_panel(row["id"])) and exported != export_mark(row, active) and not args.force:
+        fail("the menu was changed since this file was made, importing it would undo that. Get the current menu with "
              f"admin.py export-menu --slug {args.slug}, change that file and import it, or use --force")
     version = db.save_menu(row["id"], menu)
     print(f"menu version {version} is now active for {args.slug}")
     warn_missing_allergens(menu)
-    if tenants.for_id(row["id"]).pdf_stale:
+    if tenants.pdf_is_stale(restaurant_or_fail(args.slug), version, menu):
         print("note: the menu PDF differs from this menu and is not sent. With a new file: "
               f"admin.py pdf-updated --slug {args.slug}")
     if db.get_unavailable(row["id"]):
@@ -148,19 +150,31 @@ def cmd_import_menu(args) -> None:
               f"settings and are ignored. Change them with: admin.py set --slug {args.slug} ...")
 
 
+def export_mark(row: dict, active) -> str:
+    """Names one version of one restaurant's menu, so that no other file passes for it."""
+    return f"{row['slug']}, version {active[0]}" if active else ""
+
+
 def cmd_export_menu(args) -> None:
     row = restaurant_or_fail(args.slug)
     active = db.get_active_menu(row["id"])
     if active is None:
         fail(f"{args.slug} has no menu")
     # import-menu checks that the owner changed nothing after this export.
-    print(json.dumps({"exported_version": active[0], **active[1]}, ensure_ascii=False, indent=2))
+    print(json.dumps({EXPORTED: export_mark(row, active), **active[1]}, ensure_ascii=False, indent=2))
 
 
 def cmd_pdf_updated(args) -> None:
     """The panel stops the PDF when the owner changes the menu; a new file has to be reported here."""
-    db.set_pdf_current(restaurant_or_fail(args.slug)["id"])
-    print(f"the menu PDF of {args.slug} is sent again")
+    row = restaurant_or_fail(args.slug)
+    active = db.get_active_menu(row["id"])
+    version = args.menu_version or (active[0] if active else 0)
+    if db.get_menu(row["id"], version) is None:
+        fail(f"{args.slug} has no menu version {version}")
+    db.set_pdf_version(row["id"], version)
+    print(f"the menu PDF of {args.slug} counts as made for menu version {version}")
+    if tenants.pdf_is_stale(restaurant_or_fail(args.slug), *active):
+        print(f"note: the active menu is version {active[0]} and differs from it, so the PDF is not sent")
 
 
 def cmd_set(args) -> None:
@@ -190,8 +204,11 @@ def cmd_set(args) -> None:
         db.update_restaurant(row["id"], **fields)
     except ValueError as exc:
         fail(str(exc))
-    if fields.get("pdf_url"):
-        db.set_pdf_current(row["id"])
+    active = db.get_active_menu(row["id"])
+    if fields.get("pdf_url") and active:
+        db.set_pdf_version(row["id"], active[0])
+        print(f"the PDF counts as made for menu version {active[0]}; if it shows an older one: "
+              f"admin.py pdf-updated --slug {args.slug} --menu-version N")
     print(f"{args.slug} updated: {', '.join(fields)}")
 
 
@@ -422,6 +439,7 @@ def build_parser() -> argparse.ArgumentParser:
 
     p = sub.add_parser("pdf-updated", help="the menu PDF is up to date again: send it")
     p.add_argument("--slug", required=True)
+    p.add_argument("--menu-version", type=int, help="the version it was made for, if not the active one")
     p.set_defaults(func=cmd_pdf_updated)
 
     p = sub.add_parser("set", help="change settings: key=value ...")

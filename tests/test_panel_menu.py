@@ -387,7 +387,7 @@ def test_menu_file_does_not_overwrite_the_owners_changes(web, tmp_path, capsys):
     admin.main(["export-menu", "--slug", "test"])
     exported = capsys.readouterr().out
     version, menu = db.get_active_menu(RID)
-    assert json.loads(exported) == {"exported_version": version, **menu}
+    assert json.loads(exported) == {"exported_from": f"test, version {version}", **menu}
     path.write_text(exported, encoding="utf-8")
     admin.main(["import-menu", "--slug", "test", "--menu", str(path)])  # nothing changed since the export
     assert db.get_active_menu(RID)[1] == menu

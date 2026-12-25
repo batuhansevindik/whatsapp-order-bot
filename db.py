@@ -804,11 +804,10 @@ def menu_edited_in_panel(restaurant_id: int) -> bool:
             (restaurant_id,)).fetchone() is not None
 
 
-def set_pdf_current(restaurant_id: int) -> None:
-    """The menu PDF shows the active menu: send it, until the menu says something else (tenants.pdf_is_stale)."""
+def set_pdf_version(restaurant_id: int, version: int) -> None:
+    """The menu PDF shows this version: send it while the menu says the same (tenants.pdf_is_stale)."""
     with connect() as conn:
-        conn.execute("UPDATE restaurants SET pdf_menu_version = (SELECT version FROM menus WHERE restaurant_id = ? "
-                     "AND is_active = 1) WHERE id = ?", (restaurant_id, restaurant_id))
+        conn.execute("UPDATE restaurants SET pdf_menu_version = ? WHERE id = ?", (version, restaurant_id))
 
 
 def get_active_menu(restaurant_id: int):

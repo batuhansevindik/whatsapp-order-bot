@@ -97,9 +97,10 @@ class Session:
     pending_remove: Optional[dict] = None
     # The customer said this is another order, while an earlier one is open.
     new_order: bool = False
-    # Messages refused while the restaurant was closed with this cart open.
-    # Part of the summary token: whoever wrote "nut allergy" then must see the
-    # summary (without it) again before the order can be confirmed.
+    # Counts what makes every older summary invalid: a message refused while
+    # closed (whoever wrote "nut allergy" then must see the summary without it
+    # again), and a menu change that concerns this cart. Part of the summary
+    # token, so the second tap on an old button never confirms the new summary.
     missed: int = 0
     # Sold-out products (ids) of the message being handled: taken out of the
     # cart, or asked for and refused. Told to the customer once (menu_notice).
@@ -616,6 +617,11 @@ def summary_token(menu: dict, session: Session, now: Optional[datetime] = None) 
     return hashlib.sha256(shown.encode()).hexdigest()[:10]
 
 
+def can_confirm(menu: dict, session: Session) -> bool:
+    """Is nothing left to ask, and the minimum order reached?"""
+    return _next_stage(menu, session) == CONFIRM
+
+
 def message_missed(session: Session) -> None:
     """A message about this cart was refused (closed): no older summary may be confirmed any more."""
     session.missed += 1
@@ -830,6 +836,8 @@ def catch_up(menu: dict, session: Session, old_menu: Optional[dict] = None,
     at_summary = session.stage == CONFIRM
     changed = sync_menu_version(menu, session, old_menu, now)
     drop_sold_out(menu, session)
+    if changed:
+        session.missed += 1
     return _new_summary(menu, session, now) if changed and at_summary else None
 
 
@@ -1163,7 +1171,7 @@ def advance(menu: dict, session: Session, extraction: dict, now: Optional[dateti
             line.variant = _match_variant(_menu_index(menu)[line.id], extraction.get("variant_choice"))
             line.was = None if line.variant else line.was
             # merge into an identical line if one already exists
-            for other in session.cart:
+            for other in session.cart if line.variant else ():
                 if other is not line and other.id == line.id and other.variant == line.variant:
                     other.qty = min(other.qty + line.qty, MAX_QTY_PER_LINE)
                     session.cart.remove(line)

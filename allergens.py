@@ -217,12 +217,14 @@ def warning(items: list, notes: list, lang: str) -> str:
     if not notes:
         return ""
     codes = set().union(*(mentioned(n) for n in notes))
-    lines = [_t("warning", lang)]
+    lines, silent = [_t("warning", lang)], []
     for item in items:
-        found = codes & set(item.get("allergens") or [])
+        found = codes & set(item.get("allergens") or item.get("once_entered") or [])
         if found:
             lines.append("• " + _t("contains", lang, item=item["name"], names=names(found, lang)))
-    lines.append(missing_line(items, lang))
+        if not found or "once_entered" not in item:
+            silent.append(item)
+    lines.append(missing_line(silent, lang))
     if codes:  # the note may name more than was understood ("Milch und Erdbeeren")
         lines.append(_t("checked", lang, names=short_names(codes, lang)))
     unchecked = [n for n in notes if not mentioned(n)]

@@ -2,10 +2,11 @@
 
 import pytest
 
+import admin
 import app
 import db
 import menu_lists
-from conftest import CUSTOMER, RID, restaurant, send
+from conftest import CUSTOMER, RID, add_restaurant, restaurant, send
 from test_panel import BASE, base_url, web  # noqa: F401 (fixtures)
 from test_panel_menu import act, fields, page, product, save, submit
 from test_qa_panel_menu import cart, confirm_id, place, remove, say, summary, tap, toast, undo_last
@@ -168,3 +169,96 @@ def test_new_product_starts_without_a_category(web):
 def test_huge_form_is_refused(web):
     data = {**fields(web, "/menu/7"), "variants": "x" * 70_000}
     assert web.post("/panel/menu/7", base_url=BASE, data=data).status_code == 413
+
+
+# --- found by the second review ----------------------------------------------------------
+
+@pytest.mark.parametrize("change", [{"allergens": ["milk", "pistachios"]}, {"name": "Baklava", "allergens": ["milk", "eggs"]}])
+def test_second_tap_on_the_old_button_does_not_confirm_the_new_summary(client, fake_claude, web, change):
+    save(web, KUNEFE, allergens=["milk"])
+    summary(client, fake_claude, "de", (KUNEFE, 3, None))
+    old = confirm_id()
+    save(web, KUNEFE, **change)
+    for _ in range(3):
+        tap(client, fake_claude, old, "ok")
+    assert db.get_order(RID, 1) is None and confirm_id() != old
+    tap(client, fake_claude, confirm_id(), "ok")
+    assert db.get_order(RID, 1)
+
+
+def test_allergen_that_a_renamed_product_got_later_is_not_called_checked(client, fake_claude, web):
+    save(web, KUNEFE, allergens=["milk"])
+    place(client, fake_claude, "de", (KUNEFE, 3, None))
+    save(web, KUNEFE, name="Künefe m. Pistazien", allergens=["milk", "pistachios"])
+    text = say(client, fake_claude, "...", note=["Pistazienallergie"], states_allergy=True)
+    assert "Keine Allergen-Angaben: Künefe" in text
+    text = say(client, fake_claude, "...", note=["Milchallergie"], states_allergy=True)  # was entered when they ordered
+    assert "Künefe enthält: Milch" in text and "Keine Allergen-Angaben" not in text
+
+
+def test_none_that_the_owner_took_back_is_missing(client, fake_claude, web):
+    save(web, KUNEFE, none="1")
+    place(client, fake_claude, "de", (KUNEFE, 3, None))
+    undo_last(web)
+    text = say(client, fake_claude, "...", note=["Milchallergie"], states_allergy=True)
+    assert "Keine Allergen-Angaben: Künefe" in text
+
+
+@pytest.mark.parametrize("change, words", [("minimum", "Mindestbestellwert"), ("options", "mild / scharf")])
+def test_change_while_the_yes_is_read_that_needs_an_answer(client, fake_claude, web, monkeypatch, change, words):
+    summary(client, fake_claude)
+    real = fake_claude._create
+
+    def slow(**kwargs):
+        if change == "minimum":
+            db.update_restaurant(RID, min_order=30)
+        else:
+            save(web, SIS, variants="mild\nscharf")
+        return real(**kwargs)
+    monkeypatch.setattr(fake_claude.messages, "create", slow)
+    assert words in say(client, fake_claude, "ja", answer="yes")
+    assert db.get_order(RID, 1) is None and cart() == [(SIS, 2, None)]
+
+
+def test_two_open_options_of_one_product_stay_two_questions(client, fake_claude, web):
+    summary(client, fake_claude, "de", (DONER, 1, "Rindfleisch"), (DONER, 3, "Hähnchenfleisch"))
+    save(web, DONER, variants="Rind\nHuhn")
+    tap(client, fake_claude, confirm_id(), "ok")
+    assert "(bisher Rindfleisch)" in say(client, fake_claude, "ohne Zwiebeln", note=["ohne Zwiebeln"])
+    assert [(i, q) for i, q, _ in cart()] == [(DONER, 1), (DONER, 3)]
+
+
+def export(tmp_path, capsys, slug):
+    capsys.readouterr()
+    admin.main(["export-menu", "--slug", slug])
+    path = tmp_path / f"{slug}.json"
+    path.write_text(capsys.readouterr().out, encoding="utf-8")
+    return str(path)
+
+
+def test_exported_file_only_fits_the_menu_it_came_from(web, tmp_path, capsys):
+    add_restaurant(slug="zweites", number="+4915199999999", phone_number_id="200009")
+    other = export(tmp_path, capsys, "zweites")
+    save(web, SIS, price="14")
+    own = export(tmp_path, capsys, "test")
+    undo_last(web)
+    for path in (other, own):  # another restaurant's, and one with a change that was undone since
+        with pytest.raises(SystemExit):
+            admin.main(["import-menu", "--slug", "test", "--menu", path])
+    assert product(SIS)["price"] == 12.5
+
+
+def test_import_without_a_number_and_pdf_of_an_older_version(web, tmp_path, capsys):
+    db.update_restaurant(RID, pdf_url="https://example.com/menu.pdf")
+    save(web, SIS, price="13")  # version 2, the new PDF is made for it
+    save(web, SIS, price="14")
+    admin.main(["pdf-updated", "--slug", "test", "--menu-version", "2"])
+    assert app.menu_pdf_url(restaurant()) is None and "not sent" in capsys.readouterr().out
+    undo_last(web)
+    assert app.menu_pdf_url(restaurant())
+    with pytest.raises(SystemExit):
+        admin.main(["pdf-updated", "--slug", "test", "--menu-version", "99"])
+    path = export(tmp_path, capsys, "test")
+    admin.main(["remove-sender", "--sender", "+14155238886"])
+    admin.main(["import-menu", "--slug", "test", "--menu", path])
+    assert "is now active" in capsys.readouterr().out
