@@ -41,6 +41,7 @@ import whatsapp_cloud
 load_dotenv()
 logging.basicConfig(level=logging.INFO)
 logger = logging.getLogger("whatsapp-bot")
+logging.getLogger("werkzeug").addFilter(panel.hide_login_keys)
 
 BASE_DIR = os.path.dirname(os.path.abspath(__file__))
 
@@ -1585,6 +1586,7 @@ def _worker_loop() -> None:
     while True:
         try:
             db.prune_inbox()
+            db.purge_panel_sessions()
             drain_inbox()
             run_followups()
         except Exception:

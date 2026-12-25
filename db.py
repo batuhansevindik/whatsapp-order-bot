@@ -568,14 +568,14 @@ def extend_pause(restaurant_id: int, duration: timedelta) -> int:
     Pause until at least `duration` from now, as one closure: tapping twice
     leaves one to remove, and a longer pause is not cut short. Returns its id.
     """
-    now = _now()
-    start, end = (t.isoformat(timespec="seconds") for t in (now, now + duration))
     with connect() as conn:
         conn.execute("BEGIN IMMEDIATE")
+        now = _now()  # after waiting for another tap
+        start, end = (t.isoformat(timespec="seconds") for t in (now, now + duration))
         end = conn.execute("SELECT max(?, coalesce(max(ends_at), '')) FROM closures "
-                           "WHERE restaurant_id = ? AND starts_at <= ? AND ends_at > ?",
-                           (end, restaurant_id, start, start)).fetchone()[0]
-        conn.execute("DELETE FROM closures WHERE restaurant_id = ? AND starts_at <= ?", (restaurant_id, start))
+                           "WHERE restaurant_id = ? AND starts_at IS NOT NULL AND ends_at > ?",
+                           (end, restaurant_id, start)).fetchone()[0]
+        conn.execute("DELETE FROM closures WHERE restaurant_id = ? AND starts_at IS NOT NULL", (restaurant_id,))
         return conn.execute(
             "INSERT INTO closures (restaurant_id, starts_at, ends_at, created_at) VALUES (?, ?, ?, ?)",
             (restaurant_id, start, end, start)).lastrowid
@@ -589,10 +589,13 @@ def list_closures(restaurant_id: int) -> list:
             "ORDER BY coalesce(first_day, starts_at), id", (restaurant_id,))]
 
 
-def remove_closure(restaurant_id: int, closure_id: int) -> bool:
+def remove_closure(restaurant_id: int, closure_id: int):
+    """Returns the removed row, or None if there was none."""
     with connect() as conn:
-        return conn.execute("DELETE FROM closures WHERE restaurant_id = ? AND id = ?",
-                            (restaurant_id, closure_id)).rowcount == 1
+        row = conn.execute("DELETE FROM closures WHERE restaurant_id = ? AND id = ? "
+                           "RETURNING id, first_day, last_day, starts_at, ends_at",
+                           (restaurant_id, closure_id)).fetchone()
+        return dict(row) if row else None
 
 
 # ---------------------------------------------------------------------------
@@ -604,16 +607,18 @@ _PANEL_KEY = ("FROM panel_sessions AS p JOIN restaurants AS r ON r.id = p.restau
               "WHERE p.key_hash = ? AND p.kind = ? AND p.expires_at > ? AND p.owner_phone = r.owner_phone")
 
 
-def create_panel_login(restaurant_id: int, key_hash: str, lifetime: timedelta) -> None:
-    """Store a login link. It replaces an older unused one; expired rows are removed on the way."""
+def create_panel_login(restaurant_id: int, key_hash: str, lifetime: timedelta, owner_phone: str) -> None:
+    """
+    Store a login link for the number that asked for it (dead if the owner's
+    number was changed meanwhile). It replaces an older unused one.
+    """
     now = _now()
     with connect() as conn:
-        conn.execute("DELETE FROM panel_sessions WHERE expires_at <= ?", (now.isoformat(timespec="seconds"),))
         conn.execute("DELETE FROM panel_sessions WHERE restaurant_id = ? AND kind = 'login'", (restaurant_id,))
         conn.execute(
             "INSERT INTO panel_sessions (key_hash, restaurant_id, kind, owner_phone, created_at, expires_at) "
-            "SELECT ?, id, 'login', owner_phone, ?, ? FROM restaurants WHERE id = ?",
-            (key_hash, _stamp(), (now + lifetime).isoformat(timespec="seconds"), restaurant_id))
+            "SELECT ?, id, 'login', owner_phone, ?, ? FROM restaurants WHERE id = ? AND owner_phone = ?",
+            (key_hash, _stamp(), (now + lifetime).isoformat(timespec="seconds"), restaurant_id, owner_phone))
 
 
 def panel_login(key_hash: str):
@@ -648,6 +653,12 @@ def _panel_restaurant(key_hash: str, kind: str):
     with connect() as conn:
         row = conn.execute(f"SELECT p.restaurant_id {_PANEL_KEY}", (key_hash, kind, _stamp())).fetchone()
         return row["restaurant_id"] if row else None
+
+
+def purge_panel_sessions() -> None:
+    """Forget expired links and sessions, with the owner's number in them (the worker calls this regularly)."""
+    with connect() as conn:
+        conn.execute("DELETE FROM panel_sessions WHERE expires_at <= ?", (_stamp(),))
 
 
 def end_panel_sessions(restaurant_id: int, key_hash: str = None) -> None:

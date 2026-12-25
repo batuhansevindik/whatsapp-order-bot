@@ -242,7 +242,8 @@ The owner writes `panel` to the bot from the number set as `owner_phone` and get
 link to `PUBLIC_BASE_URL/panel`. There is no password:
 
 - The link works once, for 10 minutes; a new link replaces the old one. Opening
-  it only shows a button, so WhatsApp's link preview does not use it up.
+  it only shows a button, so WhatsApp's link preview does not use it up. The
+  button only works in the browser that opened the link.
 - The phone then stays logged in for 30 days. Changing `owner_phone` ends all
   sessions for good; the page can also log out all phones.
 - Whoever holds the owner's WhatsApp can get in, so the page shows no customer data.
@@ -252,8 +253,9 @@ days, take that back, set the hours of each weekday and the minimum order (up
 to 200 €). Changes count from the customer's next message. Menu, campaigns and
 savings follow; until then they are changed with `admin.py`.
 
-If the server's access log is kept, a login link stays in it (useless after it was
-used or after 10 minutes).
+The bot hides login links in its own log. If a proxy in front of it keeps an access
+log, hide `/panel/login/...` there too: until it is used or 10 minutes old, whoever
+reads the link can log in. The proxy must also send http visitors to https.
 
 ## Menu as list messages
 

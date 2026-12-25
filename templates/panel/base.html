@@ -11,8 +11,8 @@
 {% block header %}<header class="calm"><div><p>{{ restaurant.name if restaurant else '' }}</p><h1>{% block heading %}{{ t('title') }}{% endblock %}</h1></div></header>{% endblock %}
 <main>
 {% if error %}<p class="note bad" role="alert">{{ t(error) }}</p>{% endif %}
-{% if done %}<p class="note" role="status">{{ done }}</p>{% endif %}
 {% block main %}{% endblock %}
+{% if done %}<div class="toast"><p role="status">{{ done }}</p>{% if undo %}<form method="post" action="{{ url_for('panel.close') }}"><input type="hidden" name="key" value="{{ form_key }}"><input type="hidden" name="first" value="{{ undo.first }}"><input type="hidden" name="last" value="{{ undo.last }}"><button>{{ t('undo') }}</button></form>{% endif %}</div>{% endif %}
 </main>
 </body>
 </html>

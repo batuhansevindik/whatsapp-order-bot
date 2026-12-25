@@ -1,5 +1,5 @@
 {% extends "panel/base.html" %}
 {% block heading %}{{ t(heading or 'title') }}{% endblock %}
 {% block main %}<p>{{ t(message) }}</p>
-{% if to_panel %}<a class="button go" href="{{ url_for('panel.status') }}">{{ t('open_panel') }}</a>{% endif %}
+{% if to_panel %}<a class="button go" href="{{ url_for('panel.status') }}">{{ to_panel }}</a>{% endif %}
 {% endblock %}

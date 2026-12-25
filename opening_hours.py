@@ -79,6 +79,18 @@ class Schedule:
             return None
         return self._regular_shift(day)
 
+    def business_day(self, now: datetime) -> date:
+        """
+        The day the owner calls "today": at 01:00, in the night of Friday's shift,
+        still Friday, also when that shift was closed.
+        """
+        today = now.astimezone(self.tz).date()
+        for day in (today, today - timedelta(days=1)):
+            shift = self._regular_shift(day)
+            if shift and shift[0] <= now < shift[1]:
+                return day
+        return today
+
     def regular_end(self, day: date) -> datetime:
         """When this day's shift would end (UTC) if no closed day removed it; its start of day without one."""
         shift = self._regular_shift(day)
@@ -187,15 +199,15 @@ def weekday_name(weekday: int, lang: str) -> str:
     return _WEEKDAYS[lang][weekday]
 
 
-def clock(at: datetime) -> str:
-    """HH:MM, rounded up to the minute: a pause ending at 17:12:30 reads 17:13, never too early."""
-    return (at + timedelta(seconds=59, microseconds=999999)).strftime("%H:%M")
+def round_up(at: datetime) -> datetime:
+    """The next full minute: a pause ending at 17:12:30 reads 17:13, never too early. In UTC: the clocks may change."""
+    late = (at.astimezone(timezone.utc) + timedelta(seconds=59, microseconds=999999)).astimezone(at.tzinfo)
+    return late.replace(second=0, microsecond=0)
 
 
 def when_text(at: datetime, now: datetime, lang: str) -> str:
-    """`at` (local time) as seen from `now`. A pause ending at 17:12:30 reads 17:13, never too early."""
-    if at.second or at.microsecond:
-        at = at.replace(second=0, microsecond=0) + timedelta(minutes=1)
+    """`at` (local time) as seen from `now`."""
+    at = round_up(at)
     days = (at.date() - now.astimezone(at.tzinfo).date()).days
     key = {0: "today", 1: "tomorrow"}.get(days, "later")
     return _WHEN[key][lang].format(t=at.strftime("%H:%M"), w=_WEEKDAYS[lang][at.weekday()],
