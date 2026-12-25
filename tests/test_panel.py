@@ -81,8 +81,8 @@ def test_opening_the_link_does_not_use_it_up_but_the_button_does(client):
     cookie = login.headers["Set-Cookie"]
     assert all(part in cookie for part in ("Secure", "HttpOnly", "SameSite=Lax", "Path=/panel"))
     assert "Lezzet Durağı" in get(phone).text
-    for other in (phone, browser()):
-        assert other.post(path, base_url=BASE).status_code == 410 and get(other, path).status_code == 410
+    other = browser()
+    assert other.post(path, base_url=BASE).status_code == 410 and get(other, path).status_code == 410
 
 
 def test_a_new_link_replaces_the_old_one(client):
@@ -148,7 +148,8 @@ def test_forms_need_a_session_and_its_form_key(client, web, path):
 
 @pytest.mark.parametrize("path", FORMS[:3] + ["/min-order"])
 def test_changes_are_never_made_by_a_link(web, path):
-    assert get(web, "/panel" + path).status_code == 405
+    assert get(web, "/panel" + path + "?key=x&first=2099-01-01&amount=5").status_code == 303
+    assert db.list_closures(RID) == [] and restaurant().min_order == 12
 
 
 def test_every_page_has_the_protecting_headers(client, web):
@@ -211,12 +212,53 @@ def test_after_midnight_today_is_the_running_shift(client, at):
     assert page.count("Cuma, 11.12.") == 2  # still listed (text and button label), so it can be undone
 
 
-def test_after_closing_there_is_no_today_button(client, at):
+def test_after_closing_only_tomorrow_can_be_closed(client, at):
     at(2026, 12, 11, 23, 30)
     phone = browser()
     phone.post(link(client), base_url=BASE)
     page = get(phone).text
-    assert "Bugün<small>" not in page and "Yarın<small>" in page and "/panel/pause" not in page
+    assert "disabled>1 saat" in page and "disabled>Bugün" in page and "wide\">Yarın" in page
+
+
+def test_closing_today_keeps_the_buttons_in_place_and_names_the_day(client, at):
+    at(2026, 12, 11, 12, 0)
+    phone = browser()
+    phone.post(link(client), base_url=BASE)
+    reply = post(phone, "/close", first="2026-12-11")
+    page = get(phone, reply.headers["Location"]).text
+    assert "Kapatıldı: Cuma, 11.12.<" in page and "disabled>Bugün<small>Kapalı" in page and "wide\">Yarın" in page
+
+
+def test_pause_does_not_shorten_a_longer_one(web):
+    db.add_pause(RID, timedelta(hours=5))
+    before = db.list_closures(RID)[0]["ends_at"]
+    post(web, "/pause")
+    assert [c["ends_at"] for c in db.list_closures(RID)] == [before]
+
+
+def test_used_link_leads_a_logged_in_phone_to_the_panel(client):
+    path, phone = link(client), browser()
+    assert "Lezzet Durağı" in get(phone, path).text
+    phone.post(path, base_url=BASE)
+    for reply in (get(phone, path), phone.post(path, base_url=BASE)):
+        assert reply.status_code == 303 and reply.headers["Location"].endswith("/panel/")
+
+
+def test_page_from_before_the_last_login_explains_itself(client, web):
+    reply = post(web, "/pause", key="old")
+    assert reply.status_code == 403 and 'href="/panel/"' in reply.text
+
+
+def test_end_across_shifts_without_a_gap(client, web, at):
+    db.set_opening_hours(RID, 4, "17:00", "00:00")
+    db.set_opening_hours(RID, 5, "00:00", "03:00")
+    at(2026, 12, 11, 18, 0)
+    phone = browser()
+    phone.post(link(client), base_url=BASE)
+    assert "Kapanış: yarın 03:00" in get(phone).text
+    for day in range(7):
+        db.set_opening_hours(RID, day, "00:00", "00:00")
+    assert "Her zaman açık" in get(phone).text
 
 
 def test_close_a_range_and_tap_twice(web):
@@ -242,7 +284,10 @@ def test_weekly_hours(web):
     assert "17:00 – 02:00" in get(web).text
     post(web, "/hours/4", closed="1", open="", close="")
     assert db.get_opening_hours(RID) == {4: (None, None)}
-    assert " checked" in get(web, "/panel/hours/4").text
+    page = get(web, "/panel/hours/4").text
+    assert "şu anda kapalı" in page and 'name="closed"' not in page  # entering hours opens it again
+    post(web, "/hours/4", open="12:00", close="21:00")
+    assert db.get_opening_hours(RID) == {4: ("12:00", "21:00")}
 
 
 @pytest.mark.parametrize("times", [("", ""), ("11:00", ""), ("11:00", "11:00"), ("25:00", "10:00"), ("<b>", "10:00")])

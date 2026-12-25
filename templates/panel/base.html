@@ -11,7 +11,7 @@
 {% block header %}<header class="calm"><div><p>{{ restaurant.name if restaurant else '' }}</p><h1>{% block heading %}{{ t('title') }}{% endblock %}</h1></div></header>{% endblock %}
 <main>
 {% if error %}<p class="note bad" role="alert">{{ t(error) }}</p>{% endif %}
-{% if done %}<p class="note" role="status">{{ t(done) }}</p>{% endif %}
+{% if done %}<p class="note" role="status">{{ done }}</p>{% endif %}
 {% block main %}{% endblock %}
 </main>
 </body>

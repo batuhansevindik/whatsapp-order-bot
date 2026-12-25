@@ -244,7 +244,7 @@ link to `PUBLIC_BASE_URL/panel`. There is no password:
 - The link works once, for 10 minutes; a new link replaces the old one. Opening
   it only shows a button, so WhatsApp's link preview does not use it up.
 - The phone then stays logged in for 30 days. Changing `owner_phone` ends all
-  sessions; the page can also log out all phones.
+  sessions for good; the page can also log out all phones.
 - Whoever holds the owner's WhatsApp can get in, so the page shows no customer data.
 
 On the page the owner can stop orders for an hour, today, tomorrow or a range of

@@ -3,7 +3,7 @@
 {% block main %}
 <form method="post">
 <input type="hidden" name="key" value="{{ form_key }}">
-<label class="check"><input type="checkbox" name="closed" value="1"{% if closed %} checked{% endif %}>{{ t('closed_this_day') }}</label>
+{% if closed %}<p class="note">{{ t('is_closed_weekday') }}</p>{% endif %}
 <div class="grid">
 <label>{{ t('opening') }}<input type="time" name="open" value="{{ open_time }}"></label>
 <label>{{ t('closing') }}<input type="time" name="close" value="{{ close_time }}"></label>
@@ -13,5 +13,6 @@
 <a class="button" href="{{ url_for('panel.status') }}">{{ t('back') }}</a>
 <button class="go">{{ t('save') }}</button>
 </div>
+{% if not closed %}<button class="x wide" name="closed" value="1">{{ t('close_weekday') }}</button>{% endif %}
 </form>
 {% endblock %}

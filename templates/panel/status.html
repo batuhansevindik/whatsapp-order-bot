@@ -6,11 +6,9 @@
 {% block main %}
 <h2>{{ t('stop_orders') }}</h2>
 <div class="grid quick">
-{% if can_pause %}
-<form method="post" action="{{ url_for('panel.pause') }}">{{ key() }}<button class="wide">{{ t('one_hour') }}</button></form>
-{% endif %}
+<form method="post" action="{{ url_for('panel.pause') }}">{{ key() }}<button class="wide"{% if not can_pause %} disabled{% endif %}>{{ t('one_hour') }}</button></form>
 {% for d in days %}
-<form method="post" action="{{ url_for('panel.close') }}">{{ key() }}<input type="hidden" name="first" value="{{ d.day }}"><button class="wide">{{ d.label }}<small>{{ d.text }}</small></button></form>
+<form method="post" action="{{ url_for('panel.close') }}">{{ key() }}<input type="hidden" name="first" value="{{ d.day }}"><button class="wide"{% if not d.active %} disabled{% endif %}>{{ d.label }}<small>{{ d.text }}</small></button></form>
 {% endfor %}
 </div>
 <details{% if error == 'error_dates' %} open{% endif %}>

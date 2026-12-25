@@ -55,7 +55,7 @@ TENANT_FUNCTIONS = [
     "restaurant_row_for_sending", "amend_order", "set_update_notice", "order_for_update_wamid",
     "set_opening_hours", "clear_opening_hours", "get_opening_hours", "add_closed_days", "add_pause",
     "list_closures", "remove_closure", "set_unavailable", "set_available", "get_unavailable",
-    "replace_pause", "create_panel_login", "end_panel_sessions",
+    "extend_pause", "create_panel_login", "end_panel_sessions",
 ]
 
 
@@ -347,15 +347,15 @@ def test_panel_logins_and_sessions_are_per_restaurant(b):
     db.end_panel_sessions(RID, "b")  # another restaurant's session
     assert db.panel_session("b") == b
     db.end_panel_sessions(RID)
-    assert db.panel_session("a") is None and not db.panel_login_valid("a-link")
-    assert db.panel_session("b") == b and db.panel_login_valid("b-link")
+    assert db.panel_session("a") is None and not db.panel_login("a-link")
+    assert db.panel_session("b") == b and db.panel_login("b-link")
 
 
 def test_replacing_a_pause_leaves_other_restaurants_and_closed_days(b):
     theirs = db.add_pause(b, timedelta(hours=1))
     day = db.add_closed_days(RID, datetime(2099, 1, 1).date(), datetime(2099, 1, 1).date())
     db.add_pause(RID, timedelta(hours=2))
-    mine = db.replace_pause(RID, timedelta(hours=1))
+    mine = db.extend_pause(RID, timedelta(hours=3))
     assert {c["id"] for c in db.list_closures(RID)} == {day, mine}
     assert [c["id"] for c in db.list_closures(b)] == [theirs]
 

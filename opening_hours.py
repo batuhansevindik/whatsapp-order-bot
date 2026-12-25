@@ -115,6 +115,19 @@ class Schedule:
             return shift[1]
         return _at(today + timedelta(days=1), "00:00", self.tz)
 
+    def open_until(self, now: datetime = None) -> Optional[datetime]:
+        """
+        The end (UTC) of the time that is open now, across shifts that follow
+        each other without a gap; ignores pauses. None if closed now, or if no
+        end is in sight (SEARCH_DAYS).
+        """
+        now = self._utc(now)
+        shift, end = self.current_shift(now), None
+        while shift and shift[1] < now + timedelta(days=SEARCH_DAYS):
+            end = shift[1]
+            shift = self.current_shift(end)
+        return None if shift else end
+
     def is_paused(self, now: datetime = None) -> bool:
         now = self._utc(now)
         return any(start <= now < end for start, end in self.pauses)

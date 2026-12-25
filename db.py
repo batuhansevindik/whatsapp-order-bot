@@ -384,6 +384,9 @@ def update_restaurant(restaurant_id: int, **fields) -> None:
                 opening_hours.check_times(fields.get("open_time", row["open_time"]),
                                           fields.get("close_time", row["close_time"]))
         conn.execute(f"UPDATE restaurants SET {sets} WHERE id = ?", [*fields.values(), restaurant_id])
+        if "owner_phone" in fields:  # gone for good, also if the old number comes back later
+            conn.execute("DELETE FROM panel_sessions WHERE restaurant_id = ? AND owner_phone <> ?",
+                         (restaurant_id, fields["owner_phone"]))
 
 
 def touch_owner(restaurant_id: int) -> None:
@@ -532,12 +535,17 @@ def get_opening_hours(restaurant_id: int) -> dict:
 
 
 def add_closed_days(restaurant_id: int, first_day: date, last_day: date) -> int:
-    """Close on these local days, both included. Returns the closure's id."""
+    """Close on these local days, both included. Returns the closure's id (the old one if it exists already)."""
     if isinstance(first_day, datetime) or isinstance(last_day, datetime):
         raise ValueError("closed days are dates, not times")
     if last_day < first_day:
         raise ValueError("the last closed day is before the first")
     with connect() as conn:
+        conn.execute("BEGIN IMMEDIATE")  # tapped twice: one row, so removing it opens the day
+        row = conn.execute("SELECT id FROM closures WHERE restaurant_id = ? AND first_day = ? AND last_day = ?",
+                           (restaurant_id, first_day.isoformat(), last_day.isoformat())).fetchone()
+        if row:
+            return row["id"]
         return conn.execute(
             "INSERT INTO closures (restaurant_id, first_day, last_day, created_at) VALUES (?, ?, ?, ?)",
             (restaurant_id, first_day.isoformat(), last_day.isoformat(), _stamp())).lastrowid
@@ -555,13 +563,22 @@ def add_pause(restaurant_id: int, duration: timedelta) -> int:
              (now + duration).isoformat(timespec="seconds"), _stamp())).lastrowid
 
 
-def replace_pause(restaurant_id: int, duration: timedelta) -> int:
-    """Like add_pause, but instead of the pauses there are: tapping twice leaves one to remove."""
-    closure_id = add_pause(restaurant_id, duration)
+def extend_pause(restaurant_id: int, duration: timedelta) -> int:
+    """
+    Pause until at least `duration` from now, as one closure: tapping twice
+    leaves one to remove, and a longer pause is not cut short. Returns its id.
+    """
+    now = _now()
+    start, end = (t.isoformat(timespec="seconds") for t in (now, now + duration))
     with connect() as conn:
-        conn.execute("DELETE FROM closures WHERE restaurant_id = ? AND starts_at IS NOT NULL AND id < ?",
-                     (restaurant_id, closure_id))
-    return closure_id
+        conn.execute("BEGIN IMMEDIATE")
+        end = conn.execute("SELECT max(?, coalesce(max(ends_at), '')) FROM closures "
+                           "WHERE restaurant_id = ? AND starts_at <= ? AND ends_at > ?",
+                           (end, restaurant_id, start, start)).fetchone()[0]
+        conn.execute("DELETE FROM closures WHERE restaurant_id = ? AND starts_at <= ?", (restaurant_id, start))
+        return conn.execute(
+            "INSERT INTO closures (restaurant_id, starts_at, ends_at, created_at) VALUES (?, ?, ?, ?)",
+            (restaurant_id, start, end, start)).lastrowid
 
 
 def list_closures(restaurant_id: int) -> list:
@@ -599,10 +616,9 @@ def create_panel_login(restaurant_id: int, key_hash: str, lifetime: timedelta) -
             (key_hash, _stamp(), (now + lifetime).isoformat(timespec="seconds"), restaurant_id))
 
 
-def panel_login_valid(key_hash: str) -> bool:
-    """Could this link still be used? Looking does not use it up."""
-    with connect() as conn:
-        return conn.execute(f"SELECT 1 {_PANEL_KEY}", (key_hash, "login", _stamp())).fetchone() is not None
+def panel_login(key_hash: str):
+    """The id of the restaurant this link still logs in to, or None. Looking does not use it up."""
+    return _panel_restaurant(key_hash, "login")
 
 
 def redeem_panel_login(key_hash: str, session_hash: str, lifetime: timedelta):
@@ -625,8 +641,12 @@ def redeem_panel_login(key_hash: str, session_hash: str, lifetime: timedelta):
 
 def panel_session(key_hash: str):
     """The id of the restaurant this session belongs to, or None."""
+    return _panel_restaurant(key_hash, "session")
+
+
+def _panel_restaurant(key_hash: str, kind: str):
     with connect() as conn:
-        row = conn.execute(f"SELECT p.restaurant_id {_PANEL_KEY}", (key_hash, "session", _stamp())).fetchone()
+        row = conn.execute(f"SELECT p.restaurant_id {_PANEL_KEY}", (key_hash, kind, _stamp())).fetchone()
         return row["restaurant_id"] if row else None
 
 
