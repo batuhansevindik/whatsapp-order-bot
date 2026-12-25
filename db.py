@@ -24,7 +24,7 @@ DEFAULT_DB_PATH = os.path.join(os.path.dirname(os.path.abspath(__file__)), "data
 
 _db_path = os.environ.get("DB_PATH") or DEFAULT_DB_PATH
 
-SCHEMA_VERSION = 3
+SCHEMA_VERSION = 4
 
 SCHEMA = """
 CREATE TABLE IF NOT EXISTS restaurants (
@@ -102,6 +102,10 @@ CREATE TABLE IF NOT EXISTS orders (
     owner_notice      TEXT,             -- text | template | text_retry | template_retry | failed
     followup_at       TEXT,             -- when an undecided order needs attention next; NULL = never
     followup_step     INTEGER NOT NULL DEFAULT 0,  -- FOLLOWUP_*: what to do then
+    update_kind       TEXT,             -- last thing the owner must hear about this order: changed | cancelled
+    update_due        TEXT,             -- when to (re)try telling them; NULL = done
+    update_wamid      TEXT,             -- Meta id of that message
+    update_notice     TEXT,             -- like owner_notice, for that message
     UNIQUE (restaurant_id, order_no)
 );
 
@@ -275,6 +279,11 @@ def _migrate_v2(conn) -> None:
         conn.execute("ALTER TABLE orders ADD COLUMN followup_step INTEGER NOT NULL DEFAULT 0")
     conn.execute("CREATE INDEX IF NOT EXISTS idx_orders_followup ON orders(followup_at) "
                  "WHERE followup_at IS NOT NULL")
+    for name in ("update_kind", "update_due", "update_wamid", "update_notice"):
+        if name not in columns("orders"):
+            conn.execute(f"ALTER TABLE orders ADD COLUMN {name} TEXT")
+    conn.execute("CREATE INDEX IF NOT EXISTS idx_orders_update_due ON orders(update_due) "
+                 "WHERE update_due IS NOT NULL")
     if "phone_number_id" not in columns("restaurant_senders"):
         conn.execute("ALTER TABLE restaurant_senders ADD COLUMN phone_number_id TEXT")
     conn.execute("CREATE UNIQUE INDEX IF NOT EXISTS idx_senders_phone_number_id "
@@ -639,7 +648,8 @@ def set_order_status(restaurant_id: int, order_no: int, status: str, eta_minutes
     """
     Move a still-new order to accepted/rejected/cancelled. Returns False if the order does
     not exist at this restaurant or was already decided, so a double reply from
-    the owner can never notify the customer twice.
+    the owner can never notify the customer twice. A cancellation records in
+    the same step that the owner still has to hear about it (claim_owner_update).
     """
     if status not in (ORDER_ACCEPTED, ORDER_REJECTED, ORDER_CANCELLED):
         raise ValueError(f"Unknown order status: {status}")
@@ -651,7 +661,68 @@ def set_order_status(restaurant_id: int, order_no: int, status: str, eta_minutes
             """,
             (status, eta_minutes, _stamp(), restaurant_id, order_no, ORDER_NEW),
         )
+        if cur.rowcount == 1 and status == ORDER_CANCELLED:
+            _owner_update_due(conn, restaurant_id, order_no, UPDATE_CANCELLED)
         return cur.rowcount == 1
+
+
+UPDATE_CHANGED = "changed"
+UPDATE_CANCELLED = "cancelled"
+
+
+def _owner_update_due(conn, restaurant_id: int, order_no: int, kind: str) -> None:
+    conn.execute("UPDATE orders SET update_kind = ?, update_due = ?, update_wamid = NULL, update_notice = NULL "
+                 "WHERE restaurant_id = ? AND order_no = ?",
+                 (kind, (_now() + FOLLOWUP_LEASE).isoformat(timespec="seconds"), restaurant_id, order_no))
+
+
+def amend_order(restaurant_id: int, order_no: int, customer_note: str, delivery_address: str) -> bool:
+    """
+    Change note and address of an order already sent, and record that the
+    owner has to hear about it. False if it was rejected or cancelled meanwhile.
+    """
+    with connect() as conn:
+        cur = conn.execute(
+            "UPDATE orders SET customer_note = ?, delivery_address = ? "
+            "WHERE restaurant_id = ? AND order_no = ? AND status IN (?, ?)",
+            (customer_note, delivery_address, restaurant_id, order_no, ORDER_NEW, ORDER_ACCEPTED))
+        if cur.rowcount != 1:
+            return False
+        _owner_update_due(conn, restaurant_id, order_no, UPDATE_CHANGED)
+        return True
+
+
+def claim_owner_update():
+    """
+    An order whose change or cancellation the owner has not been told (the
+    process died before), as (restaurant_id, order_no), or None. Leased like
+    claim_followup.
+    """
+    with connect() as conn:
+        conn.execute("BEGIN IMMEDIATE")
+        row = conn.execute("SELECT id, restaurant_id, order_no FROM orders WHERE update_due <= ? "
+                           "ORDER BY update_due, id LIMIT 1", (_stamp(),)).fetchone()
+        if row is None:
+            return None
+        conn.execute("UPDATE orders SET update_due = ? WHERE id = ?",
+                     ((_now() + FOLLOWUP_LEASE).isoformat(timespec="seconds"), row["id"]))
+        return row["restaurant_id"], row["order_no"]
+
+
+def set_update_notice(restaurant_id: int, order_no: int, kind: str, notice: str, wamid: str = None) -> None:
+    """Record how the owner was told about a change or cancellation; nothing is due any more."""
+    with connect() as conn:
+        conn.execute("UPDATE orders SET update_notice = ?, update_wamid = ?, update_due = NULL "
+                     "WHERE restaurant_id = ? AND order_no = ? AND update_kind = ?",
+                     (notice, wamid, restaurant_id, order_no, kind))
+
+
+def order_for_update_wamid(restaurant_id: int, wamid: str):
+    """The order whose change/cancellation message to the owner had this Meta message id, or None."""
+    with connect() as conn:
+        row = conn.execute("SELECT order_no FROM orders WHERE restaurant_id = ? AND update_wamid = ?",
+                           (restaurant_id, wamid)).fetchone()
+    return get_order(restaurant_id, row["order_no"]) if row else None
 
 
 def pending_order_nos(restaurant_id: int) -> list:

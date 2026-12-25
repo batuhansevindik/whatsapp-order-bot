@@ -52,7 +52,7 @@ TENANT_FUNCTIONS = [
     "save_order", "get_order", "set_order_status", "pending_order_nos", "log_usage",
     "usage_summary", "save_menu", "get_active_menu", "import_legacy_orders", "enqueue_inbound",
     "finish_inbound", "inbox_counts", "primary_sender", "latest_order", "schedule_followup",
-    "restaurant_row_for_sending",
+    "restaurant_row_for_sending", "amend_order", "set_update_notice", "order_for_update_wamid",
 ]
 
 
@@ -606,3 +606,13 @@ def test_claude_cache_tokens_are_logged(client, fake_claude, open_now, monkeypat
     start = datetime.now(timezone.utc) - timedelta(minutes=1)
     (row,) = [r for r in db.usage_summary(RID, start, start + timedelta(hours=1)) if r["kind"] == "claude"]
     assert (row["tokens_in"], row["cache_read"], row["cache_write"]) == (40, 900, 0)
+
+
+def test_order_changes_only_hit_own_restaurant(b):
+    order(RID)
+    order(b)
+    assert db.amend_order(b, 1, "Nussallergie", "Neu 1")
+    db.set_update_notice(b, 1, db.UPDATE_CHANGED, "text", "wamid.B")
+    assert db.get_order(RID, 1)["customer_note"] == "" and db.get_order(RID, 1)["update_kind"] is None
+    assert db.order_for_update_wamid(RID, "wamid.B") is None
+    assert db.order_for_update_wamid(b, "wamid.B")["restaurant_id"] == b
