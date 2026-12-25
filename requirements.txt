@@ -1,5 +1,6 @@
-flask
+flask>=3.1
 requests
 anthropic
 python-dotenv
 tzdata
+waitress

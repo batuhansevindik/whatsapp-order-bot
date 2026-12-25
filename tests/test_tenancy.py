@@ -126,9 +126,9 @@ def test_inbox_keeps_one_customer_in_order(b):
     db.enqueue_inbound(RID, "w1", RESTAURANT_PNID, CUSTOMER, {})
     db.enqueue_inbound(RID, "w2", RESTAURANT_PNID, CUSTOMER, {})
     db.enqueue_inbound(b, "w3", B_PNID, CUSTOMER, {})
-    first = db.claim_inbound()
-    second = db.claim_inbound()  # A's second message waits; B's customer goes ahead
-    assert (first["wamid"], second["wamid"]) == ("w1", "w3")
+    other = db.claim_inbound()  # fewer messages waiting, so it goes ahead
+    first = db.claim_inbound()  # A's second message waits for this one
+    assert (other["wamid"], first["wamid"]) == ("w3", "w1")
     assert db.claim_inbound() is None
     db.finish_inbound(RID, first["id"], first["claim"])
     assert db.claim_inbound()["wamid"] == "w2"

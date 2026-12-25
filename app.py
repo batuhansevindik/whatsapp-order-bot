@@ -13,17 +13,20 @@ Every function below that touches data receives the message's
 
 import copy
 import hashlib
+import hmac
 import os
 import re
 import json
 import logging
+import secrets
 import threading
 import time
 from datetime import datetime, timedelta, timezone
 
 from dotenv import load_dotenv
-from flask import Flask, abort, request
+from flask import Flask, Response, abort, request
 import anthropic
+import waitress
 
 import allergens
 import db
@@ -98,6 +101,9 @@ DEFAULT_ETA = timedelta(minutes=60)
 LATE_MARGIN = timedelta(minutes=30)
 
 app = Flask(__name__)
+# Anyone can send to the webhook, and its body is read before the signature can
+# be checked. Meta's payloads have at most 3 MB; the panel has its own, smaller limit.
+app.config["MAX_CONTENT_LENGTH"] = 4 * 1024 * 1024
 
 # Anthropic client (leave None if no key; checked at call time). A short
 # timeout: one worker handles messages one by one, so a hanging call must not
@@ -112,11 +118,16 @@ MAX_ATTEMPTS = 3
 db.init_db()
 
 
+# New at every start and kept nowhere: with a plain hash, whoever reads the log
+# could try all phone numbers until one fits.
+_MASK_KEY = secrets.token_bytes(32)
+
+
 def mask(phone: str) -> str:
-    """Log-safe stand-in for a phone number (DSGVO): stable short hash, no digits."""
+    """Log-safe stand-in for a phone number (DSGVO): the same for one number until the next start."""
     if not phone:
         return "-"
-    return "p_" + hashlib.sha256(db.bare_number(phone).encode()).hexdigest()[:10]
+    return "p_" + hmac.new(_MASK_KEY, db.bare_number(phone).encode(), hashlib.sha256).hexdigest()[:10]
 
 
 # ---------------------------------------------------------------------------
@@ -1632,7 +1643,8 @@ def _worker_loop() -> None:
         try:
             db.prune_inbox()
             db.purge_panel_sessions()
-            drain_inbox()
+            if drain_inbox(limit=20) == 20:  # follow-ups must not wait until a flood of messages is over
+                _wakeup.set()
             run_followups()
         except Exception:
             logger.exception("Inbox worker error.")
@@ -1646,12 +1658,22 @@ def _worker_loop() -> None:
 # Webhook endpoints
 # ---------------------------------------------------------------------------
 
+@app.after_request
+def protect(response):
+    """No page of this address may run scripts: they could use the owner's panel. The panel sets its own rules."""
+    response.headers.setdefault("X-Content-Type-Options", "nosniff")
+    if response.mimetype == "text/html":
+        response.headers.setdefault("Content-Security-Policy", "default-src 'none'; frame-ancestors 'none'")
+    return response
+
+
 @app.route("/webhook", methods=["GET"])
 def verify_webhook():
     """Meta's one-time subscription check: echo hub.challenge if the verify token matches."""
     if (META_VERIFY_TOKEN and request.args.get("hub.mode") == "subscribe"
-            and request.args.get("hub.verify_token") == META_VERIFY_TOKEN):
-        return request.args.get("hub.challenge", ""), 200
+            and hmac.compare_digest(request.args.get("hub.verify_token", "").encode(), META_VERIFY_TOKEN.encode())):
+        # Never as HTML: a script in it would run on the address of the owner's panel.
+        return Response(request.args.get("hub.challenge", ""), mimetype="text/plain")
     abort(403)
 
 
@@ -1717,4 +1739,7 @@ if INBOX_MODE != "sync":
 
 
 if __name__ == "__main__":
-    app.run(host="0.0.0.0", port=5000, debug=False)
+    # Not Flask's development server: a stranger could fill the memory with many slow requests.
+    waitress.serve(app, host="0.0.0.0", port=5000, threads=8, connection_limit=500, asyncore_use_poll=True,
+                   channel_timeout=30, cleanup_interval=10, inbuf_overflow=64 * 1024,
+                   max_request_body_size=app.config["MAX_CONTENT_LENGTH"])
