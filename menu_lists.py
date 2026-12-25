@@ -20,6 +20,7 @@ from __future__ import annotations
 import logging
 from typing import Optional
 
+import allergens
 import order_flow
 
 logger = logging.getLogger("whatsapp-bot")
@@ -230,6 +231,28 @@ def category_text(menu: dict, category: str, lang: str) -> str:
                 line += " (" + " / ".join(item["variants"]) + ")"
             lines.append(line)
     return "\n".join(lines)
+
+
+def allergen_text(menu: dict, lang: str, ids: list = None) -> str:
+    """
+    The allergens of these products (default: everything on sale). Can be
+    longer than one text message; deliver() splits it, nothing is left out.
+    """
+    if ids:
+        chosen = [i for i in menu["items"] if int(i["id"]) in ids]
+    else:
+        chosen = order_flow.sellable_items(menu) or menu["items"]
+    if all(i.get("allergens") is None for i in chosen):
+        return allergens.missing_line(chosen, lang) if ids else allergens.TEXTS["all_missing"][lang]
+    lines = [allergens.TEXTS["list_header"][lang]]
+    if ids:
+        lines += allergens.product_lines(chosen, lang)
+    else:
+        for cat in dict.fromkeys(i.get("category") for i in chosen):
+            rows = allergens.product_lines([i for i in chosen if i.get("category") == cat], lang)
+            lines += [f"*{order_flow.category_name(menu, cat, lang)}*"] + rows if rows else []
+    lines += [allergens.missing_line(chosen, lang), allergens.TEXTS["traces"][lang]]
+    return "\n".join(line for line in lines if line)
 
 
 # ---------------------------------------------------------------------------

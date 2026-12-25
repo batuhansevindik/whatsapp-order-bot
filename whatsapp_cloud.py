@@ -53,6 +53,16 @@ def cut_text(value, limit: int) -> str:
     return value if len(value) <= limit else value[: limit - 1] + "…"
 
 
+def split_text(value, limit: int = TEXT_MAX) -> list:
+    """A long text as several messages: cut between lines, or between words of a very long line."""
+    rest, chunks = str(value or "").strip(), []
+    while len(rest) > limit:
+        at = max(rest.rfind("\n", 1, limit + 1), 0) or max(rest.rfind(" ", 1, limit + 1), 0) or limit
+        chunks.append(rest[:at].rstrip())
+        rest = rest[at:].lstrip()
+    return chunks + [rest] if rest else chunks
+
+
 def wa_id(phone: str) -> str:
     """'+49 170 123' -> '49170123': the recipient format of the Cloud API."""
     return re.sub(r"\D", "", phone or "")

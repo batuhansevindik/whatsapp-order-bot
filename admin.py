@@ -31,6 +31,7 @@ import re
 import sys
 from datetime import date, datetime, timedelta, timezone
 
+import allergens
 import db
 import opening_hours
 import tenants
@@ -54,6 +55,13 @@ def load_menu_file(path: str) -> dict:
     if problems:
         fail("menu not imported:\n  " + "\n  ".join(problems))
     return menu
+
+
+def warn_missing_allergens(menu: dict) -> None:
+    missing = [str(i["id"]) for i in menu["items"] if i.get("allergens") is None]
+    if missing:
+        print(f"warning: no allergens entered for {len(missing)} of {len(menu['items'])} products "
+              f"(ids {', '.join(missing)}). Customers are told that the information is missing.")
 
 
 def restaurant_or_fail(slug: str) -> dict:
@@ -114,6 +122,7 @@ def cmd_add_restaurant(args) -> None:
     version = db.save_menu(restaurant_id, menu)
     print(f"restaurant {args.slug} created (id {restaurant_id}), number {db.bare_number(args.sender)}, "
           f"menu version {version}")
+    warn_missing_allergens(menu)
 
 
 def cmd_import_menu(args) -> None:
@@ -121,6 +130,7 @@ def cmd_import_menu(args) -> None:
     menu = load_menu_file(args.menu)
     version = db.save_menu(row["id"], menu)
     print(f"menu version {version} is now active for {args.slug}")
+    warn_missing_allergens(menu)
     if db.get_unavailable(row["id"]):
         print(f"note: some products are still marked as sold out, see: admin.py items --slug {args.slug}")
     ignored = tenants.ignored_settings(row, menu)
@@ -246,7 +256,7 @@ def cmd_reopen(args) -> None:
 
 
 def cmd_items(args) -> None:
-    """The active menu with product ids, prices and what is sold out."""
+    """The active menu with product ids, prices, allergens and what is sold out."""
     row = restaurant_or_fail(args.slug)
     tz = tenants.ZoneInfo(row["timezone"])
     active = db.get_active_menu(row["id"])
@@ -258,7 +268,9 @@ def cmd_items(args) -> None:
         if int(item["id"]) in unavailable:
             until = unavailable[int(item["id"])]
             mark = "  sold out" + (f" until {until.astimezone(tz):%Y-%m-%d %H:%M}" if until else "")
-        print(f"{item['id']:>4}  {item['name']:<28} {float(item['price']):>7.2f}{mark}")
+        listed = item.get("allergens")
+        known = "allergens missing" if listed is None else allergens.names(listed, "en") or "no allergens"
+        print(f"{item['id']:>4}  {item['name']:<28} {float(item['price']):>7.2f}  {known}{mark}")
 
 
 def cmd_sold_out(args) -> None:

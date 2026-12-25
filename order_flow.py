@@ -31,6 +31,7 @@ from dataclasses import dataclass, field, fields, asdict
 from datetime import datetime
 from typing import Optional
 
+import allergens
 import campaigns
 
 # ---------------------------------------------------------------------------
@@ -102,6 +103,9 @@ class Session:
     # cart, or asked for and refused. Told to the customer once (sold_out_notice).
     sold_out_removed: list = field(default_factory=list)
     sold_out_refused: list = field(default_factory=list)
+    # Products whose allergens the message being handled asks about, next to
+    # something else ([] = the whole menu, None = no question).
+    allergens_asked: Optional[list] = None
 
     def to_dict(self) -> dict:
         return asdict(self)
@@ -203,6 +207,20 @@ EXTRACTION_TOOL = {
                 "type": "boolean",
                 "description": "True only if an order was already sent and the customer wants to place ANOTHER "
                                "one (e.g. 'I'd like to order again'), not change the sent one.",
+            },
+            "states_allergy": {
+                "type": "boolean",
+                "description": "True if the customer says that they or someone eating with them has an allergy or "
+                               "intolerance or cannot eat something, however it is worded or misspelled. False for "
+                               "a mere question, a dislike, or when they take an allergy back.",
+            },
+            "allergen_question": {
+                "type": ["array", "null"],
+                "items": {"type": "integer"},
+                "description": "Only if the customer ASKS about allergens or ingredients that can cause an "
+                               "allergy (e.g. 'is there milk in the Ayran?', 'what is without nuts?'): ids of the "
+                               "products asked about, or [] for the whole menu. Else null. Such a question is "
+                               "not off_topic. An allergy the customer HAS goes into 'note'.",
             },
             "off_topic": {
                 "type": "boolean",
@@ -763,19 +781,16 @@ def add_note(session: Session, note: str) -> None:
     # Allergies come first, so a note that is too long is never cut there.
     parts = note_parts(session.note) + [note]
     joined = "; ".join(sorted(parts, key=lambda part: not is_allergy(part)))
-    session.note = joined if len(joined) <= NOTE_MAX else joined[: NOTE_MAX - 1] + "…"
+    if len(joined) > NOTE_MAX:
+        # An allergen named only in the part that is cut off stays readable.
+        cut = joined[: NOTE_MAX - 1]
+        lost = set().union(*(allergens.mentioned(p) for p in parts if is_allergy(p))) - allergens.mentioned(cut)
+        named = f" … ({allergens.short_names(lost, session.lang)})" if lost else ""
+        joined = cut[: len(cut) - len(named)] + named + "…"
+    session.note = joined
 
 
-# A note that may be about an allergy or intolerance (DE/TR/EN).
-_ALLERGY_RE = re.compile(
-    r"allerg|alerj|intoleran|unverträg|vertrag\w* kein|zöliak|çölyak|c(?:o)?eliac|gluten|la[ck]to[sz]|"
-    r"ana(?:ph|f)[yi]l|nuss|nüss|fıstı[kğ]|fındı[kğ]|nuts?\b|sesam|susam|soja|soya|\bsoy\b|shellfish|"
-    r"schalentier|\bmilch\b|\bmilk\b|sütsüz|yiyemem|yiyemiyor|(?:can.?t|cannot) eat|darf (?:kein|nicht)",
-    re.IGNORECASE)
-
-
-def is_allergy(text: str) -> bool:
-    return bool(_ALLERGY_RE.search(text or ""))
+is_allergy = allergens.is_allergy
 
 
 def note_list(extraction: dict) -> list:
@@ -891,6 +906,10 @@ def _prompt_for(menu: dict, session: Session, now: Optional[datetime] = None) ->
 
     if stage == CONFIRM:
         note = text("note_label", lang) + session.note if session.note else ""
+        warning = allergens.warning([index[i] for i in dict.fromkeys(line.id for line in session.cart)],
+                                    [part for part in note_parts(session.note) if is_allergy(part)], lang)
+        if warning:
+            note += "\n" + warning
         session.quoted_total = price_cart(menu, session, now)["total"]
         session.summary_at = None  # this summary goes out now; the caller stamps the time
         reply = text("summary", lang, cart=format_cart(menu, session, now), address=session.address,
@@ -914,6 +933,34 @@ def _prompt_for(menu: dict, session: Session, now: Optional[datetime] = None) ->
         return reply + cancel
 
     raise ValueError(f"No prompt for stage {stage}")
+
+
+def with_stated_allergy(extraction: dict, message: str) -> dict:
+    """
+    Make sure an allergy the model noticed is in the notes and recognisable as
+    one, for the kitchen and for the warning, also if it is misspelled.
+    """
+    notes = note_list(extraction)
+    if not extraction.get("states_allergy") or any(is_allergy(n) for n in notes) \
+            or (not notes and extraction.get("remove_notes")):
+        return extraction
+    return {**extraction, "note": ["Allergie: " + ", ".join(notes or [message])]}
+
+
+def allergen_question(menu: dict, extraction: dict) -> Optional[list]:
+    """The known products an allergen question is about ([] = the whole menu); None if it is no question."""
+    asked = extraction.get("allergen_question")
+    if not isinstance(asked, list):
+        return None
+    index = _menu_index(menu)
+    return list(dict.fromkeys(i for i in asked if isinstance(i, int) and i in index))
+
+
+def question_only(extraction: dict) -> bool:
+    """Is there nothing to do for the order in this message?"""
+    return not any(extraction.get(k) for k in (
+        "add_items", "remove_items", "variant_choice", "note", "remove_notes", "address",
+        "wants_checkout", "wants_menu", "new_order"))
 
 
 def menu_only(extraction: dict) -> bool:

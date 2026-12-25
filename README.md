@@ -28,6 +28,10 @@ source of truth for money.
   the cart; typing the order in free text keeps working.
 - Links the restaurant's menu PDF in the first message of every new
   conversation (and again when the customer asks for the menu).
+- Tells customers in the first message to type `Allergene` / `alerjen` /
+  `allergens` for the allergens of all products. Questions such as "is there
+  milk in the Ayran?" are answered from the stored data, and a customer who
+  mentions an allergy gets a warning in the summary (see "Allergens").
 - Campaigns such as "2 Döner + Ayran for 15 €", "free drink from 25 €" or
   "Monday 10 % off", calculated in code and shown as separate lines in the summary.
 - Enforces a configurable minimum order value and restaurant working hours.
@@ -246,6 +250,40 @@ without calling Claude; the usual flow (variant, address, …) continues.
 - If a list can't be sent, the same content goes out as plain text.
 - Customers can always type instead ("2 Döner, 1 Ayran"). Typing the exact
   title of a category or product (e.g. "Getränke", "Ayran") counts as a tap.
+
+## Allergens
+
+Each product in the menu file can have an `allergens` list:
+
+```json
+{"id": 6, "name": "Ayran", "price": 2.5, "category": "icecek", "allergens": ["milk"]}
+```
+
+| Value | Meaning |
+|---|---|
+| missing or `null` | nobody entered it: customers read that the information is missing |
+| `[]` | checked, none of the 14 allergens |
+| `["wheat", "milk"]` | contains these |
+
+Codes: `wheat spelt khorasan rye barley oats` (gluten), `almonds hazelnuts walnuts
+cashews pecans brazil_nuts pistachios macadamias` (nuts), `crustaceans eggs fish
+peanuts soy milk celery mustard sesame sulphites lupin molluscs`. "Gluten" or
+"nuts" alone is refused on import, because the kind has to be named. If the
+variants of a product differ, enter the allergens of all of them.
+
+- The keyword works at any point, also while closed, and changes nothing in the
+  order. It is answered without Claude. The list is one extra message (more only
+  if the menu is longer than 4,096 characters).
+- For a question in free text, Claude only says which products it is about.
+- A note such as "Nussallergie" goes to the kitchen as before. The summary then
+  names the products in the cart that contain it and those without
+  information. It also says what was checked, because a note can name more than
+  the bot understands, and says so if it recognises nothing.
+- The bot never says that a product is safe; it always refers to the restaurant.
+
+`menu.json` has no allergens on purpose: its products are examples. The restaurant
+has to enter them and is responsible for them. `import-menu` warns about products
+without them, `items` shows them.
 
 ## Menu PDF link in the first message
 
