@@ -50,6 +50,7 @@ UNSEEN = 2 ** 62
 SUMMARY_MAX = 900
 
 MAX_QTY_PER_LINE = 20
+NOTE_MAX = 300
 DRINK_CATEGORY = "icecek"
 SUPPORTED_LANGS = ("de", "tr", "en")
 DEFAULT_LANG = "de"
@@ -86,6 +87,9 @@ class Session:
     # typed "yes" written before that moment was meant for an older summary.
     shown_token: str = ""
     summary_at: Optional[int] = None
+    # {"id", "quantity"} of a removal that fits several variants in the cart:
+    # the bot asked which one, the next message answers it.
+    pending_remove: Optional[dict] = None
 
     def to_dict(self) -> dict:
         return asdict(self)
@@ -136,12 +140,17 @@ EXTRACTION_TOOL = {
             },
             "remove_items": {
                 "type": "array",
-                "description": "Products the customer wants to REMOVE. quantity null = remove all of that item.",
+                "description": "Products the customer wants to REMOVE. quantity null = remove all of that item. "
+                               "If the customer names the variant, always fill it in.",
                 "items": {
                     "type": "object",
                     "properties": {
                         "id": {"type": "integer"},
                         "quantity": {"type": ["integer", "null"]},
+                        "variant": {
+                            "type": ["string", "null"],
+                            "description": "Exactly one of the item's menu variants, or null if not stated.",
+                        },
                     },
                     "required": ["id"],
                 },
@@ -156,8 +165,14 @@ EXTRACTION_TOOL = {
             },
             "note": {
                 "type": ["string", "null"],
-                "description": "A note for the kitchen (e.g. 'no onions', 'extra spicy') when the "
-                               "pending question is the order summary: the note verbatim; else null.",
+                "description": "Any wish, allergy or remark for the kitchen or the courier (e.g. 'no onions', "
+                               "'nut allergy', 'ring at the 2nd floor'), whatever the pending question is: "
+                               "verbatim, including the product it is about; else null.",
+            },
+            "clear_note": {
+                "type": "boolean",
+                "description": "True only if the customer takes back or corrects an earlier note "
+                               "(e.g. 'with onions after all'). A corrected note goes into 'note'.",
             },
             "answer": {
                 "type": "string",
@@ -211,6 +226,10 @@ def build_menu_prompt(menu: dict) -> str:
 def build_pending_prompt(menu: dict, session: Session) -> str:
     """The per-message part: what the bot just asked. Sent after the cached prefix."""
     pending = PENDING_QUESTION.get(session.stage, PENDING_QUESTION[CART])
+    removing = _menu_index(menu).get((session.pending_remove or {}).get("id"))
+    if removing:
+        pending = (f"Which variant of {removing['name']} should be REMOVED from the cart? "
+                   "Put the answer in variant_choice, not in add_items.")
     if session.stage == VARIANT:
         line = first_line_missing_variant(menu, session)
         if line:
@@ -289,6 +308,11 @@ TEXTS = {
         "tr": "{item} için hangi seçeneği istersiniz? {options}",
         "en": "Which option would you like for {item}? {options}",
     },
+    "ask_remove_variant": {
+        "de": "Welche Variante von {item} soll ich entfernen? {options}",
+        "tr": "{item} için hangi seçeneği çıkarayım? {options}",
+        "en": "Which {item} should I remove? {options}",
+    },
     "below_minimum": {
         "de": "Unser Mindestbestellwert beträgt {minimum}. Ihr Warenkorb: {total}. Bitte fügen Sie weitere Artikel hinzu.",
         "tr": "Minimum sipariş tutarımız {minimum}. Sepetiniz: {total}. Lütfen ürün ekleyin.",
@@ -359,9 +383,9 @@ TEXTS = {
     },
     "menu_header": {"de": "Unsere Speisekarte:", "tr": "Menümüz:", "en": "Our menu:"},
     "cancel_hint": {
-        "de": "\n(Um Ihren Warenkorb zu leeren, schreiben Sie 'iptal'.)",
+        "de": "\n(Um Ihren Warenkorb zu leeren, schreiben Sie 'stornieren'.)",
         "tr": "\n(Sepetinizi boşaltmak için 'iptal' yazın.)",
-        "en": "\n(To empty your cart, type 'iptal'.)",
+        "en": "\n(To empty your cart, type 'cancel'.)",
     },
 }
 
@@ -560,10 +584,75 @@ def reconcile_menu(menu: dict, session: Session, now: Optional[datetime] = None)
 # Cart mutations (all validated against the menu)
 # ---------------------------------------------------------------------------
 
+def cart_variants(session: Session, item_id: int) -> list:
+    """The chosen variants of one product in the cart, in cart order."""
+    return [line.variant for line in session.cart if line.id == item_id and line.variant]
+
+
+def _remove_units(session: Session, lines: list, qty: Optional[int]) -> bool:
+    """Take `qty` units (None = all) out of these cart lines. Returns True if the cart changed."""
+    left = sum(line.qty for line in lines) if qty is None else qty
+    changed = False
+    for line in lines:
+        taken = min(line.qty, left)
+        if taken <= 0:
+            break
+        line.qty -= taken
+        left -= taken
+        changed = True
+    session.cart = [line for line in session.cart if line.qty > 0]
+    return changed
+
+
+def _remove_item(menu: dict, session: Session, raw: dict) -> bool:
+    """
+    One entry of remove_items. A stated variant only ever touches that
+    variant's line. If the variant is missing and the cart holds several, the
+    code does not guess: session.pending_remove is set and the bot asks.
+    """
+    try:
+        item_id = int(raw["id"])
+        qty = None if raw.get("quantity") is None else int(raw["quantity"])
+    except (KeyError, TypeError, ValueError):
+        return False
+    lines = [line for line in session.cart if line.id == item_id]
+    if not lines or (qty is not None and qty <= 0):
+        return False
+    variant = _match_variant(_menu_index(menu)[item_id], raw.get("variant"))
+    if variant:
+        return _remove_units(session, [line for line in lines if line.variant == variant], qty)
+    if qty is not None and len(lines) > 1 and qty < sum(line.qty for line in lines):
+        undecided = [line for line in lines if not line.variant]
+        if undecided and qty <= undecided[0].qty:
+            return _remove_units(session, undecided, qty)
+        session.pending_remove = {"id": item_id, "quantity": qty}
+        return False
+    return _remove_units(session, lines, qty)
+
+
+def add_note(session: Session, note: str) -> None:
+    """
+    Append to the order's note. A later note never replaces an earlier one
+    (it may be an allergy); only an explicit clear_note does that.
+    """
+    note = " ".join((note or "").split())
+    if not note or note.casefold() in session.note.casefold().split("; "):
+        return
+    joined = f"{session.note}; {note}" if session.note else note
+    session.note = joined if len(joined) <= NOTE_MAX else joined[: NOTE_MAX - 1] + "…"
+
+
 def apply_cart_changes(menu: dict, session: Session, extraction: dict) -> bool:
-    """Apply add/remove from the extraction. Returns True if the cart changed."""
+    """
+    Apply remove/add from the extraction. Returns True if the cart changed.
+    Removals come first: "chicken instead of beef" must not find the new
+    chicken line when it looks for what to remove.
+    """
     index = _menu_index(menu)
     changed = False
+
+    for raw in extraction.get("remove_items") or []:
+        changed = _remove_item(menu, session, raw) or changed
 
     for raw in extraction.get("add_items") or []:
         try:
@@ -580,22 +669,6 @@ def apply_cart_changes(menu: dict, session: Session, extraction: dict) -> bool:
         else:
             session.cart.append(CartLine(id=item_id, qty=min(qty, MAX_QTY_PER_LINE), variant=variant))
         changed = True
-
-    for raw in extraction.get("remove_items") or []:
-        try:
-            item_id = int(raw["id"])
-        except (KeyError, TypeError, ValueError):
-            continue
-        qty = raw.get("quantity")
-        for line in list(session.cart):
-            if line.id != item_id:
-                continue
-            if qty is None or int(qty) >= line.qty:
-                session.cart.remove(line)
-            else:
-                line.qty -= int(qty)
-            changed = True
-            break
 
     return changed
 
@@ -631,7 +704,8 @@ def _prompt_for(menu: dict, session: Session, now: Optional[datetime] = None) ->
         minimum = menu.get("minimum_order", 0)
         if session.checkout_requested and total < minimum:
             return text("below_minimum", lang, minimum=money(menu, minimum, lang), total=money(menu, total, lang))
-        reply = text("cart_ack", lang, cart=format_cart(menu, session, now))
+        note = text("note_label", lang) + session.note if session.note else ""
+        reply = text("cart_ack", lang, cart=format_cart(menu, session, now) + note)
         if not session.cancel_hint_shown:
             session.cancel_hint_shown = True
             reply += text("cancel_hint", lang)
@@ -671,6 +745,16 @@ def _prompt_for(menu: dict, session: Session, now: Optional[datetime] = None) ->
     raise ValueError(f"No prompt for stage {stage}")
 
 
+def menu_only(extraction: dict) -> bool:
+    """
+    Did the customer ask for the menu and nothing else? With products, a note
+    or an address in the same message those are handled first (the cart reply
+    carries the menu's categories anyway), so nothing is silently dropped.
+    """
+    return bool(extraction.get("wants_menu")) and not any(
+        extraction.get(k) for k in ("add_items", "remove_items", "note", "clear_note", "address"))
+
+
 def advance(menu: dict, session: Session, extraction: dict, now: Optional[datetime] = None) -> str:
     """
     Feed one interpreted customer message into the machine.
@@ -690,14 +774,36 @@ def advance(menu: dict, session: Session, extraction: dict, now: Optional[dateti
     if changed_reply is not None:
         return changed_reply
 
-    if extraction.get("wants_menu"):
+    if menu_only(extraction):
         return format_menu(menu, session.lang)
 
     stage = session.stage
     answer = extraction.get("answer", "none")
+
+    # The answer to "which variant should I remove?". Any other message drops
+    # the question; the reply then shows the unchanged cart or summary.
+    removal, session.pending_remove = session.pending_remove, None
+    if removal and extraction.get("variant_choice"):
+        extraction = {**extraction, "variant_choice": None, "add_items": [], "remove_items": [
+            {**removal, "variant": extraction["variant_choice"]}]}
+
     cart_changed = apply_cart_changes(menu, session, extraction)
 
-    nothing_useful = not (cart_changed or extraction.get("address") or extraction.get("note")
+    note_changed = bool(extraction.get("note") or (extraction.get("clear_note") and session.note))
+    if extraction.get("clear_note"):
+        session.note = ""
+    if extraction.get("note"):
+        add_note(session, extraction["note"])
+
+    if session.pending_remove:
+        # Back to CART while the question is open, so a "yes" can never
+        # confirm the summary that still holds the product.
+        session.stage = CART
+        item = _menu_index(menu)[session.pending_remove["id"]]
+        return text("ask_remove_variant", session.lang, item=item["name"],
+                    options=" / ".join(cart_variants(session, session.pending_remove["id"])))
+
+    nothing_useful = not (cart_changed or removal or extraction.get("address") or note_changed
                           or extraction.get("variant_choice") or answer != "none"
                           or extraction.get("wants_checkout"))
     if extraction.get("off_topic") and nothing_useful:
@@ -721,12 +827,8 @@ def advance(menu: dict, session: Session, extraction: dict, now: Optional[dateti
     if extraction.get("address"):
         session.address = extraction["address"].strip()
 
-    if stage == CONFIRM and extraction.get("note"):
-        # A note typed at the summary; the summary is shown again with it.
-        session.note = extraction["note"].strip()[:300]
-
     if stage == CONFIRM and not cart_changed and not extraction.get("address") \
-            and not extraction.get("note"):
+            and not note_changed:
         if session.summary_at == UNSEEN and answer in ("yes", "no"):
             # A session of the old flow: "ja"/"nein" answered its drink or
             # note question, not a summary. Show the summary first.
@@ -748,9 +850,7 @@ def advance(menu: dict, session: Session, extraction: dict, now: Optional[dateti
             return text("confirm_yes_no", session.lang)
 
     # After a "no" at CONFIRM, the customer may name a new address/note directly.
-    if stage == CART and extraction.get("note") and session.address:
-        session.note = extraction["note"].strip()[:300]
-    if stage == CART and not cart_changed and (extraction.get("address") or extraction.get("note")) \
+    if stage == CART and not cart_changed and (extraction.get("address") or note_changed) \
             and session.address:
         session.checkout_requested = True
 

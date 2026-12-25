@@ -24,7 +24,7 @@ DEFAULT_DB_PATH = os.path.join(os.path.dirname(os.path.abspath(__file__)), "data
 
 _db_path = os.environ.get("DB_PATH") or DEFAULT_DB_PATH
 
-SCHEMA_VERSION = 2
+SCHEMA_VERSION = 3
 
 SCHEMA = """
 CREATE TABLE IF NOT EXISTS restaurants (
@@ -95,11 +95,13 @@ CREATE TABLE IF NOT EXISTS orders (
     currency          TEXT NOT NULL,
     customer_lang     TEXT NOT NULL,
     menu_version      INTEGER,
-    status            TEXT NOT NULL DEFAULT 'new',  -- new | accepted | rejected
+    status            TEXT NOT NULL DEFAULT 'new',  -- new | accepted | rejected | cancelled
     eta_minutes       INTEGER,          -- set by the owner when accepting
     status_updated_at TEXT,             -- ISO-8601, UTC
     owner_wamid       TEXT,             -- Meta id of the owner notification
     owner_notice      TEXT,             -- text | template | text_retry | template_retry | failed
+    followup_at       TEXT,             -- when an undecided order needs attention next; NULL = never
+    followup_step     INTEGER NOT NULL DEFAULT 0,  -- FOLLOWUP_*: what to do then
     UNIQUE (restaurant_id, order_no)
 );
 
@@ -265,6 +267,14 @@ def _migrate_v2(conn) -> None:
     for name in ("owner_wamid", "owner_notice"):
         if name not in columns("orders"):
             conn.execute(f"ALTER TABLE orders ADD COLUMN {name} TEXT")
+    # Orders from before these columns keep followup_at NULL: nobody is
+    # reminded of an old order when the bot is updated.
+    if "followup_at" not in columns("orders"):
+        conn.execute("ALTER TABLE orders ADD COLUMN followup_at TEXT")
+    if "followup_step" not in columns("orders"):
+        conn.execute("ALTER TABLE orders ADD COLUMN followup_step INTEGER NOT NULL DEFAULT 0")
+    conn.execute("CREATE INDEX IF NOT EXISTS idx_orders_followup ON orders(followup_at) "
+                 "WHERE followup_at IS NOT NULL")
     if "phone_number_id" not in columns("restaurant_senders"):
         conn.execute("ALTER TABLE restaurant_senders ADD COLUMN phone_number_id TEXT")
     conn.execute("CREATE UNIQUE INDEX IF NOT EXISTS idx_senders_phone_number_id "
@@ -398,6 +408,15 @@ def restaurant_for_phone_number_id(phone_number_id: str):
         return dict(row) if row else None
 
 
+def restaurant_row_for_sending(restaurant_id: int):
+    """
+    Like restaurant_for_phone_number_id, but starting from the restaurant: for
+    messages the bot sends on its own (follow-ups). None without an active number.
+    """
+    sender = primary_sender(restaurant_id)
+    return restaurant_for_phone_number_id(sender[1]) if sender else None
+
+
 def primary_sender(restaurant_id: int):
     """(sender, phone_number_id) of the restaurant's first active Cloud API number, or None."""
     with connect() as conn:
@@ -495,18 +514,6 @@ def get_flow_state(restaurant_id: int, phone: str):
         return json.loads(row["flow_state"])
 
 
-def claim_conversation(restaurant_id: int, phone: str) -> bool:
-    """
-    Delete the conversation and report whether this call deleted it. Only the
-    request that wins this can save the confirmed order, so two "ja" messages
-    arriving together never create two orders.
-    """
-    with connect() as conn:
-        cur = conn.execute("DELETE FROM conversations WHERE restaurant_id = ? AND phone = ?",
-                           (restaurant_id, phone))
-        return cur.rowcount == 1
-
-
 def save_flow_state(restaurant_id: int, phone: str, state: dict) -> None:
     with connect() as conn:
         conn.execute(
@@ -526,13 +533,23 @@ def save_flow_state(restaurant_id: int, phone: str, state: dict) -> None:
 
 def save_order(restaurant_id: int, phone: str, items: list, delivery_address: str,
                customer_note: str, total: float, currency: str, customer_lang: str,
-               subtotal: float = None, discounts: list = None, menu_version: int = None) -> int:
+               subtotal: float = None, discounts: list = None, menu_version: int = None,
+               close_conversation: bool = False):
     """
     Store a validated order and its items in one transaction. Returns the
     restaurant's order number (#1, #2, ...).
     `items` elements: {"menu_item_id", "name", "quantity", "unit_price"}.
     `total` is what the customer pays; `discounts` are the campaign lines behind
     the difference to `subtotal` (defaults: no discount).
+
+    With `close_conversation` the customer's conversation is deleted in the
+    same transaction: either the order exists and the cart is gone, or (error,
+    crash) the cart is still there and the message can be tried again. If the
+    conversation is already gone, another request confirmed it: nothing is
+    saved and None is returned, so a double "ja" never creates two orders.
+
+    The order starts with a follow-up due shortly (see claim_followup), so a
+    crash before the owner is told is noticed.
     """
     discounts = discounts or []
     discount_total = round(sum(d["amount"] for d in discounts), 2)
@@ -541,6 +558,10 @@ def save_order(restaurant_id: int, phone: str, items: list, delivery_address: st
     with connect() as conn:
         # The first statement is a write, so the transaction takes the write
         # lock right here: two concurrent orders can never get the same number.
+        if close_conversation and conn.execute(
+                "DELETE FROM conversations WHERE restaurant_id = ? AND phone = ?",
+                (restaurant_id, phone)).rowcount != 1:
+            return None
         row = conn.execute(
             "UPDATE restaurants SET next_order_no = next_order_no + 1 WHERE id = ? "
             "RETURNING next_order_no - 1",
@@ -553,12 +574,13 @@ def save_order(restaurant_id: int, phone: str, items: list, delivery_address: st
             """
             INSERT INTO orders (restaurant_id, order_no, created_at, phone, delivery_address,
                                 customer_note, total, subtotal, discount_total, discounts,
-                                currency, customer_lang, menu_version)
-            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                                currency, customer_lang, menu_version, followup_at, followup_step)
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
             """,
             (restaurant_id, order_no, _stamp(), phone, delivery_address or "",
              customer_note or "", round(total, 2), round(subtotal, 2), discount_total,
-             json.dumps(discounts, ensure_ascii=False), currency, customer_lang, menu_version),
+             json.dumps(discounts, ensure_ascii=False), currency, customer_lang, menu_version,
+             (_now() + FOLLOWUP_LEASE).isoformat(timespec="seconds"), FOLLOWUP_TELL_OWNER),
         )
         order_id = cur.lastrowid
         conn.executemany(
@@ -593,6 +615,7 @@ def get_order(restaurant_id: int, order_no: int) -> dict:
 ORDER_NEW = "new"
 ORDER_ACCEPTED = "accepted"
 ORDER_REJECTED = "rejected"
+ORDER_CANCELLED = "cancelled"  # by the customer, before the owner decided
 ORDER_ARCHIVED = "archived"   # imported from the single-restaurant version, never pending
 
 
@@ -614,16 +637,16 @@ def order_for_owner_wamid(restaurant_id: int, wamid: str):
 
 def set_order_status(restaurant_id: int, order_no: int, status: str, eta_minutes: int = None) -> bool:
     """
-    Move a still-new order to accepted/rejected. Returns False if the order does
+    Move a still-new order to accepted/rejected/cancelled. Returns False if the order does
     not exist at this restaurant or was already decided, so a double reply from
     the owner can never notify the customer twice.
     """
-    if status not in (ORDER_ACCEPTED, ORDER_REJECTED):
+    if status not in (ORDER_ACCEPTED, ORDER_REJECTED, ORDER_CANCELLED):
         raise ValueError(f"Unknown order status: {status}")
     with connect() as conn:
         cur = conn.execute(
             """
-            UPDATE orders SET status = ?, eta_minutes = ?, status_updated_at = ?
+            UPDATE orders SET status = ?, eta_minutes = ?, status_updated_at = ?, followup_at = NULL
             WHERE restaurant_id = ? AND order_no = ? AND status = ?
             """,
             (status, eta_minutes, _stamp(), restaurant_id, order_no, ORDER_NEW),
@@ -638,6 +661,53 @@ def pending_order_nos(restaurant_id: int) -> list:
             "SELECT order_no FROM orders WHERE restaurant_id = ? AND status = ? ORDER BY order_no",
             (restaurant_id, ORDER_NEW),
         )]
+
+
+def latest_order(restaurant_id: int, phone: str, max_age: timedelta):
+    """This customer's newest order at this restaurant within `max_age`, or None."""
+    with connect() as conn:
+        row = conn.execute(
+            "SELECT order_no FROM orders WHERE restaurant_id = ? AND phone = ? AND created_at >= ? "
+            "ORDER BY order_no DESC LIMIT 1",
+            (restaurant_id, phone, (_now() - max_age).isoformat(timespec="seconds"))).fetchone()
+    return get_order(restaurant_id, row["order_no"]) if row else None
+
+
+# What an order nobody has decided yet needs when followup_at is reached.
+FOLLOWUP_TELL_OWNER = 0      # normally done at once; due only if the process died before
+FOLLOWUP_REMIND_OWNER = 1
+FOLLOWUP_TELL_CUSTOMER = 2
+FOLLOWUP_LEASE = timedelta(minutes=2)  # longer than sending takes
+
+
+def claim_followup():
+    """
+    The most overdue undecided order as (restaurant_id, order_no, step), or
+    None. Worker queue across all restaurants, like claim_inbound. Claiming
+    moves followup_at forward by FOLLOWUP_LEASE: no second worker takes the
+    order meanwhile, and if this one dies the step comes up again.
+    """
+    with connect() as conn:
+        conn.execute("BEGIN IMMEDIATE")
+        row = conn.execute(
+            "SELECT id, restaurant_id, order_no, followup_step FROM orders "
+            "WHERE followup_at <= ? AND status = ? ORDER BY followup_at, id LIMIT 1",
+            (_stamp(), ORDER_NEW)).fetchone()
+        if row is None:
+            return None
+        conn.execute("UPDATE orders SET followup_at = ? WHERE id = ?",
+                     ((_now() + FOLLOWUP_LEASE).isoformat(timespec="seconds"), row["id"]))
+        return row["restaurant_id"], row["order_no"], row["followup_step"]
+
+
+def schedule_followup(restaurant_id: int, order_no: int, step: int = None,
+                      delay: timedelta = None) -> None:
+    """Set the next step of an undecided order; without `step` there is none."""
+    due = None if step is None else (_now() + delay).isoformat(timespec="seconds")
+    with connect() as conn:
+        conn.execute("UPDATE orders SET followup_at = ?, followup_step = coalesce(?, followup_step) "
+                     "WHERE restaurant_id = ? AND order_no = ? AND status = ?",
+                     (due, step, restaurant_id, order_no, ORDER_NEW))
 
 
 def import_legacy_orders(restaurant_id: int) -> int:

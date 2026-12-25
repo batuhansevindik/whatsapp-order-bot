@@ -105,6 +105,12 @@ def for_phone_number_id(phone_number_id: str) -> Optional[Restaurant]:
     return from_row(row, row["sender"], row["phone_number_id"])
 
 
+def for_id(restaurant_id: int) -> Optional[Restaurant]:
+    """A restaurant with the number it sends from, for messages without an incoming one."""
+    row = db.restaurant_row_for_sending(restaurant_id)
+    return from_row(row, row["sender"], row["phone_number_id"]) if row else None
+
+
 def ignored_settings(row: dict, menu: dict) -> list:
     """Setting keys in a menu file that differ from the restaurant's own settings (they are ignored)."""
     current = build_menu(row, 0, {})

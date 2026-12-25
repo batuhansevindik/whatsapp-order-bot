@@ -149,10 +149,11 @@ def pdf_line(url: str, lang: str) -> str:
     return _t("pdf_link", lang, url=url) if url else ""
 
 
-def variant_choice(menu: dict, item_id: int, body: str, lang: str) -> dict:
+def variant_choice(menu: dict, item_id: int, body: str, lang: str, only: list = None) -> dict:
     """
     The variant question with its options as taps: reply buttons for up to 3
-    variants, a list for more. Returns {"body", "buttons"} or {"list"}.
+    variants, a list for more. `only` limits the options (e.g. to the variants
+    in the cart). Returns {"body", "buttons"} or {"list"}.
     """
     item = next(i for i in menu["items"] if int(i["id"]) == int(item_id))
     variants = item.get("variants") or []
@@ -164,7 +165,8 @@ def variant_choice(menu: dict, item_id: int, body: str, lang: str) -> dict:
         # Cut titles collide ("... groß" / "... klein"): WhatsApp rejects
         # duplicate titles, so number them; the body lists the full names.
         titles = [_cut(f"{n + 1}. {v}", limit) for n, v in enumerate(variants)]
-    options = [{"id": f"{VARIANT_PREFIX}{item['id']}:{n}", "title": t} for n, t in enumerate(titles)]
+    options = [{"id": f"{VARIANT_PREFIX}{item['id']}:{n}", "title": t} for n, t in enumerate(titles)
+               if only is None or variants[n] in only]
     if len(options) <= MAX_BUTTONS:
         return {"body": body, "buttons": options}
     rows = [{"id": o["id"], "item": o["title"]} for o in options]
