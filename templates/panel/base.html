@@ -1,0 +1,18 @@
+<!DOCTYPE html>
+<html lang="{{ lang }}">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<meta name="robots" content="noindex">
+<title>{{ t('title') }}</title>
+<link rel="stylesheet" href="{{ url_for('static', filename='panel.css') }}">
+</head>
+<body>
+{% block header %}<header class="calm"><div><p>{{ restaurant.name if restaurant else '' }}</p><h1>{% block heading %}{{ t('title') }}{% endblock %}</h1></div></header>{% endblock %}
+<main>
+{% if error %}<p class="note bad" role="alert">{{ t(error) }}</p>{% endif %}
+{% if done %}<p class="note" role="status">{{ done }}</p>{% endif %}
+{% block main %}{% endblock %}
+</main>
+</body>
+</html>

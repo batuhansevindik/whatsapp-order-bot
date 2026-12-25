@@ -60,6 +60,11 @@ _COMMAND_RE = re.compile(
 )
 
 
+def is_panel(message: str) -> bool:
+    """Did the owner ask for the panel link?"""
+    return re.findall(r"\w+", (message or "").lower()) == ["panel"]
+
+
 def parse(message: str) -> Optional[dict]:
     """
     Return {"action", "order_id", "eta"} for an owner command, or None if the
@@ -85,11 +90,14 @@ def parse(message: str) -> Optional[dict]:
 OWNER_TEXTS = {
     "help": {
         "tr": "Komutlar:\nkabul <no> <dakika>  → siparişi onayla (örn. kabul 12 30)\n"
-              "red <no>  → siparişi reddet",
+              "red <no>  → siparişi reddet\n"
+              "panel  → açılış saatleri, kapalı günler, minimum tutar",
         "de": "Befehle:\nannehmen <Nr> <Minuten>  → Bestellung annehmen (z.B. annehmen 12 30)\n"
-              "ablehnen <Nr>  → Bestellung ablehnen",
+              "ablehnen <Nr>  → Bestellung ablehnen\n"
+              "panel  → Öffnungszeiten, geschlossene Tage, Mindestbestellwert",
         "en": "Commands:\naccept <no> <minutes>  → accept an order (e.g. accept 12 30)\n"
-              "reject <no>  → reject an order",
+              "reject <no>  → reject an order\n"
+              "panel  → opening hours, closed days, minimum order",
     },
     "accepted": {
         "tr": "✅ #{id} onaylandı{eta}. Müşteriye bildirildi.",

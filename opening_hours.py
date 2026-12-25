@@ -68,13 +68,27 @@ class Schedule:
             return datetime.now(timezone.utc)
         return (now if now.tzinfo else now.replace(tzinfo=self.tz)).astimezone(timezone.utc)
 
+    def hours(self, weekday: int):
+        """(open, close) of this weekday, or None if it is closed."""
+        times = self.weekly.get(weekday) or self.default or ("00:00", "00:00")
+        return None if times[0] is None else times
+
     def shift(self, day: date):
         """(start, end) in UTC of the shift that starts on this local day, or None."""
         if any(first <= day <= last for first, last in self.closed_days):
             return None
-        open_time, close_time = self.weekly.get(day.weekday()) or self.default or ("00:00", "00:00")
-        if open_time is None:
+        return self._regular_shift(day)
+
+    def regular_end(self, day: date) -> datetime:
+        """When this day's shift would end (UTC) if no closed day removed it; its start of day without one."""
+        shift = self._regular_shift(day)
+        return shift[1] if shift else _at(day, "00:00", self.tz)
+
+    def _regular_shift(self, day: date):
+        times = self.hours(day.weekday())
+        if times is None:
             return None
+        open_time, close_time = times
         # Closing at or before opening means the next day (see check_times).
         end_day = day if close_time > open_time else day + timedelta(days=1)
         return _at(day, open_time, self.tz), _at(end_day, close_time, self.tz)
@@ -100,6 +114,19 @@ class Schedule:
         if shift and shift[1] > now:
             return shift[1]
         return _at(today + timedelta(days=1), "00:00", self.tz)
+
+    def open_until(self, now: datetime = None) -> Optional[datetime]:
+        """
+        The end (UTC) of the time that is open now, across shifts that follow
+        each other without a gap; ignores pauses. None if closed now, or if no
+        end is in sight (SEARCH_DAYS).
+        """
+        now = self._utc(now)
+        shift, end = self.current_shift(now), None
+        while shift and shift[1] < now + timedelta(days=SEARCH_DAYS):
+            end = shift[1]
+            shift = self.current_shift(end)
+        return None if shift else end
 
     def is_paused(self, now: datetime = None) -> bool:
         now = self._utc(now)
@@ -154,6 +181,15 @@ _WHEN = {
     "later": {"de": "am {w}, {d:02d}.{m:02d}., um {t} Uhr", "tr": "{d:02d}.{m:02d}. {w} {t}",
               "en": "on {w}, {d} {month}, at {t}"},
 }
+
+
+def weekday_name(weekday: int, lang: str) -> str:
+    return _WEEKDAYS[lang][weekday]
+
+
+def clock(at: datetime) -> str:
+    """HH:MM, rounded up to the minute: a pause ending at 17:12:30 reads 17:13, never too early."""
+    return (at + timedelta(seconds=59, microseconds=999999)).strftime("%H:%M")
 
 
 def when_text(at: datetime, now: datetime, lang: str) -> str:

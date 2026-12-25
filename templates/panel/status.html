@@ -1,0 +1,52 @@
+{% extends "panel/base.html" %}
+{% macro key() %}<input type="hidden" name="key" value="{{ form_key }}">{% endmacro %}
+{% block header %}
+<header class="{{ 'open' if state == 'open' else 'shut' }}"><div><p>{{ restaurant.name }}</p><h1>{{ t(state) }}</h1><p>{{ detail }}</p></div></header>
+{% endblock %}
+{% block main %}
+<h2>{{ t('stop_orders') }}</h2>
+<div class="grid quick">
+<form method="post" action="{{ url_for('panel.pause') }}">{{ key() }}<button class="wide"{% if not can_pause %} disabled{% endif %}>{{ t('one_hour') }}</button></form>
+{% for d in days %}
+<form method="post" action="{{ url_for('panel.close') }}">{{ key() }}<input type="hidden" name="first" value="{{ d.day }}"><button class="wide"{% if not d.active %} disabled{% endif %}>{{ d.label }}<small>{{ d.text }}</small></button></form>
+{% endfor %}
+</div>
+<details{% if error == 'error_dates' %} open{% endif %}>
+<summary>{{ t('pick_dates') }}</summary>
+<form method="post" action="{{ url_for('panel.close') }}">{{ key() }}
+<div class="grid">
+<label>{{ t('first_day') }}<input type="date" name="first" value="{{ tomorrow }}" min="{{ min_day }}" max="{{ max_day }}" required></label>
+<label>{{ t('last_day') }}<input type="date" name="last" value="{{ tomorrow }}" min="{{ min_day }}" max="{{ max_day }}" required></label>
+</div>
+<button class="go wide">{{ t('close_days') }}</button>
+</form>
+</details>
+<p class="dim">{{ t('stop_hint') }}</p>
+
+{% if closures %}
+<h2>{{ t('planned') }}</h2>
+{% for c in closures %}
+<form class="row" method="post" action="{{ url_for('panel.reopen') }}">{{ key() }}<input type="hidden" name="closure" value="{{ c.id }}"><span>{{ c.text }}</span><button class="x" aria-label="{{ t('remove') }}: {{ c.text }}">{{ t('remove') }}</button></form>
+{% endfor %}
+{% endif %}
+
+{% if customer_reads %}
+<h2>{{ t('customer_reads') }}</h2>
+<p class="msg">{{ customer_reads }}</p>
+{% endif %}
+
+<h2>{{ t('weekly') }}</h2>
+{% for d in weekly %}
+<a class="row" href="{{ url_for('panel.hours', weekday=d.weekday) }}"><span>{{ d.name }}</span><b>{{ d.hours }}</b></a>
+{% endfor %}
+
+<h2><label for="amount">{{ t('min_order') }}</label></h2>
+<form class="inline" method="post" action="{{ url_for('panel.min_order') }}">{{ key() }}
+<input id="amount" name="amount" inputmode="decimal" autocomplete="off" value="{{ min_order }}" aria-describedby="amount-hint"><button class="go">{{ t('save') }}</button>
+</form>
+<p class="dim" id="amount-hint">{{ t('min_order_hint') }}</p>
+
+<form class="grid leave" method="post" action="{{ url_for('panel.logout') }}">{{ key() }}
+<button>{{ t('log_out') }}</button><button name="all" value="1">{{ t('log_out_all') }}</button>
+</form>
+{% endblock %}
