@@ -26,7 +26,8 @@
 {% if closures %}
 <h2>{{ t('planned') }}</h2>
 {% for c in closures %}
-<form class="row" method="post" action="{{ url_for('panel.reopen') }}">{{ key() }}<input type="hidden" name="closure" value="{{ c.id }}"><span>{{ c.text }}</span><button class="x" aria-label="{{ t('remove') }}: {{ c.text }}">{{ t('remove') }}</button></form>
+{% if c.id is none %}<div class="row"><s>{{ c.text }}</s><button class="x" disabled>{{ t('removed') }}</button></div>
+{% else %}<form class="row" method="post" action="{{ url_for('panel.reopen') }}">{{ key() }}<input type="hidden" name="closure" value="{{ c.id }}"><span>{{ c.text }}</span><button class="x" aria-label="{{ t('remove') }}: {{ c.text }}">{{ t('remove') }}</button></form>{% endif %}
 {% endfor %}
 {% endif %}
 

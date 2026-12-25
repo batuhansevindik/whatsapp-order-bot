@@ -340,9 +340,9 @@ def test_sold_out_products_are_per_restaurant(b):
 def test_panel_logins_and_sessions_are_per_restaurant(b):
     hour = timedelta(hours=1)
     for restaurant_id, name in ((RID, "a"), (b, "b")):
-        db.create_panel_login(restaurant_id, name + "-used", hour)
+        db.create_panel_login(restaurant_id, name + "-used", hour, db.get_restaurant(restaurant_id)["owner_phone"])
         assert db.redeem_panel_login(name + "-used", name, hour) == restaurant_id
-        db.create_panel_login(restaurant_id, name + "-link", hour)
+        db.create_panel_login(restaurant_id, name + "-link", hour, db.get_restaurant(restaurant_id)["owner_phone"])
     assert (db.panel_session("a"), db.panel_session("b")) == (RID, b)
     db.end_panel_sessions(RID, "b")  # another restaurant's session
     assert db.panel_session("b") == b

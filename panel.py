@@ -5,7 +5,8 @@ HTML in the same Flask app as the bot, no JavaScript.
 Login without a password: the owner writes "panel" to the bot from their own
 number and gets a link that works once, for LOGIN_LIFETIME. Opening the link
 only shows a button (WhatsApp opens links itself for the preview); the button
-starts a session on that phone.
+starts a session on that phone. A cookie set with the button (LOGIN_COOKIE)
+ties the two together: the same browser may tap twice, another site cannot tap.
 
 Rules:
 - The restaurant always comes from the session, never from a form or the URL.
@@ -17,6 +18,7 @@ Rules:
 
 import hashlib
 import hmac
+import logging
 import re
 import secrets
 from datetime import date, datetime, timedelta, timezone
@@ -32,7 +34,10 @@ import tenants
 
 LOGIN_LIFETIME = timedelta(minutes=10)
 SESSION_LIFETIME = timedelta(days=30)
+NOTE_LIFETIME = timedelta(minutes=1)
 COOKIE = "panel"
+LOGIN_COOKIE = "panel_login"    # which browser opened the link
+NOTE_COOKIE = "panel_note"      # what the page after a change confirms, once
 MAX_MIN_ORDER = 200.0           # a typo such as 1500 would refuse every order
 PAUSE = timedelta(hours=1)
 CLOSE_AHEAD = timedelta(days=365)
@@ -54,6 +59,7 @@ TEXTS = {
                  "de": "Diese Seite ist veraltet, es wurde nichts geändert. Bitte öffnen Sie das Panel neu.",
                  "en": "This page is out of date, nothing was changed. Please open the panel again."},
     "open_panel": {"tr": "Paneli aç", "de": "Panel öffnen", "en": "Open the panel"},
+    "open_panel_of": {"tr": "{name} panelini aç", "de": "Panel von {name} öffnen", "en": "Open the panel of {name}"},
     "log_in_first": {
         "tr": "Giriş yapmak için WhatsApp'tan restoranın bot numarasına \"panel\" yaz. Sana yeni bir bağlantı gelir.",
         "de": "Zum Anmelden schreiben Sie per WhatsApp „panel“ an die Bot-Nummer des Restaurants. "
@@ -89,6 +95,8 @@ TEXTS = {
     "planned": {"tr": "Kapalı zamanlar", "de": "Geschlossene Zeiten", "en": "Closed times"},
     "until": {"tr": "Şimdi, {when} saatine kadar", "de": "Jetzt, bis {when}", "en": "Now, until {when}"},
     "remove": {"tr": "Kaldır", "de": "Entfernen", "en": "Remove"},
+    "removed": {"tr": "Kaldırıldı", "de": "Entfernt", "en": "Removed"},
+    "undo": {"tr": "Geri al", "de": "Rückgängig", "en": "Undo"},
     "customer_reads": {"tr": "Müşteri şimdi yazarsa", "de": "Wenn ein Kunde jetzt schreibt",
                        "en": "If a customer writes now"},
     "weekly": {"tr": "Haftalık saatler", "de": "Wochenzeiten", "en": "Weekly hours"},
@@ -116,12 +124,14 @@ TEXTS = {
     "log_out": {"tr": "Çıkış yap", "de": "Abmelden", "en": "Log out"},
     "log_out_all": {"tr": "Bütün telefonlardan çık", "de": "Auf allen Telefonen abmelden",
                     "en": "Log out on all phones"},
-    # After a change (?done=...) and errors
-    "done_paused": {"tr": "1 saat sipariş alınmayacak.", "de": "1 Stunde lang keine Bestellungen.",
-                    "en": "No orders for 1 hour."},
+    # After a change (NOTE_COOKIE) and errors
+    "done_paused": {"tr": "{when} saatine kadar sipariş alınmayacak.", "de": "Keine Bestellungen bis {when}.",
+                    "en": "No orders until {when}."},
     "done_closed": {"tr": "Kapatıldı: {days}", "de": "Geschlossen: {days}", "en": "Closed: {days}"},
-    "done_removed": {"tr": "Kapalı zaman kaldırıldı.", "de": "Geschlossene Zeit entfernt.",
-                     "en": "Closed time removed."},
+    "done_removed": {"tr": "Artık kapalı değil: {days}", "de": "Nicht mehr geschlossen: {days}",
+                     "en": "No longer closed: {days}"},
+    "done_resumed": {"tr": "Durdurma kaldırıldı.", "de": "Der Bestellstopp ist aufgehoben.",
+                     "en": "Orders are no longer stopped."},
     "done_hours": {"tr": "Saatler kaydedildi.", "de": "Zeiten gespeichert.", "en": "Hours saved."},
     "done_min_order": {"tr": "Minimum tutar kaydedildi.", "de": "Mindestbestellwert gespeichert.",
                        "en": "Minimum order saved."},
@@ -140,7 +150,7 @@ TEXTS = {
                         "en": "Not saved: enter an amount between 0 and 200, e.g. 12.50."},
 }
 
-DONE = ("paused", "closed", "removed", "hours", "min_order")
+DONE = ("paused", "closed", "removed", "resumed", "hours", "min_order")
 
 
 def text(key: str, lang: str, **fmt) -> str:
@@ -172,22 +182,23 @@ def login_message(restaurant: tenants.Restaurant, base_url: str, lang: str) -> s
     if not usable_base_url(base_url):
         return text("not_set_up", lang)
     key = secrets.token_urlsafe(32)
-    db.create_panel_login(restaurant.id, digest(key), LOGIN_LIFETIME)
+    db.create_panel_login(restaurant.id, digest(key), LOGIN_LIFETIME, restaurant.owner_phone)
     return text("link", lang, url=f"{base_url}/panel/login/{key}")
+
+
+def hide_login_keys(record: logging.LogRecord) -> bool:
+    """A filter for the web server's log: whoever reads it must not be able to log in."""
+    record.msg = _LOGIN_PATH.sub(r"\1...", record.getMessage())
+    record.args = None
+    return True
+
+
+_LOGIN_PATH = re.compile(r"(/panel/login/)[^\s\"?]+")
 
 
 # ---------------------------------------------------------------------------
 # What the status page shows
 # ---------------------------------------------------------------------------
-
-def business_day(schedule: opening_hours.Schedule, now: datetime) -> date:
-    """The day the owner calls "today": at 01:00, with Friday's shift running, still Friday."""
-    for day in (now.date(), now.date() - timedelta(days=1)):
-        shift = schedule.shift(day)
-        if shift and shift[0] <= now < shift[1]:
-            return day
-    return now.date()
-
 
 def day_text(day: date, lang: str) -> str:
     return f"{opening_hours.weekday_name(day.weekday(), lang)}, {day:%d.%m.}"
@@ -197,10 +208,16 @@ def days_text(first: date, last: date, lang: str) -> str:
     return day_text(first, lang) + (f" – {day_text(last, lang)}" if last != first else "")
 
 
+def until_text(ends: datetime, now: datetime, lang: str) -> str:
+    """When a pause ends, with the day if it is not today."""
+    ends = opening_hours.round_up(ends.astimezone(now.tzinfo))
+    return f"{ends:%H:%M}" if ends.date() == now.date() else f"{day_text(ends.date(), lang)} {ends:%H:%M}"
+
+
 def closures(rows: list, schedule: opening_hours.Schedule, now: datetime, lang: str) -> list:
-    """The closures that still matter, as {"id", "text"}."""
+    """The closures that still matter, as {"id", "text"}, oldest first."""
     shown = []
-    for row in rows:
+    for row in sorted(rows, key=lambda r: r["first_day"] or r["starts_at"]):
         if row["first_day"]:
             first, last = date.fromisoformat(row["first_day"]), date.fromisoformat(row["last_day"])
             # Yesterday still counts while the shift it removed would be running.
@@ -212,12 +229,13 @@ def closures(rows: list, schedule: opening_hours.Schedule, now: datetime, lang: 
             ends = datetime.fromisoformat(row["ends_at"])  # compared in UTC: the clocks may change
             if ends <= now.astimezone(timezone.utc):
                 continue
-            label = text("until", lang, when=opening_hours.clock(ends.astimezone(schedule.tz)))
+            label = text("until", lang, when=until_text(ends, now, lang))
         shown.append({"id": row["id"], "text": label})
     return shown
 
 
-def status_view(restaurant: tenants.Restaurant, now: datetime, lang: str, closed_text) -> dict:
+def status_view(restaurant: tenants.Restaurant, now: datetime, lang: str, closed_text, removed: dict = None) -> dict:
+    """`removed`: the closure taken out just now. It keeps its line, so a second tap does not hit the next one."""
     schedule = restaurant.schedule
     shift, paused, opens = schedule.current_shift(now), schedule.is_paused(now), schedule.next_opening(now)
     is_open = restaurant.active and schedule.is_open(now)
@@ -233,7 +251,7 @@ def status_view(restaurant: tenants.Restaurant, now: datetime, lang: str, closed
         detail = text("never_opens", lang) if opens is None else text(
             "resumes" if state == "paused" else "opens", lang, when=opening_hours.when_text(opens, now, lang))
 
-    today = business_day(schedule, now)
+    today = schedule.business_day(now)
     days = []
     for key, day in (("today", today), ("tomorrow", today + timedelta(days=1))):
         own = schedule.shift(day)
@@ -250,9 +268,9 @@ def status_view(restaurant: tenants.Restaurant, now: datetime, lang: str, closed
         "state": state, "detail": detail,
         "can_pause": is_open or paused or (
             opens is not None and opens.astimezone(timezone.utc) - now.astimezone(timezone.utc) < PAUSE),
-        "days": days, "tomorrow": (now.date() + timedelta(days=1)).isoformat(), "min_day": today.isoformat(),
+        "days": days, "tomorrow": days[1]["day"], "min_day": today.isoformat(),
         "max_day": (now.date() + CLOSE_AHEAD).isoformat(),
-        "closures": closures(db.list_closures(restaurant.id), schedule, now, lang),
+        "closures": closures(db.list_closures(restaurant.id) + ([removed] if removed else []), schedule, now, lang),
         "customer_reads": closed_text(restaurant, lang) if restaurant.active and not is_open else "",
         "weekly": weekly, "min_order": f"{restaurant.min_order:.2f}".replace(".", "," if lang != "en" else "."),
     }
@@ -292,6 +310,9 @@ def create_blueprint(closed_text, base_url: str) -> Blueprint:
         return render_template(f"panel/{template}.html", lang=lang, t=lambda key: text(key, lang),
                                form_key=g.get("form_key", ""), **values), status
 
+    def owner_lang(restaurant) -> str:
+        return restaurant.owner_lang if restaurant.owner_lang in LANGS else "de"
+
     def visitor_lang() -> str:
         return request.accept_languages.best_match(LANGS) or "de"
 
@@ -305,9 +326,10 @@ def create_blueprint(closed_text, base_url: str) -> Blueprint:
             if request.method == "POST" and not hmac.compare_digest(
                     request.form.get("key", "").encode(), form_key(key).encode()):
                 # e.g. a page from before the last login
-                return page("message", 403, visitor_lang(), message="old_page", to_panel=True)
+                return page("message", 403, visitor_lang(), message="old_page",
+                            to_panel=text("open_panel", visitor_lang()))
             g.restaurant, g.session_key, g.form_key = restaurant, key, form_key(key)
-            g.lang = restaurant.owner_lang if restaurant.owner_lang in LANGS else "de"
+            g.lang = owner_lang(restaurant)
             return view(*args, **kwargs)
         return wrapper
 
@@ -315,24 +337,43 @@ def create_blueprint(closed_text, base_url: str) -> Blueprint:
         key = request.cookies.get(COOKIE, "")
         return key, tenants.for_id(db.panel_session(digest(key))) if key else None
 
-    def done(what: str = None, **values):
-        """Redirect after a change, so that reloading does not repeat it."""
-        return redirect(url_for("panel.status", done=what, **values), 303)
+    def set_cookie(response, name: str, value: str, lifetime: timedelta, path: str = "/panel"):
+        response.set_cookie(name, value, max_age=lifetime, path=path, secure=secure_cookie, httponly=True,
+                            samesite="Lax")
 
-    def done_text(now) -> str:
-        """The confirmation the redirect asks for, unless it is no longer true."""
-        what = request.args.get("done", "")
-        if what not in DONE or what == "paused" and not g.restaurant.schedule.is_paused(now):
-            return ""
-        if what != "closed":
-            return text("done_" + what, g.lang)
-        first, last = parse_day(request.args.get("first")), parse_day(request.args.get("last"))
-        return text("done_closed", g.lang, days=days_text(first, last, g.lang)) if first and last else ""
+    def done(what: str = "", start: str = "", end: str = ""):
+        """
+        Redirect after a change, so that reloading does not repeat it. What
+        the next page confirms goes into a cookie, not into the address: a
+        reopened tab or a link must not claim something that is not so.
+        """
+        response = make_response(redirect(url_for("panel.status"), 303))
+        if what:
+            set_cookie(response, NOTE_COOKIE, "|".join((what, start, end)), NOTE_LIFETIME)
+        return response
 
     def status_page(error: str = "", code: int = 200):
         now = datetime.now(g.restaurant.tz)
-        return page("status", code, restaurant=g.restaurant, error=error, done="" if error else done_text(now),
-                    **status_view(g.restaurant, now, g.lang, closed_text))
+        what, start, end = (request.cookies.get(NOTE_COOKIE, "").split("|") + ["", ""])[:3]
+        first, last = parse_day(start), parse_day(end)
+        note, removed, undo = "", None, None
+        if error or what not in DONE:
+            pass
+        elif what == "paused":
+            ends = max((e for s, e in g.restaurant.schedule.pauses if s <= now < e), default=None)
+            note = text("done_paused", g.lang, when=until_text(ends, now, g.lang)) if ends else ""
+        elif what not in ("closed", "removed"):
+            note = text("done_" + what, g.lang)
+        elif first and last:
+            note = text("done_" + what, g.lang, days=days_text(first, last, g.lang))
+            if what == "removed":
+                removed = {"id": None, "first_day": start, "last_day": end}
+                undo = {"first": max(first, g.restaurant.schedule.business_day(now)).isoformat(), "last": end}
+        response = make_response(page("status", code, restaurant=g.restaurant, error=error, done=note, undo=undo,
+                                      **status_view(g.restaurant, now, g.lang, closed_text, removed)))
+        if what:
+            response.delete_cookie(NOTE_COOKIE, path="/panel")
+        return response
 
     @bp.after_request
     def protect(response):
@@ -349,22 +390,34 @@ def create_blueprint(closed_text, base_url: str) -> Blueprint:
         restaurant_id = db.panel_login(digest(key))
         if restaurant_id is None:
             return used_link()
-        return page("login", lang=visitor_lang(), restaurant=tenants.for_id(restaurant_id))
+        response = make_response(page("login", lang=visitor_lang(), restaurant=tenants.for_id(restaurant_id)))
+        set_cookie(response, LOGIN_COOKIE, request.cookies.get(LOGIN_COOKIE) or secrets.token_urlsafe(32),
+                   LOGIN_LIFETIME, "/panel/login")
+        return response
 
     def used_link():
-        """Tapped again in the chat, or twice: this phone may be logged in already."""
-        if session_restaurant()[1]:
-            return done()
-        return page("message", 410, visitor_lang(), message="log_in_first", heading="link_expired")
+        """If this phone is logged in, offer that panel by name: the link may be for another restaurant."""
+        _, restaurant = session_restaurant()
+        lang = owner_lang(restaurant) if restaurant else visitor_lang()
+        return page("message", 410, lang, message="log_in_first", heading="link_expired",
+                    to_panel=text("open_panel_of", lang, name=restaurant.name) if restaurant else "")
 
     @bp.post("/login/<key>")
     def start_session(key):
-        session_key = secrets.token_urlsafe(32)
-        if db.redeem_panel_login(digest(key), digest(session_key), SESSION_LIFETIME) is None:
+        browser = request.cookies.get(LOGIN_COOKIE)
+        if not browser:  # sent by another site, or the page is too old
+            return used_link() if db.panel_login(digest(key)) is None else redirect(request.path, 303)
+        # Two taps on a slow connection: the phone only keeps the second answer, so both start the same session.
+        session_key = digest(f"session:{key}:{browser}")
+        if db.redeem_panel_login(digest(key), digest(session_key), SESSION_LIFETIME) is None \
+                and db.panel_session(digest(session_key)) is None:
             return used_link()
+        old_key = request.cookies.get(COOKIE, "")
+        old_restaurant = db.panel_session(digest(old_key))
+        if old_restaurant and old_key != session_key:  # this phone cannot use it any more
+            db.end_panel_sessions(old_restaurant, digest(old_key))
         response = make_response(redirect(url_for("panel.status"), 303))
-        response.set_cookie(COOKIE, session_key, max_age=SESSION_LIFETIME, path="/panel",
-                            secure=secure_cookie, httponly=True, samesite="Lax")
+        set_cookie(response, COOKIE, session_key, SESSION_LIFETIME)
         return response
 
     @bp.post("/logout")
@@ -395,30 +448,29 @@ def create_blueprint(closed_text, base_url: str) -> Blueprint:
         first = parse_day(request.form.get("first"))
         last = parse_day(request.form.get("last") or request.form.get("first"))
         now = datetime.now(g.restaurant.tz)
-        if not first or not last:
+        if not first or not last or not \
+                g.restaurant.schedule.business_day(now) <= first <= last <= now.date() + CLOSE_AHEAD:
             return status_page("error_dates", 400)
-        # Tapped twice: once Friday's shift is closed at 01:00, "today" is Saturday and Friday the past.
-        saved = any((row["first_day"], row["last_day"]) == (first.isoformat(), last.isoformat())
-                    for row in db.list_closures(g.restaurant.id))
-        if not saved:
-            if not business_day(g.restaurant.schedule, now) <= first <= last <= now.date() + CLOSE_AHEAD:
-                return status_page("error_dates", 400)
-            db.add_closed_days(g.restaurant.id, first, last)
-        return done("closed", first=first, last=last)
+        db.add_closed_days(g.restaurant.id, first, last)
+        return done("closed", first.isoformat(), last.isoformat())
 
     @bp.post("/reopen")
     @logged_in
     def reopen():
         closure = request.form.get("closure", "")
-        removed = re.fullmatch(r"\d{1,15}", closure, re.ASCII) and db.remove_closure(g.restaurant.id, int(closure))
-        return done("removed" if removed else None)
+        removed = db.remove_closure(g.restaurant.id, int(closure)) \
+            if re.fullmatch(r"\d{1,15}", closure, re.ASCII) else None
+        if not removed:
+            return done()
+        return done("removed", removed["first_day"], removed["last_day"]) if removed["first_day"] else done("resumed")
 
     @bp.get("/pause")
     @bp.get("/close")
     @bp.get("/reopen")
     @bp.get("/min-order")
+    @bp.get("/logout")
     def reloaded():
-        """The address of a form's error page, opened again: nothing to do there."""
+        """The address of a form's result page, opened again: nothing to do there."""
         return done()
 
     @bp.get("/hours/<int:weekday>")
@@ -438,14 +490,14 @@ def create_blueprint(closed_text, base_url: str) -> Blueprint:
     def save_hours(weekday):
         if weekday > 6:
             abort(404)
-        closed = bool(request.form.get("closed"))
+        closed = bool(request.form.get("closed"))  # the button "always closed", not a state
         times = request.form.get("open", ""), request.form.get("close", "")
         try:
             if not closed and not all(times):
                 raise ValueError("times missing")
             db.set_opening_hours(g.restaurant.id, weekday, *((None, None) if closed else times))
         except ValueError:
-            return hours_page(weekday, closed, *times, "error_hours", 400)
+            return hours_page(weekday, g.restaurant.schedule.hours(weekday) is None, *times, "error_hours", 400)
         return done("hours")
 
     @bp.post("/min-order")

@@ -64,7 +64,9 @@ def link(client, **kwargs):
 
 def login(client, phone=None, **kwargs):
     phone = phone or app.app.test_client()
-    assert phone.post(link(client, **kwargs), base_url=BASE).status_code == 303
+    path = link(client, **kwargs)
+    phone.get(path, base_url=BASE)
+    assert phone.post(path, base_url=BASE).status_code == 303
     return phone
 
 
@@ -175,7 +177,7 @@ def test_id_of_a_removed_closure_is_never_used_again(web):
 
 def test_tab_restored_the_next_day_does_not_repeat_the_old_message(web, clock):
     """A phone reloads /panel/?done=paused when the owner returns to the tab."""
-    assert "1 saat" in Page(web).tap("/pause").note
+    assert "13:00 saatine kadar" in Page(web).tap("/pause").note
     clock.forward(days=1)
     page = Page(web, "/panel/?done=paused")
     assert "Şu an açık" in page.text
@@ -487,6 +489,7 @@ def test_links_of_two_restaurants_with_one_owner_do_not_replace_each_other(clien
     first, second = link(client), link(client, phone_number_id=B_PNID)
     for path, name in ((first, "Lezzet Durağı"), (second, "Zweitladen")):
         phone = app.app.test_client()
+        phone.get(path, base_url=BASE)
         assert phone.post(path, base_url=BASE).status_code == 303
         assert name in Page(phone).text
 
@@ -521,6 +524,7 @@ def test_many_phones_redeem_one_link_at_the_same_moment(client):
 
     def tap():
         phone = app.app.test_client()
+        phone.get(path, base_url=BASE)
         start.wait()
         results.append((phone.post(path, base_url=BASE).status_code, Page(phone).reply.status_code))
 

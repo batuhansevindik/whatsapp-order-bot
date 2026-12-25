@@ -1,5 +1,6 @@
 """The owner's panel: login link, session, status page and its forms."""
 
+import logging
 import re
 from datetime import date, datetime, timedelta, timezone
 from zoneinfo import ZoneInfo
@@ -34,11 +35,17 @@ def link(client, sender=OWNER, **kwargs):
     return re.search(rf"{BASE}(/panel/login/\S+)", send(client, "panel", sender=sender, **kwargs)).group(1)
 
 
+def log_in(phone, path):
+    """Open the link and tap the button."""
+    phone.get(path, base_url=BASE)
+    return phone.post(path, base_url=BASE)
+
+
 @pytest.fixture
 def web(client):
     """A phone that is logged in."""
     phone = browser()
-    assert phone.post(link(client), base_url=BASE).status_code == 303
+    assert log_in(phone, link(client)).status_code == 303
     return phone
 
 
@@ -76,9 +83,10 @@ def test_opening_the_link_does_not_use_it_up_but_the_button_does(client):
     path, phone = link(client), browser()
     for _ in range(3):  # WhatsApp's preview, then the owner
         page = get(phone, path)
-        assert page.status_code == 200 and "<button" in page.text and "Set-Cookie" not in page.headers
+        assert page.status_code == 200 and "<button" in page.text and get(phone).status_code == 401
     login = phone.post(path, base_url=BASE)
     cookie = login.headers["Set-Cookie"]
+    assert cookie.startswith("panel=")
     assert all(part in cookie for part in ("Secure", "HttpOnly", "SameSite=Lax", "Path=/panel"))
     assert "Lezzet Durağı" in get(phone).text
     other = browser()
@@ -122,8 +130,8 @@ def test_link_needs_a_safe_address(client, monkeypatch, url, usable):
 
 def test_logout_here_and_everywhere(client, web):
     second, third = browser(), browser()
-    second.post(link(client), base_url=BASE)
-    third.post(link(client), base_url=BASE)
+    log_in(second, link(client))
+    log_in(third, link(client))
     assert post(web, "/logout").status_code == 200
     assert [get(w).status_code for w in (web, second, third)] == [401, 200, 200]
     post(second, "/logout", all="1")
@@ -185,13 +193,13 @@ def test_restaurant_name_is_escaped(client, web):
 def test_open(client, at):
     at(2026, 12, 11, 12, 0)
     phone = browser()
-    phone.post(link(client), base_url=BASE)
+    log_in(phone, link(client))
     page = get(phone).text
     assert "Şu an açık" in page and "Kapanış: bugün 23:00" in page and "Müşteri şimdi yazarsa" not in page
     assert "Cuma, 11.12." in page and "Cumartesi, 12.12." in page
     post(phone, "/pause")
-    page = get(phone, "/panel/?done=paused").text
-    assert "Sipariş durduruldu" in page and "Devam: bugün 13:00" in page and "1 saat sipariş alınmayacak" in page
+    page = get(phone).text
+    assert "Sipariş durduruldu" in page and "Devam: bugün 13:00" in page and "13:00 saatine kadar sipariş alınmayacak" in page
     assert "Şu anda sipariş alamıyoruz" in page and "Şimdi, 13:00 saatine kadar" in page
     post(phone, "/pause")  # again: still one pause to remove
     (row,) = db.list_closures(RID)
@@ -203,10 +211,11 @@ def test_after_midnight_today_is_the_running_shift(client, at):
     db.update_restaurant(RID, open_time="17:00", close_time="02:00")
     at(2026, 12, 12, 1, 0)  # Saturday, Friday's shift is running
     phone = browser()
-    phone.post(link(client), base_url=BASE)
+    log_in(phone, link(client))
     page = get(phone).text
     assert "Cuma, 11.12." in page and "Cumartesi, 12.12." in page and "Pazar, 13.12." not in page
     post(phone, "/close", first="2026-12-11")
+    get(phone)  # shows the confirmation, once
     page = get(phone).text
     assert "Şu an kapalı" in page and "Açılış: bugün 17:00" in page
     assert page.count("Cuma, 11.12.") == 2  # still listed (text and button label), so it can be undone
@@ -215,7 +224,7 @@ def test_after_midnight_today_is_the_running_shift(client, at):
 def test_after_closing_only_tomorrow_can_be_closed(client, at):
     at(2026, 12, 11, 23, 30)
     phone = browser()
-    phone.post(link(client), base_url=BASE)
+    log_in(phone, link(client))
     page = get(phone).text
     assert "disabled>1 saat" in page and "disabled>Bugün" in page and "wide\">Yarın" in page
 
@@ -223,7 +232,7 @@ def test_after_closing_only_tomorrow_can_be_closed(client, at):
 def test_closing_today_keeps_the_buttons_in_place_and_names_the_day(client, at):
     at(2026, 12, 11, 12, 0)
     phone = browser()
-    phone.post(link(client), base_url=BASE)
+    log_in(phone, link(client))
     reply = post(phone, "/close", first="2026-12-11")
     page = get(phone, reply.headers["Location"]).text
     assert "Kapatıldı: Cuma, 11.12.<" in page and "disabled>Bugün<small>Kapalı" in page and "wide\">Yarın" in page
@@ -236,12 +245,74 @@ def test_pause_does_not_shorten_a_longer_one(web):
     assert [c["ends_at"] for c in db.list_closures(RID)] == [before]
 
 
-def test_used_link_leads_a_logged_in_phone_to_the_panel(client):
+def test_used_link_offers_a_logged_in_phone_its_panel_by_name(client):
     path, phone = link(client), browser()
     assert "Lezzet Durağı" in get(phone, path).text
     phone.post(path, base_url=BASE)
-    for reply in (get(phone, path), phone.post(path, base_url=BASE)):
-        assert reply.status_code == 303 and reply.headers["Location"].endswith("/panel/")
+    reply = get(phone, path)
+    assert reply.status_code == 410 and "Lezzet Durağı panelini aç" in reply.text and 'href="/panel/"' in reply.text
+
+
+def test_login_button_of_another_site_does_not_log_in(client, web):
+    """Without the cookie set by the login page (a form elsewhere cannot send it) the link is only shown."""
+    other = add_restaurant(slug="b", name="Fremd", number="+4930123456", phone_number_id="200002")
+    path = link(client, phone_number_id="200002")
+    web.delete_cookie("panel_login", domain="bot.example.com", path="/panel/login")  # what SameSite=Lax does
+    reply = web.post(path, base_url=BASE)
+    assert reply.status_code == 303 and reply.headers["Location"] == path
+    assert "Lezzet Durağı" in get(web).text
+    assert log_in(web, path).headers["Location"] == "/panel/" and "Fremd" in get(web).text
+    assert db.get_restaurant(other)["name"] == "Fremd"
+
+
+def test_new_login_ends_the_old_session_of_this_phone(client, web):
+    old = web.get_cookie("panel", "bot.example.com", "/panel").value
+    log_in(web, link(client))
+    assert get(web).status_code == 200 and db.panel_session(panel.digest(old)) is None
+
+
+def test_link_asked_for_by_the_former_owner_is_dead(client):
+    asked = restaurant()
+    db.update_restaurant(RID, owner_phone="+4915100000000")
+    path = re.search(rf"{BASE}(\S+)", panel.login_message(asked, BASE, "tr")).group(1)
+    assert get(browser(), path).status_code == 410
+
+
+def test_login_keys_stay_out_of_the_web_servers_log():
+    record = logging.LogRecord("werkzeug", logging.INFO, "", 0, '%s - "%s" %s',
+                               ("1.2.3.4", "GET /panel/login/SECRET HTTP/1.1", 200), None)
+    assert all(f(record) for f in logging.getLogger("werkzeug").filters)
+    assert record.getMessage() == '1.2.3.4 - "GET /panel/login/... HTTP/1.1" 200'
+
+
+def test_expired_sessions_are_forgotten(client, web, monkeypatch):
+    later = db._now() + timedelta(days=31)
+    monkeypatch.setattr(db, "_now", lambda: later)
+    db.purge_panel_sessions()
+    with db.connect() as conn:
+        assert conn.execute("SELECT count(*) FROM panel_sessions").fetchone()[0] == 0
+
+
+def test_removed_closure_keeps_its_line_and_can_be_undone(client, at):
+    at(2026, 12, 11, 12, 0)
+    phone = browser()
+    log_in(phone, link(client))
+    for first, last in (("2026-12-10", "2026-12-12"), ("2026-12-24", "2026-12-26"), ("2026-12-31", "2027-01-02")):
+        db.add_closed_days(RID, date.fromisoformat(first), date.fromisoformat(last))
+    post(phone, "/reopen", closure=str(db.list_closures(RID)[0]["id"]))
+    page = get(phone).text
+    assert "Artık kapalı değil: Perşembe, 10.12. – Cumartesi, 12.12." in page
+    assert page.index("<s>Perşembe, 10.12.") < page.index("<span>Perşembe, 24.12.")
+    # Undo closes what is left of it.
+    assert 'name="first" value="2026-12-11"><input type="hidden" name="last" value="2026-12-12"><button>Geri al' in page
+    assert "<s>" not in get(phone).text  # shown once
+
+
+@pytest.mark.parametrize("note", ["closed", "removed|x|y", "removed|2026-12-24", "<b>|1|2", "|||||", "paused|a|b"])
+def test_garbage_in_the_note_cookie_shows_nothing(web, note):
+    web.set_cookie("panel_note", note, domain="bot.example.com", path="/panel")
+    page = get(web)
+    assert page.status_code == 200 and "toast" not in page.text
 
 
 def test_page_from_before_the_last_login_explains_itself(client, web):
@@ -254,7 +325,7 @@ def test_end_across_shifts_without_a_gap(client, web, at):
     db.set_opening_hours(RID, 5, "00:00", "03:00")
     at(2026, 12, 11, 18, 0)
     phone = browser()
-    phone.post(link(client), base_url=BASE)
+    log_in(phone, link(client))
     assert "Kapanış: yarın 03:00" in get(phone).text
     for day in range(7):
         db.set_opening_hours(RID, day, "00:00", "00:00")
