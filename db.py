@@ -26,7 +26,7 @@ DEFAULT_DB_PATH = os.path.join(os.path.dirname(os.path.abspath(__file__)), "data
 
 _db_path = os.environ.get("DB_PATH") or DEFAULT_DB_PATH
 
-SCHEMA_VERSION = 7
+SCHEMA_VERSION = 8
 
 SCHEMA = """
 CREATE TABLE IF NOT EXISTS restaurants (
@@ -41,6 +41,7 @@ CREATE TABLE IF NOT EXISTS restaurants (
     open_time           TEXT,                      -- "HH:MM"; both NULL = always open
     close_time          TEXT,
     pdf_url             TEXT,                      -- public https link to the menu PDF
+    pdf_menu_version    INTEGER,                   -- the menu version that PDF shows; it is not sent for another menu
     owner_template_name TEXT,                      -- approved Meta utility template for new orders
     owner_template_lang TEXT,                      -- its language code, e.g. "de" or "tr"
     meta_access_token   TEXT,                      -- optional own token (number in the restaurant's own WABA)
@@ -124,6 +125,21 @@ CREATE TABLE IF NOT EXISTS menus (
     imported_at    TEXT NOT NULL,
     PRIMARY KEY (restaurant_id, version)
 );
+
+-- What the owner changed in the panel, for the list of changes and undo.
+-- A menu change names the version it made and the one before it.
+CREATE TABLE IF NOT EXISTS panel_changes (
+    id             INTEGER PRIMARY KEY AUTOINCREMENT,
+    restaurant_id  INTEGER NOT NULL REFERENCES restaurants(id),
+    created_at     TEXT NOT NULL,
+    kind           TEXT NOT NULL,          -- added | changed | removed | min_order | hours
+    details        TEXT NOT NULL,          -- JSON: old and new values
+    menu_version   INTEGER,                -- NULL = not a menu change
+    base_version   INTEGER,
+    undone_at      TEXT
+);
+
+CREATE INDEX IF NOT EXISTS idx_panel_changes_restaurant ON panel_changes(restaurant_id, id);
 
 CREATE TABLE IF NOT EXISTS conversations (
     restaurant_id  INTEGER NOT NULL REFERENCES restaurants(id),
@@ -338,6 +354,10 @@ def _migrate_v2(conn) -> None:
             conn.execute(f"ALTER TABLE orders ADD COLUMN {name} TEXT")
     conn.execute("CREATE INDEX IF NOT EXISTS idx_orders_update_due ON orders(update_due) "
                  "WHERE update_due IS NOT NULL")
+    if "pdf_menu_version" not in columns("restaurants"):
+        conn.execute("ALTER TABLE restaurants ADD COLUMN pdf_menu_version INTEGER")
+        conn.execute("UPDATE restaurants SET pdf_menu_version = "
+                     "(SELECT version FROM menus WHERE restaurant_id = restaurants.id AND is_active = 1)")
     if "phone_number_id" not in columns("restaurant_senders"):
         conn.execute("ALTER TABLE restaurant_senders ADD COLUMN phone_number_id TEXT")
     conn.execute("CREATE UNIQUE INDEX IF NOT EXISTS idx_senders_phone_number_id "
@@ -676,22 +696,118 @@ def end_panel_sessions(restaurant_id: int, key_hash: str = None) -> None:
 def save_menu(restaurant_id: int, menu: dict) -> int:
     """
     Store a new menu version and make it the active one. Returns the version.
-    "Sold out" marks of products that are no longer on the menu are dropped.
+    "Sold out" marks only stay for products that were on the menu before: a
+    file may give the number of a removed product to a new one.
     """
-    ids = [int(item["id"]) for item in menu["items"]]
+    ids = {int(item["id"]) for item in menu["items"]}
     with connect() as conn:
-        version = conn.execute(
-            "SELECT coalesce(max(version), 0) + 1 FROM menus WHERE restaurant_id = ?",
-            (restaurant_id,),
-        ).fetchone()[0]
-        conn.execute("UPDATE menus SET is_active = 0 WHERE restaurant_id = ?", (restaurant_id,))
-        conn.execute(
-            "INSERT INTO menus (restaurant_id, version, json, is_active, imported_at) VALUES (?, ?, ?, 1, ?)",
-            (restaurant_id, version, json.dumps(menu, ensure_ascii=False), _stamp()),
-        )
+        conn.execute("BEGIN IMMEDIATE")
+        before = conn.execute("SELECT json FROM menus WHERE restaurant_id = ? AND is_active = 1",
+                              (restaurant_id,)).fetchone()
+        kept = ids & {int(i["id"]) for i in json.loads(before["json"])["items"]} if before else set()
+        version = _add_menu_version(conn, restaurant_id, menu)
         conn.execute("DELETE FROM unavailable_items WHERE restaurant_id = ? "
-                     f"AND menu_item_id NOT IN ({', '.join('?' * len(ids))})", (restaurant_id, *ids))
+                     "AND menu_item_id NOT IN (SELECT value FROM json_each(?))", (restaurant_id, json.dumps(list(kept))))
         return version
+
+
+def _add_menu_version(conn, restaurant_id: int, menu: dict) -> int:
+    version = conn.execute("SELECT coalesce(max(version), 0) + 1 FROM menus WHERE restaurant_id = ?",
+                           (restaurant_id,)).fetchone()[0]
+    conn.execute("UPDATE menus SET is_active = 0 WHERE restaurant_id = ?", (restaurant_id,))
+    conn.execute("INSERT INTO menus (restaurant_id, version, json, is_active, imported_at) VALUES (?, ?, ?, 1, ?)",
+                 (restaurant_id, version, json.dumps(menu, ensure_ascii=False), _stamp()))
+    # The first menu is the one the PDF was made for.
+    conn.execute("UPDATE restaurants SET pdf_menu_version = ? WHERE id = ? AND pdf_menu_version IS NULL",
+                 (version, restaurant_id))
+    return version
+
+
+def change_menu(restaurant_id: int, change):
+    """
+    One change by the owner: a new menu version and its line in panel_changes.
+    `change(menu, new_id)` returns (menu, kind, details), or None for "nothing
+    to do"; what it raises stops the change. Returns the id of the change, or
+    None. "Sold out" marks stay, for undo: `new_id` is a product id that no
+    version and no order ever had.
+    """
+    with connect() as conn:
+        conn.execute("BEGIN IMMEDIATE")  # two phones: the second change starts from the first one
+        base = conn.execute("SELECT version, json FROM menus WHERE restaurant_id = ? AND is_active = 1",
+                            (restaurant_id,)).fetchone()
+        used = conn.execute(
+            """
+            SELECT max(coalesce((SELECT max(CAST(json_extract(i.value, '$.id') AS INTEGER))
+                                 FROM menus AS m, json_each(m.json, '$.items') AS i WHERE m.restaurant_id = ?), 0),
+                       coalesce((SELECT max(i.menu_item_id) FROM order_items AS i JOIN orders AS o
+                                 ON o.id = i.order_id WHERE o.restaurant_id = ?), 0))
+            """, (restaurant_id, restaurant_id)).fetchone()[0]
+        result = change(json.loads(base["json"]), used + 1)
+        if result is None:
+            return None
+        menu, kind, details = result
+        version = _add_menu_version(conn, restaurant_id, menu)
+        return _log_change(conn, restaurant_id, kind, details, version, base["version"])
+
+
+def _log_change(conn, restaurant_id: int, kind: str, details: dict, menu_version=None, base_version=None) -> int:
+    return conn.execute(
+        "INSERT INTO panel_changes (restaurant_id, created_at, kind, details, menu_version, base_version) "
+        "VALUES (?, ?, ?, ?, ?, ?)", (restaurant_id, _stamp(), kind, json.dumps(details, ensure_ascii=False),
+                                      menu_version, base_version)).lastrowid
+
+
+def log_panel_change(restaurant_id: int, kind: str, details: dict) -> int:
+    """A change of a setting (not of the menu): only listed, it cannot be undone with a button."""
+    with connect() as conn:
+        return _log_change(conn, restaurant_id, kind, details)
+
+
+def list_panel_changes(restaurant_id: int, limit: int = 50) -> list:
+    """The latest changes, newest first, and always the "undoable" one: the menu is as that change left it."""
+    with connect() as conn:
+        rows = conn.execute(
+            """
+            SELECT c.id, c.created_at, c.kind, c.details, c.undone_at,
+                   c.undone_at IS NULL AND m.version IS NOT NULL AS undoable
+            FROM panel_changes AS c LEFT JOIN menus AS m ON m.restaurant_id = c.restaurant_id
+                 AND m.version = c.menu_version AND m.is_active = 1
+            WHERE c.restaurant_id = ? AND (c.undone_at IS NULL AND m.version IS NOT NULL OR c.id IN
+                  (SELECT id FROM panel_changes WHERE restaurant_id = ? ORDER BY id DESC LIMIT ?))
+            ORDER BY c.id DESC
+            """, (restaurant_id, restaurant_id, limit)).fetchall()
+        return [{**dict(r), "details": json.loads(r["details"]), "undoable": bool(r["undoable"])} for r in rows]
+
+
+def undo_menu_change(restaurant_id: int, change_id: int) -> bool:
+    """Make the version before this change active again. Only while the menu is as the change left it."""
+    with connect() as conn:
+        conn.execute("BEGIN IMMEDIATE")
+        row = conn.execute(
+            "SELECT c.base_version FROM panel_changes AS c JOIN menus AS m ON m.restaurant_id = c.restaurant_id "
+            "AND m.version = c.menu_version AND m.is_active = 1 "
+            "WHERE c.restaurant_id = ? AND c.id = ? AND c.undone_at IS NULL", (restaurant_id, change_id)).fetchone()
+        if row is None:
+            return False
+        conn.execute("UPDATE menus SET is_active = (version = ?) WHERE restaurant_id = ?",
+                     (row["base_version"], restaurant_id))
+        conn.execute("UPDATE panel_changes SET undone_at = ? WHERE id = ?", (_stamp(), change_id))
+        return True
+
+
+def menu_edited_in_panel(restaurant_id: int) -> bool:
+    """Does the active menu hold changes of the owner that no menu file has?"""
+    with connect() as conn:
+        return conn.execute(
+            "SELECT 1 FROM panel_changes AS c JOIN menus AS m ON m.restaurant_id = c.restaurant_id "
+            "AND m.version = c.menu_version AND m.is_active = 1 WHERE c.restaurant_id = ?",
+            (restaurant_id,)).fetchone() is not None
+
+
+def set_pdf_version(restaurant_id: int, version: int) -> None:
+    """The menu PDF shows this version: send it while the menu says the same (tenants.pdf_is_stale)."""
+    with connect() as conn:
+        conn.execute("UPDATE restaurants SET pdf_menu_version = ? WHERE id = ?", (version, restaurant_id))
 
 
 def get_active_menu(restaurant_id: int):
@@ -702,6 +818,14 @@ def get_active_menu(restaurant_id: int):
             (restaurant_id,),
         ).fetchone()
         return (row["version"], json.loads(row["json"])) if row else None
+
+
+def get_menu(restaurant_id: int, version: int):
+    """One stored version of the menu, or None."""
+    with connect() as conn:
+        row = conn.execute("SELECT json FROM menus WHERE restaurant_id = ? AND version = ?",
+                           (restaurant_id, version)).fetchone()
+        return json.loads(row["json"]) if row else None
 
 
 def set_unavailable(restaurant_id: int, menu_item_id: int, until: datetime = None) -> None:

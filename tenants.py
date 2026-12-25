@@ -20,6 +20,7 @@ from zoneinfo import ZoneInfo
 import allergens
 import campaigns
 import db
+import menu_edit
 import opening_hours
 
 # Keys of menu.json that are restaurant settings, not menu content. The admin
@@ -48,6 +49,7 @@ class Restaurant:
     owner_notify: str                                       # whatsapp | panel
     owner_last_inbound_at: Optional[str]                    # ISO-8601 UTC
     menu_version: int
+    pdf_stale: bool                                         # the menu says something else than its PDF
     active: bool
     menu: dict = field(repr=False, compare=False, hash=False)
     schedule: opening_hours.Schedule = field(repr=False, compare=False, hash=False)
@@ -59,6 +61,14 @@ class Restaurant:
     @property
     def menu_by_id(self) -> dict:
         return {int(item["id"]): item for item in self.menu["items"]}
+
+    def menu_at(self, version) -> Optional[dict]:
+        """An earlier version of the menu, with today's settings; None if there is none."""
+        document = db.get_menu(self.id, version)
+        if document is None:
+            return None
+        settings = {k: v for k, v in self.menu.items() if k in SETTING_KEYS or k == "unavailable"}
+        return {**{k: v for k, v in document.items() if k not in SETTING_KEYS}, **settings, "version": version}
 
     def is_owner(self, phone: str) -> bool:
         return bool(self.owner_phone) and db.bare_number(phone) == self.owner_phone
@@ -76,6 +86,14 @@ def build_menu(row: dict, version: int, document: dict) -> dict:
     menu["version"] = version
     menu["unavailable"] = list(db.get_unavailable(row["id"]))  # ids of sold-out products
     return menu
+
+
+def pdf_is_stale(row: dict, version: int, document: dict) -> bool:
+    """Does the menu differ from the version its PDF was made for (see db.set_pdf_version)?"""
+    printed = row.get("pdf_menu_version")
+    if printed in (None, version):
+        return False
+    return menu_edit.differs_on_paper(db.get_menu(row["id"], printed) or {"items": []}, document)
 
 
 def build_schedule(row: dict) -> opening_hours.Schedule:
@@ -105,7 +123,7 @@ def from_row(row: dict, sender: str, phone_number_id: str) -> Optional["Restaura
         meta_access_token=row.get("meta_access_token") or None,
         owner_notify=row.get("owner_notify") or "whatsapp",
         owner_last_inbound_at=row.get("owner_last_inbound_at") or None,
-        menu_version=version, active=bool(row["active"]),
+        menu_version=version, pdf_stale=pdf_is_stale(row, version, document), active=bool(row["active"]),
         menu=build_menu(row, version, document), schedule=build_schedule(row),
     )
 

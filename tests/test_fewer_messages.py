@@ -59,7 +59,7 @@ def test_variant_is_chosen_with_a_button(client, fake_claude, open_now, graph):
     assert question["interactive"]["type"] == "button"
     assert button_ids(question) == ["var:7:0", "var:7:1"]
     send(client, "Hähnchenfleisch", reply_id="var:7:1")
-    assert db.get_flow_state(RID, CUSTOMER)["cart"] == [{"id": 7, "qty": 1, "variant": "Hähnchenfleisch"}]
+    assert db.get_flow_state(RID, CUSTOMER)["cart"] == [{"id": 7, "qty": 1, "variant": "Hähnchenfleisch", "was": None}]
     assert fake_claude.calls == []
 
 

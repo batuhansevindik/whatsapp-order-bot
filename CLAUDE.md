@@ -24,6 +24,7 @@ Uber Eats. Current target: an MVP that one real restaurant can use daily.
 - `allergens.py` — allergen codes and names, the "Allergene" keyword, the list and the warning. Pure.
 - `owner_commands.py` — owner replies (`kabul 12 30`, `red 12`) and the customer's cancel command.
 - `panel.py`, `templates/panel/`, `static/panel.css` — the owner's settings page (login link, session, forms), no JavaScript.
+- `panel_menu.py` — its menu pages (products, sold out, undo). `menu_edit.py` — the changes to the menu document. Pure.
 - `db.py` — all SQL (SQLite): restaurants, senders, menus, conversations, orders, inbox, usage. Path: `DB_PATH`, default `data/bot.db`.
 - `menu.json` — sample menu; imported into the DB with `admin.py`, not read at runtime.
 - `tests/` — pytest. Claude is a fake client (`tests/conftest.py`), no keys needed.

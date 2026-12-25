@@ -13,7 +13,7 @@ import app
 import db
 import menu_lists
 import order_flow
-from conftest import CUSTOMER, OWNER, RID, restaurant, send
+from conftest import MENU_FILE, CUSTOMER, OWNER, RID, restaurant, send
 from test_after_order import place, texts, to_summary
 from test_allergens import DATA, menu_with
 from test_qa_opening_hours import confirm_id, order_count
@@ -395,6 +395,7 @@ def old_state(**fields):
 
 
 def test_old_conversation_answers_questions_and_warns_after_the_import(client, fake_claude, graph):
+    db.save_menu(RID, MENU_FILE)  # nobody had entered allergens yet
     old_state()
     db.save_menu(RID, menu_with(DATA))
     assert "Ayran: Milch" in send(client, "Allergene")

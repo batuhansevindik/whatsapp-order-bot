@@ -1,0 +1,42 @@
+{% extends "panel/base.html" %}
+{% macro key() %}<input type="hidden" name="key" value="{{ form_key }}">{% endmacro %}
+{% block heading %}{{ item.name if item else t('new_item') }}{% endblock %}
+{% block main %}
+{% if item %}
+<form class="grid quick" method="post" action="{{ url_for('panel.sale', item_id=item.id) }}">{{ key() }}
+{% for s in states %}<button name="state" value="{{ s }}"{% if s == state %} class="{{ 'go' if s == 'on_sale' else 'stop' }}" aria-pressed="true"{% endif %}>{{ t(s) }}</button>{% endfor %}
+</form>
+<p class="dim">{{ t('sold_out_hint') }}</p>
+{% endif %}
+<form method="post" action="{{ url_for('panel.save_item', item_id=item.id) if item else url_for('panel.save_item') }}">{{ key() }}
+<input type="hidden" name="seen" value="{{ form.seen }}">
+<label>{{ t('name') }}<input name="name" autocomplete="off" value="{{ form.name }}" required></label>
+<label>{{ t('price') }}<input name="price" inputmode="decimal" autocomplete="off" placeholder="{{ '7.50' if lang == 'en' else '7,50' }}" value="{{ form.price }}" required></label>
+{% if confirm %}<label class="check note warn"><input type="checkbox" name="price_ok" value="{{ confirm_value }}"{% if price_ok %} checked{% endif %}>{{ confirm }}</label>{% endif %}
+<label>{{ t('category') }}<select name="category" required>{% if not item %}<option value="">{{ t('choose') }}</option>{% endif %}{% for id, name in categories %}<option value="{{ id }}"{% if id == form.category %} selected{% endif %}>{{ name }}</option>{% endfor %}</select></label>
+<label>{{ t('variants') }}<textarea name="variants" rows="3" aria-describedby="variants-hint">
+{{ form.variants }}</textarea></label>
+<p class="dim" id="variants-hint">{{ t('variants_hint') }}</p>
+<h2>{{ t('allergens') }}</h2>
+<p class="dim">{{ t('allergens_hint') }}</p>
+{% if allergens_token %}<label class="check note warn"><input type="checkbox" name="allergens_ok" value="{{ allergens_token }}"{% if allergens_ok %} checked{% endif %}>{{ t('allergens_are_right') }}</label>{% endif %}
+<label class="check"><input type="checkbox" name="none" value="1"{% if form.none %} checked{% endif %}>{{ t('none_checked') }}</label>
+{% for group, codes in groups %}
+<fieldset><legend>{{ t(group) }}</legend>
+{% for code, name in codes %}<label class="check"><input type="checkbox" name="allergens" value="{{ code }}"{% if code in form.allergens %} checked{% endif %}>{{ name }}</label>{% endfor %}
+</fieldset>
+{% endfor %}
+{% if in_campaign %}<p class="note">{{ in_campaign }}</p>{% endif %}
+<div class="grid">
+<a class="button" href="{{ url_for('panel.menu') }}">{{ t('back') }}</a>
+<button class="go">{{ t('save') }}</button>
+</div>
+</form>
+{% if item %}
+<details class="more">
+<summary>{{ t('remove_item') }}</summary>
+<p>{{ t('remove_hint') }}{% if in_campaign %} {{ t('remove_campaigns') }}{% endif %}</p>
+<form method="post" action="{{ url_for('panel.remove_item', item_id=item.id) }}">{{ key() }}<input type="hidden" name="seen" value="{{ form.seen }}"><button class="stop wide">{{ t('remove_item') }}</button></form>
+</details>
+{% endif %}
+{% endblock %}

@@ -161,18 +161,24 @@ def variant_choice(menu: dict, item_id: int, body: str, lang: str, only: list = 
     variants = item.get("variants") or []
     if not variants or len(variants) > MAX_ROWS:
         return {"body": body}  # too many to tap: the question is answered by typing
+    options = [{"id": f"{VARIANT_PREFIX}{item['id']}:{n}", "title": t} for n, t in enumerate(variant_titles(variants))
+               if only is None or variants[n] in only]
+    if not options:  # the variants in the cart are no longer on the menu
+        return {"body": body}
+    if len(options) <= MAX_BUTTONS:
+        return {"body": body, "buttons": options}
+    rows = [{"id": o["id"], "item": o["title"]} for o in options]
+    return {"list": _spec(body, _t("variant_button", lang), rows)}
+
+
+def variant_titles(variants: list) -> list:
     limit = BUTTON_MAX if len(variants) <= MAX_BUTTONS else TITLE_MAX
     titles = [_cut(v, limit) for v in variants]
     if len(set(titles)) < len(titles):
         # Cut titles collide ("... groß" / "... klein"): WhatsApp rejects
         # duplicate titles, so number them; the body lists the full names.
         titles = [_cut(f"{n + 1}. {v}", limit) for n, v in enumerate(variants)]
-    options = [{"id": f"{VARIANT_PREFIX}{item['id']}:{n}", "title": t} for n, t in enumerate(titles)
-               if only is None or variants[n] in only]
-    if len(options) <= MAX_BUTTONS:
-        return {"body": body, "buttons": options}
-    rows = [{"id": o["id"], "item": o["title"]} for o in options]
-    return {"list": _spec(body, _t("variant_button", lang), rows)}
+    return titles
 
 
 def confirm_buttons(lang: str, token: str, offer_drink: bool) -> list:
@@ -271,7 +277,7 @@ def parse_selection(menu: dict, list_id: str = "", body: str = "") -> Optional[d
     """
     list_id = (list_id or "").strip()
     if list_id:
-        return _parse_id(menu, list_id)
+        return _parse_id(menu, list_id, body)
     wanted = " ".join((body or "").split()).casefold()
     if not wanted:
         return None
@@ -285,7 +291,7 @@ def parse_selection(menu: dict, list_id: str = "", body: str = "") -> Optional[d
     return None
 
 
-def _parse_id(menu: dict, list_id: str) -> Optional[dict]:
+def _parse_id(menu: dict, list_id: str, title: str = "") -> Optional[dict]:
     if list_id == CHECKOUT_ID:
         return {"kind": "checkout"}
     if list_id == CHANGE_ID:
@@ -303,6 +309,12 @@ def _parse_id(menu: dict, list_id: str) -> Optional[dict]:
             return None
         item = next((i for i in menu["items"] if int(i["id"]) == item_id), None)
         variants = (item or {}).get("variants") or []
+        # An old button: the owner may have reordered the variants since. What the customer read counts.
+        titles = variant_titles(variants)
+        if title in titles:
+            index = titles.index(title)
+        elif title:
+            return None
         if 0 <= index < len(variants):
             return {"kind": "variant", "id": item_id, "variant": variants[index]}
         return None
@@ -311,7 +323,9 @@ def _parse_id(menu: dict, list_id: str) -> Optional[dict]:
             item_id = int(list_id[len(ITEM_PREFIX):])
         except ValueError:
             return None
-        if any(int(i["id"]) == item_id for i in menu["items"]):
+        item = next((i for i in menu["items"] if int(i["id"]) == item_id), None)
+        # Renamed since: the customer picked what the old row said, not this.
+        if item and title in ("", _cut(item["name"], TITLE_MAX)):
             return {"kind": "item", "id": item_id}
         return None
     if list_id.startswith(CATEGORY_PREFIX):

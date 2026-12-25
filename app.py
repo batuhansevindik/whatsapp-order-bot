@@ -11,6 +11,7 @@ Every function below that touches data receives the message's
 `tenants.Restaurant`; there are no global restaurant settings.
 """
 
+import copy
 import hashlib
 import os
 import re
@@ -413,6 +414,13 @@ def load_session(restaurant: tenants.Restaurant, sender: str, lang: str) -> orde
     return order_flow.Session(lang=lang, menu_version=restaurant.menu_version)
 
 
+def menu_of_session(restaurant: tenants.Restaurant, session: order_flow.Session):
+    """The menu this cart was built on, if the owner has changed it since; else None."""
+    if not session.cart or session.menu_version in (None, restaurant.menu_version):
+        return None
+    return restaurant.menu_at(session.menu_version)
+
+
 def usage_logger(restaurant: tenants.Restaurant):
     """Callback for order_flow.extract: one billing row per Claude call."""
     def log(usage):
@@ -806,6 +814,29 @@ def update_outdated(order: dict) -> bool:
     return order["update_kind"] == CHANGED and order["status"] not in (db.ORDER_NEW, db.ORDER_ACCEPTED)
 
 
+def ordered_products(restaurant: tenants.Restaurant, order: dict) -> list:
+    """
+    The products of an order with their allergens: from the menu it was ordered
+    from, and from the current one, where the owner may have added some since.
+    Renamed or without allergens now, the product counts as unknown
+    ("allergens" None); what was entered for it once is still warned about
+    ("once_entered"), but finding nothing there proves nothing.
+    """
+    ordered = restaurant.menu_at(order["menu_version"])
+    then, now = ({int(i["id"]): i for i in (m or {}).get("items", [])} for m in (ordered, restaurant.menu))
+    products = []
+    for line in order["items"]:
+        product = {"name": line["name"], **then.get(line["menu_item_id"], {})}
+        same = now.get(line["menu_item_id"])
+        if same:
+            renamed = same["name"] != product["name"]  # the id may stand for something else now
+            entered = set(product.get("allergens") or []) | set(() if renamed else same.get("allergens") or [])
+            unknown = renamed or same.get("allergens") is None
+            product.update(allergens=None if unknown else sorted(entered), once_entered=sorted(entered))
+        products.append(product)
+    return products
+
+
 def amend_sent_order(restaurant: tenants.Restaurant, order: dict, extraction: dict, message: str,
                      lang: str, quiet: bool = False) -> str:
     """
@@ -845,9 +876,7 @@ def amend_sent_order(restaurant: tenants.Restaurant, order: dict, extraction: di
             reply += owner_commands.customer_text("change_late", lang)
     stated = [n for n in order_flow.note_list(extraction) if order_flow.is_allergy(n)]
     if stated:  # what they ordered may contain it
-        # Another menu version may use an id for another product: nothing is known then.
-        menu_items = restaurant.menu_by_id if order["menu_version"] == restaurant.menu_version else {}
-        products = [menu_items.get(i["menu_item_id"]) or {"name": i["name"]} for i in order["items"]]
+        products = ordered_products(restaurant, order)
         reply += "\n" + allergens.warning([p for n, p in enumerate(products) if p not in products[:n]], stated, lang)
     return reply
 
@@ -1032,6 +1061,11 @@ STATIC_MENU_DIR = os.path.join(BASE_DIR, "static", "menus")
 
 
 def menu_pdf_url(restaurant: tenants.Restaurant):
+    """The menu PDF customers get, or None: none is better than one with old prices."""
+    return None if restaurant.pdf_stale else stored_pdf_url(restaurant)
+
+
+def stored_pdf_url(restaurant: tenants.Restaurant):
     """
     Public URL of this restaurant's menu PDF, or None. Its own pdf_url wins;
     otherwise static/menus/<slug>.pdf is served by this app when
@@ -1158,6 +1192,7 @@ def tap_extraction(selection: dict, lang: str) -> dict:
         extraction["wants_checkout"] = True
     elif kind == "variant":
         extraction["variant_choice"] = selection["variant"]
+        extraction["variant_item"] = selection["id"]
     elif kind == "confirm":
         extraction["answer"] = "yes"
     elif kind == "change":
@@ -1310,8 +1345,11 @@ def handle_message(restaurant: tenants.Restaurant, sender: str, incoming: str,
         kept = not reply_id and refuse_for_cart(restaurant, sender, session, incoming)
         sent = None if reply_id else open_sent_order(restaurant, sender)
         if sent:
+            # Only for reading this message: what changed is told at the next opening.
+            current = copy.deepcopy(session)
+            order_flow.sync_menu_version(restaurant.menu, current)
             try:
-                extraction = interpret(restaurant, session, incoming, sent)
+                extraction = interpret(restaurant, current, incoming, sent)
             except Exception as exc:
                 logger.error("Claude extraction error (%s): %s", restaurant.slug, exc)
                 return [{"body": msg("error", lang) + "\n" + order_status_text(restaurant, sent, lang)}]
@@ -1338,21 +1376,20 @@ def handle_message(restaurant: tenants.Restaurant, sender: str, incoming: str,
     is_new = db.get_flow_state(restaurant.id, sender) is None \
         and not db.get_history(restaurant.id, sender)
     session = load_session(restaurant, sender, lang)
-    order_flow.drop_sold_out(restaurant.menu, session)
     session.allergens_asked = None
 
-    # The owner may have imported a new menu since this session started: the
-    # customer must see a new summary. A typed message is still read first, it
-    # may hold an allergy.
+    # The owner may have changed the menu since the last message. If that
+    # concerns this cart, the customer must see a new summary. A typed message
+    # is still read first, it may hold an allergy.
     now = datetime.now(restaurant.tz)
-    changed = order_flow.reconcile_menu(restaurant.menu, session, now)
+    changed = order_flow.catch_up(restaurant.menu, session, menu_of_session(restaurant, session), now)
     if changed is not None:
         if reply_id or incoming.strip(" .!👍").lower() in BARE_YES or menu_lists.parse_selection(restaurant.menu, "", incoming):
             remember_customer_message(restaurant, sender, incoming)
             mark_summary(restaurant.menu, session, now)
             db.save_flow_state(restaurant.id, sender, session.to_dict())
             return add_notice([reply_part(restaurant, session, changed, now)],
-                              order_flow.sold_out_notice(restaurant.menu, session))
+                              order_flow.menu_notice(restaurant.menu, session))
         session.summary_at = order_flow.UNSEEN
     parts = handle_order_message(restaurant, sender, session, incoming, reply_id, sent_at, is_new)
     if session.allergens_asked is not None:
@@ -1361,7 +1398,7 @@ def handle_message(restaurant: tenants.Restaurant, sender: str, incoming: str,
     if changed is not None and not (session.stage == order_flow.CONFIRM
                                     and session.summary_at == order_flow.UNSEEN):
         parts = add_notice(parts, order_flow.text("menu_changed", session.lang))
-    return add_notice(parts, order_flow.sold_out_notice(restaurant.menu, session))
+    return add_notice(parts, order_flow.menu_notice(restaurant.menu, session))
 
 
 def add_notice(parts: list, notice: str) -> list:
@@ -1391,6 +1428,11 @@ def handle_order_message(restaurant: tenants.Restaurant, sender: str, session: o
 
     # A tap on a list row or button (or a row title typed) is handled without Claude.
     selection = menu_lists.parse_selection(menu, reply_id, incoming)
+    if selection and not reply_id:
+        if session.stage == order_flow.CONFIRM and incoming.strip(" .!👍").lower() in BARE_YES:
+            selection = None  # a "ja" is an answer, whatever a product is called
+        else:  # "Pommes" as the answer to "Reis / Pommes?" is not the product Pommes
+            selection = order_flow.answered_variant(menu, session, incoming) or selection
     greeting = welcome_text(restaurant, session.lang) if is_new else ""
     if selection and selection["kind"] in ("categories", "category"):
         remember_customer_message(restaurant, sender, incoming)
@@ -1463,11 +1505,14 @@ def handle_order_message(restaurant: tenants.Restaurant, sender: str, session: o
     remember_customer_message(restaurant, sender, incoming)
 
     if session.stage == order_flow.DONE:
-        # Interpreting the "ja" takes seconds: did something sell out meanwhile?
-        menu["unavailable"] = list(db.get_unavailable(restaurant.id))
+        # Interpreting the "ja" takes seconds: did the owner change something meanwhile?
+        restaurant = tenants.for_phone_number_id(restaurant.phone_number_id) or restaurant
+        seen_menu, menu = menu, restaurant.menu
         session.stage = order_flow.CONFIRM
-        order_flow.drop_sold_out(menu, session)
-        if session.sold_out_removed:
+        changed = order_flow.catch_up(menu, session, seen_menu, now)
+        if changed is not None:
+            answer = changed
+        elif session.sold_out_removed or not order_flow.can_confirm(menu, session):
             answer = order_flow.stale_confirm(menu, session, now)
         else:
             session.stage = order_flow.DONE
@@ -1658,7 +1703,7 @@ def webhook():
     return "", 200
 
 
-app.register_blueprint(panel.create_blueprint(closed_text, PUBLIC_BASE_URL))
+app.register_blueprint(panel.create_blueprint(closed_text, PUBLIC_BASE_URL, stored_pdf_url))
 
 
 @app.route("/", methods=["GET"])
