@@ -3,3 +3,4 @@ requests
 anthropic
 python-dotenv
 tzdata
+waitress

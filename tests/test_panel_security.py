@@ -104,3 +104,65 @@ def test_large_bodies_are_refused_with_and_without_a_length(client, web, monkeyp
     assert without_length(client, "/webhook", 5_000_000).status_code in (403, 413)
     assert 0 < Body.taken < 4.5 * 1024 * 1024
     assert client.post("/webhook", data=b"a" * 3_000_000).status_code == 403  # read, then no valid signature
+
+
+def test_webhook_check_cannot_run_a_script_on_the_address_of_the_panel(client, monkeypatch):
+    monkeypatch.setattr(app, "META_VERIFY_TOKEN", "secret")
+    query = {"hub.mode": "subscribe", "hub.verify_token": "secret", "hub.challenge": "<script>alert(1)</script>"}
+    reply = client.get("/webhook", query_string=query)
+    assert reply.status_code == 200 and reply.text == query["hub.challenge"]
+    assert reply.mimetype == "text/plain" and reply.headers["X-Content-Type-Options"] == "nosniff"
+    for token in ("", "secre", "ş"):
+        assert client.get("/webhook", query_string={**query, "hub.verify_token": token}).status_code == 403
+
+
+def test_no_page_outside_the_panel_may_run_scripts(client, web):
+    for path in ("/", "/webhook", "/nothing/here", "/panel/nothing"):
+        reply = client.get(path)
+        assert reply.headers["Content-Security-Policy"].startswith("default-src 'none'"), path
+    assert "form-action 'self'" in get(web).headers["Content-Security-Policy"]  # the panel's own rules stay
+
+
+def test_a_phone_number_in_the_log_cannot_be_found_by_trying(monkeypatch):
+    first = app.mask("+491701234567")
+    assert first == app.mask("+491701234567") != app.mask("+491701234568")
+    monkeypatch.setattr(app, "_MASK_KEY", b"another start")
+    assert app.mask("+491701234567") != first
+
+
+def test_a_flood_at_one_restaurant_does_not_hold_up_the_others(client):
+    other = add_restaurant(slug="b", name="Zweitladen", number="+4930123456", phone_number_id="200002")
+
+    def write(restaurant_id, phone, number):
+        db.enqueue_inbound(restaurant_id, f"{phone}-{number}", "1", phone, {"text": str(number)})
+
+    def handle():
+        item = db.claim_inbound()
+        db.finish_inbound(item["restaurant_id"], item["id"], item["claim"])
+        return item["restaurant_id"], item["phone"], item["payload"]["text"]
+    for n in range(30):
+        write(RID, "+491", n)
+    assert [handle()[2] for _ in range(3)] == ["0", "1", "2"]  # one customer's messages stay in order
+    write(RID, "+492", 0)
+    write(other, "+493", 0)
+    assert handle()[:2] == (other, "+493")
+    assert handle()[:2] == (RID, "+492")
+    assert [handle()[2] for _ in range(27)] == [str(n) for n in range(3, 30)] and db.claim_inbound() is None
+
+
+def test_followups_are_not_put_off_by_a_flood(monkeypatch):
+    order = []
+    monkeypatch.setattr(app, "drain_inbox", lambda limit: order.append(limit) or limit)
+    monkeypatch.setattr(app, "run_followups", lambda: order.append("followups"))
+
+    class Stop(BaseException):
+        pass
+
+    def wait(timeout):
+        assert app._wakeup.is_set()  # go on at once
+        raise Stop
+    monkeypatch.setattr(app._wakeup, "wait", wait)
+    with pytest.raises(Stop):
+        app._worker_loop()
+    app._wakeup.clear()
+    assert order[1:] == ["followups"]

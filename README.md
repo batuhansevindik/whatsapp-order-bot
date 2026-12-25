@@ -682,11 +682,13 @@ uses its own temporary database.
   `data/bot.db` (created automatically; override with `DB_PATH`). Unit prices in `order_items` are copied from the
   menu at order time. Inspect with `sqlite3 data/bot.db "SELECT * FROM orders"`.
 - At most 20 units per order line are accepted.
-- Logs never contain customer phone numbers, only a short hash.
+- Logs never contain customer phone numbers, only a short code that changes at every start.
 - Not built yet: per-customer data deletion.
 - All external calls (Meta, Anthropic) are wrapped in error handling; a
   failure returns a polite message to the customer rather than crashing
   the server.
+- One worker handles the messages of all restaurants, one after the other (about 30 a minute if
+  each needs Claude). Restaurants and customers take turns, so a flood at one does not hold up the others.
 - Moving to a real customer requires a permanent server (instead of ngrok),
   a System User token, business verification (a new business portfolio can
   register only 2 numbers) and a payment method in WhatsApp Manager.

@@ -228,6 +228,7 @@ CREATE TABLE IF NOT EXISTS inbox (
 );
 
 CREATE INDEX IF NOT EXISTS idx_inbox_status ON inbox(status, id);
+CREATE INDEX IF NOT EXISTS idx_inbox_updated ON inbox(updated_at, restaurant_id);
 """
 
 # Columns a restaurant row may be created/updated with (admin CLI).
@@ -1267,9 +1268,11 @@ def enqueue_inbound(restaurant_id: int, wamid: str, phone_number_id: str, phone:
 
 def claim_inbound():
     """
-    Take the oldest pending message whose customer has no message in work, so
+    Take the next pending message whose customer has no message in work, so
     one customer's messages are handled one after the other even with several
-    worker processes. Returns the row as a dict (payload decoded, "claim"
+    worker processes. Nobody can hold up the others by writing a lot: first comes
+    the restaurant with the fewest messages in the last minute, then the customer
+    with the fewest waiting, then the oldest message. Returns the row as a dict (payload decoded, "claim"
     token set) or None. This is the worker's queue across all restaurants;
     handling then goes through the row's own restaurant_id.
     """
@@ -1281,12 +1284,17 @@ def claim_inbound():
                       (_now() - INBOX_STALE).isoformat(timespec="seconds")))
         row = conn.execute(
             """
-            SELECT * FROM inbox i WHERE i.status = ?
-              AND NOT EXISTS (SELECT 1 FROM inbox w WHERE w.status = ?
+            WITH waiting AS (SELECT restaurant_id, phone, min(id) AS id, count(*) AS messages FROM inbox
+                             WHERE status = ? GROUP BY restaurant_id, phone),
+                 served AS (SELECT restaurant_id, count(*) AS messages FROM inbox
+                            WHERE updated_at >= ? AND status != ? GROUP BY restaurant_id)
+            SELECT i.* FROM waiting AS q JOIN inbox AS i ON i.id = q.id
+                 LEFT JOIN served AS s ON s.restaurant_id = q.restaurant_id
+            WHERE NOT EXISTS (SELECT 1 FROM inbox w WHERE w.status = ?
                               AND w.restaurant_id = i.restaurant_id AND w.phone = i.phone)
-            ORDER BY i.id LIMIT 1
+            ORDER BY coalesce(s.messages, 0), q.messages, i.id LIMIT 1
             """,
-            (INBOX_PENDING, INBOX_WORKING),
+            (INBOX_PENDING, (_now() - timedelta(minutes=1)).isoformat(timespec="seconds"), INBOX_PENDING, INBOX_WORKING),
         ).fetchone()
         if row is None:
             return None
