@@ -95,6 +95,7 @@ def _paginate(rows: list, page: int, more_id: str, lang: str, max_rows: int = MA
     if len(rows) <= max_rows:
         return rows
     per_page = max_rows - 1
+    page = min(page, (len(rows) + per_page - 1) // per_page)  # an old "more" row of a longer list
     start = (page - 1) * per_page
     chunk = rows[start:start + per_page]
     if start + per_page < len(rows):
@@ -118,7 +119,7 @@ def category_list(menu: dict, lang: str, page: int = 1, body: str = None,
     """
     rows = []
     for cat in order_flow.menu_categories(menu):
-        items = [i for i in menu["items"] if i.get("category") == cat]
+        items = [i for i in order_flow.sellable_items(menu) if i.get("category") == cat]
         cheapest = min(float(i["price"]) for i in items)
         rows.append({
             "id": f"{CATEGORY_PREFIX}{cat}",
@@ -204,7 +205,7 @@ def parse_owner_tap(reply_id: str):
 
 
 def item_list(menu: dict, category: str, lang: str, page: int = 1) -> Optional[dict]:
-    items = [i for i in menu["items"] if i.get("category") == category]
+    items = [i for i in order_flow.sellable_items(menu) if i.get("category") == category]
     if not items:
         return None
     rows = []
@@ -222,7 +223,7 @@ def item_list(menu: dict, category: str, lang: str, page: int = 1) -> Optional[d
 def category_text(menu: dict, category: str, lang: str) -> str:
     """Plain-text product list of one category, used when a list message can't be sent."""
     lines = [f"*{order_flow.category_name(menu, category, lang)}*"]
-    for item in menu["items"]:
+    for item in order_flow.sellable_items(menu):
         if item.get("category") == category:
             line = f"• {item['name']} – {order_flow.money(menu, float(item['price']), lang)}"
             if item.get("variants"):
@@ -269,7 +270,7 @@ def _parse_id(menu: dict, list_id: str) -> Optional[dict]:
     if list_id == DRINKS_ID:
         if order_flow.DRINK_CATEGORY in order_flow.menu_categories(menu):
             return {"kind": "category", "category": order_flow.DRINK_CATEGORY, "page": 1}
-        return None
+        return {"kind": "categories", "page": 1}  # an old button: no drinks left
     if list_id.startswith(CONFIRM_PREFIX):
         return {"kind": "confirm", "token": list_id[len(CONFIRM_PREFIX):]}
     if list_id.startswith(VARIANT_PREFIX):
@@ -296,6 +297,8 @@ def _parse_id(menu: dict, list_id: str) -> Optional[dict]:
         if category in order_flow.menu_categories(menu):
             return {"kind": "category", "category": category,
                     "page": int(page) if page.isdigit() and int(page) > 0 else 1}
+        if any(i.get("category") == category for i in menu["items"]):
+            return {"kind": "categories", "page": 1}  # everything in it is sold out: show the others
         return None
     if list_id.startswith("cats:"):
         page = list_id[5:]

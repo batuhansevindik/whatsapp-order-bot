@@ -73,6 +73,7 @@ def build_menu(row: dict, version: int, document: dict) -> dict:
     if row.get("open_time") and row.get("close_time"):
         menu["working_hours"] = {"open": row["open_time"], "close": row["close_time"]}
     menu["version"] = version
+    menu["unavailable"] = list(db.get_unavailable(row["id"]))  # ids of sold-out products
     return menu
 
 

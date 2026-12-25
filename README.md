@@ -155,6 +155,7 @@ not answered.
 | `restaurant_senders` | the WhatsApp number(s) routed to it with their Meta `phone_number_id`; a number can be moved or retired |
 | `opening_hours` | own hours of single weekdays; other days use the restaurant's general hours |
 | `closures` | closed days, or a pause of up to 24 hours; always with an end |
+| `unavailable_items` | sold-out products, for today or until they are back |
 | `menus` | versioned menu documents (same shape as `menu.json`), one active |
 | `conversations` | keyed by (restaurant, customer): the same person can order at two restaurants |
 | `orders` | own order numbers `#1, #2, …` per restaurant; the internal id is never shown |
@@ -203,6 +204,9 @@ python admin.py close --slug lezzet-bochum --from 2026-12-31 --to 2027-01-02   #
 python admin.py close --slug lezzet-bochum --minutes 60                        # pause from now on
 python admin.py closures --slug lezzet-bochum                                  # list, with ids
 python admin.py reopen --slug lezzet-bochum --id 3
+python admin.py items --slug lezzet-bochum                 # product ids, prices, what is sold out
+python admin.py sold-out --slug lezzet-bochum --item 6     # today; --until-back for longer
+python admin.py available --slug lezzet-bochum --item 6
 python admin.py set-token --slug lezzet-bochum   # only for a number in the restaurant's own WABA
 python admin.py add-sender --slug lezzet-bochum --sender +4923499999 --phone-number-id 98765...
 python admin.py remove-sender --sender +4923412345
@@ -221,6 +225,12 @@ stops new orders at once. While closed, customers can still cancel an open
 order or add a note to it. With an open cart they are told that the message was not
 taken, and must see the summary again before ordering. `set active=0` is different: it switches the
 restaurant off until someone switches it on again.
+
+A sold-out product disappears from the lists. Customers who type its name are
+told that it is not available; if it is already in a cart, it is taken out and
+the customer sees a new summary before ordering. "Today" ends with the current
+shift (at 02:00 with hours 17:00–02:00); marked after closing, it covers the
+next shift of that calendar day. The command prints the exact end. Orders already sent are not changed.
 
 The usage report is our own count (outbound messages by kind: text, list,
 document, template). Meta's billing in WhatsApp Manager stays authoritative

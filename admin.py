@@ -15,6 +15,9 @@ Admin CLI: add restaurants, route numbers, import menus, read usage.
     python admin.py close --slug lezzet-bochum --minutes 60
     python admin.py closures --slug lezzet-bochum
     python admin.py reopen --slug lezzet-bochum --id 3
+    python admin.py items --slug lezzet-bochum
+    python admin.py sold-out --slug lezzet-bochum --item 6           (today; --until-back for longer)
+    python admin.py available --slug lezzet-bochum --item 6
     python admin.py usage --slug lezzet-bochum --month 2026-12
     python admin.py import-legacy-orders --slug lezzet-bochum
 
@@ -118,6 +121,8 @@ def cmd_import_menu(args) -> None:
     menu = load_menu_file(args.menu)
     version = db.save_menu(row["id"], menu)
     print(f"menu version {version} is now active for {args.slug}")
+    if db.get_unavailable(row["id"]):
+        print(f"note: some products are still marked as sold out, see: admin.py items --slug {args.slug}")
     ignored = tenants.ignored_settings(row, menu)
     if ignored:
         print(f"warning: {', '.join(ignored)} in the menu file differ from the restaurant's "
@@ -238,6 +243,42 @@ def cmd_reopen(args) -> None:
     if not db.remove_closure(row["id"], args.id):
         fail(f"{args.slug} has no closure {args.id}")
     print(f"closure {args.id} removed")
+
+
+def cmd_items(args) -> None:
+    """The active menu with product ids, prices and what is sold out."""
+    row = restaurant_or_fail(args.slug)
+    tz = tenants.ZoneInfo(row["timezone"])
+    active = db.get_active_menu(row["id"])
+    if active is None:
+        fail(f"{args.slug} has no menu")
+    unavailable = db.get_unavailable(row["id"])
+    for item in active[1]["items"]:
+        mark = ""
+        if int(item["id"]) in unavailable:
+            until = unavailable[int(item["id"])]
+            mark = "  sold out" + (f" until {until.astimezone(tz):%Y-%m-%d %H:%M}" if until else "")
+        print(f"{item['id']:>4}  {item['name']:<28} {float(item['price']):>7.2f}{mark}")
+
+
+def cmd_sold_out(args) -> None:
+    row = restaurant_or_fail(args.slug)
+    active = db.get_active_menu(row["id"])
+    item = next((i for i in active[1]["items"] if int(i["id"]) == args.item), None) if active else None
+    if item is None:
+        fail(f"no product {args.item} on the menu (see: admin.py items --slug {args.slug})")
+    until = None if args.until_back else tenants.build_schedule(row).end_of_day()
+    db.set_unavailable(row["id"], args.item, until)
+    end = f"{until.astimezone(tenants.ZoneInfo(row['timezone'])):%Y-%m-%d %H:%M}" if until \
+        else f"admin.py available --slug {args.slug} --item {args.item}"
+    print(f"{item['name']} is sold out until {end}")
+
+
+def cmd_available(args) -> None:
+    row = restaurant_or_fail(args.slug)
+    if not db.set_available(row["id"], args.item):
+        fail(f"product {args.item} was not marked as sold out")
+    print(f"product {args.item} is sold again")
 
 
 def cmd_set_token(args) -> None:
@@ -361,6 +402,21 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--slug", required=True)
     p.add_argument("--id", type=int, required=True)
     p.set_defaults(func=cmd_reopen)
+
+    p = sub.add_parser("items", help="products of the active menu with ids, and what is sold out")
+    p.add_argument("--slug", required=True)
+    p.set_defaults(func=cmd_items)
+
+    p = sub.add_parser("sold-out", help="stop selling a product, for today or until it is back")
+    p.add_argument("--slug", required=True)
+    p.add_argument("--item", type=int, required=True, help="product id")
+    p.add_argument("--until-back", action="store_true", help="until 'available', not only today")
+    p.set_defaults(func=cmd_sold_out)
+
+    p = sub.add_parser("available", help="sell a sold-out product again")
+    p.add_argument("--slug", required=True)
+    p.add_argument("--item", type=int, required=True)
+    p.set_defaults(func=cmd_available)
 
     p = sub.add_parser("set-token", help="own Meta token (number in the restaurant's own WABA)")
     p.add_argument("--slug", required=True)
