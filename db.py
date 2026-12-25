@@ -734,13 +734,14 @@ def pending_order_nos(restaurant_id: int) -> list:
         )]
 
 
-def latest_order(restaurant_id: int, phone: str, max_age: timedelta):
-    """This customer's newest order at this restaurant within `max_age`, or None."""
+def latest_order(restaurant_id: int, phone: str, max_age: timedelta, statuses: tuple = ()):
+    """This customer's newest order (in one of `statuses`, if given) within `max_age`, or None."""
     with connect() as conn:
         row = conn.execute(
             "SELECT order_no FROM orders WHERE restaurant_id = ? AND phone = ? AND created_at >= ? "
-            "ORDER BY order_no DESC LIMIT 1",
-            (restaurant_id, phone, (_now() - max_age).isoformat(timespec="seconds"))).fetchone()
+            + (f"AND status IN ({', '.join('?' * len(statuses))}) " if statuses else "")
+            + "ORDER BY order_no DESC LIMIT 1",
+            (restaurant_id, phone, (_now() - max_age).isoformat(timespec="seconds"), *statuses)).fetchone()
     return get_order(restaurant_id, row["order_no"]) if row else None
 
 

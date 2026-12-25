@@ -88,6 +88,9 @@ TELL_CUSTOMER_AFTER = timedelta(minutes=10)
 FOLLOWUP_MAX_AGE = timedelta(hours=1)
 # How long "where is my food?" and "cancel" refer to the last order.
 RECENT_ORDER = timedelta(hours=3)
+# A note or address can change an accepted order until its ETA plus a margin.
+DEFAULT_ETA = timedelta(minutes=60)
+LATE_MARGIN = timedelta(minutes=30)
 
 app = Flask(__name__)
 
@@ -770,27 +773,33 @@ def update_outdated(order: dict) -> bool:
 
 
 def amend_sent_order(restaurant: tenants.Restaurant, order: dict, extraction: dict, message: str,
-                     lang: str) -> str:
+                     lang: str, quiet: bool = False) -> str:
     """
-    A note or address the customer sends after confirming belongs to the order
-    just sent. Store it there, tell the owner, return the customer's answer.
+    Change note and address of an order already sent, tell the owner, return
+    the customer's answer (with `quiet` "" if nothing changed).
     """
     order_no, labels = order["order_no"], OWNER_LABELS[owner_lang(restaurant)]
     session = order_flow.Session(note=order["customer_note"] or "")
     order_flow.update_note(session, extraction, message)
-    # The earlier address stays readable for the owner: a correction may be
-    # only a part ("number 12"), and nobody confirms it.
+    # Earlier addresses stay readable for the owner: a correction may be only
+    # a part ("number 12"), and nobody confirms it.
     stored = order["delivery_address"] or ""
     current = current_address(restaurant, stored)
     address = " ".join((extraction.get("address") or "").split()) or current
     if address != current:
-        stored = f"{address} ({labels['before']}: {current})"
+        stored = f"{address} ({labels['before']}: {current})" + stored[len(current):]
 
     details = f"{OWNER_LABELS[lang]['address']}: {address}"
     if session.note:
         details += order_flow.text("note_label", lang) + session.note
-    if session.note == (order["customer_note"] or "") and address == current:
-        return owner_commands.customer_text("change_none", lang, id=order_no, details=details)
+    if session.note.endswith("…"):
+        details += owner_commands.customer_text("note_cut", lang)
+    if extraction.get("remove_items"):
+        details += "\n" + owner_commands.customer_text("items_fixed", lang, id=order_no)
+    # Unchanged, and the owner knows: a message that failed is sent again.
+    if session.note == (order["customer_note"] or "") and address == current \
+            and order["update_notice"] != "failed":
+        return "" if quiet else owner_commands.customer_text("change_none", lang, id=order_no, details=details)
     if not db.amend_order(restaurant.id, order_no, session.note, stored):  # rejected meanwhile
         return order_status_text(restaurant, db.get_order(restaurant.id, order_no), lang)
     logger.info("%s order #%s changed by the customer.", restaurant.slug, order_no)
@@ -908,6 +917,9 @@ def handle_cancel(restaurant: tenants.Restaurant, sender: str, word_lang: str) -
             reply += "\n" + owner_commands.customer_text("owner_not_reached", lang, id=order_no)
         return reply
     order = db.get_order(restaurant.id, order_no)  # decided meanwhile or before
+    if order["status"] == db.ORDER_CANCELLED and order["update_notice"] == "failed" \
+            and not tell_owner_update(restaurant, order_no):
+        return owner_commands.customer_text("owner_not_reached", lang, id=order_no)
     if order["status"] == db.ORDER_ACCEPTED:
         return owner_commands.customer_text("too_late_to_cancel", lang, id=order_no)
     return order_status_text(restaurant, order, lang)
@@ -1133,31 +1145,59 @@ def typed_yes_is_stale(session: order_flow.Session, extraction: dict, sent_at) -
     return bool(sent_at) and int(sent_at) <= session.summary_at
 
 
-def open_sent_order(restaurant: tenants.Restaurant, sender: str, session: order_flow.Session):
+def open_sent_order(restaurant: tenants.Restaurant, sender: str):
     """
-    The order this customer sent recently and that is new or accepted, while
-    they have not started another one; else None.
+    The customer's newest order the kitchen may still change: not decided yet,
+    or accepted and probably not delivered. Else None.
     """
-    if session.cart or session.note or session.address:
-        return None
-    order = db.latest_order(restaurant.id, sender, RECENT_ORDER)
-    return order if order and order["status"] in (db.ORDER_NEW, db.ORDER_ACCEPTED) else None
+    order = db.latest_order(restaurant.id, sender, RECENT_ORDER, (db.ORDER_NEW, db.ORDER_ACCEPTED))
+    if order and order["status"] == db.ORDER_ACCEPTED:
+        eta = timedelta(minutes=order["eta_minutes"]) if order["eta_minutes"] else DEFAULT_ETA
+        if datetime.now(timezone.utc) > datetime.fromisoformat(order["status_updated_at"]) + eta + LATE_MARGIN:
+            return None
+    return order
+
+
+def is_another_order(session: order_flow.Session) -> bool:
+    """Has the customer started another order after the one already sent?"""
+    return bool(session.cart or session.new_order)
 
 
 def interpret(restaurant: tenants.Restaurant, session: order_flow.Session, incoming: str, sent_order) -> dict:
     """Claude's interpretation of one message (forced tool use -> always valid structure)."""
     if anthropic_client is None:
         raise RuntimeError("ANTHROPIC_API_KEY is not set.")
-    context = sent_order and {"note": sent_order["customer_note"],
-                              "address": current_address(restaurant, sent_order["delivery_address"])}
+    context = None if sent_order is None or is_another_order(session) else {
+        "note": sent_order["customer_note"],
+        "address": current_address(restaurant, sent_order["delivery_address"])}
     return order_flow.extract(anthropic_client, CLAUDE_MODEL, restaurant.menu, session, incoming,
                               on_usage=usage_logger(restaurant), sent_order=context)
 
 
-def changes_sent_order(extraction: dict) -> bool:
-    """A note or address without a new order in the same message."""
-    return not extraction.get("add_items") and not extraction.get("wants_menu") \
-        and any(extraction.get(k) for k in ("note", "remove_notes", "address"))
+def apply_to_sent_order(restaurant: tenants.Restaurant, sent: dict, session: order_flow.Session,
+                        extraction: dict, message: str, lang: str, closed: bool = False):
+    """
+    Which part of a message is about the order already sent. Returns
+    (text for the customer or "", True if nothing else is left to handle).
+
+    - Nothing new started: note, address and item removals are about it.
+    - Another order started (products, "I'd like to order again", a cart):
+      the message is about that one. Only an allergy goes to both: the kitchen
+      is cooking for the same person.
+    """
+    products = [i for i in extraction.get("add_items") or [] if i.get("id") in restaurant.menu_by_id]
+    another = bool(is_another_order(session) or extraction.get("new_order") or (products and not closed))
+    if not another:
+        if not any(extraction.get(k) for k in ("note", "remove_notes", "address", "remove_items")):
+            return "", False
+        return amend_sent_order(restaurant, sent, extraction, message, lang), True
+    replies = []
+    allergies = [n for n in order_flow.note_list(extraction) if order_flow.is_allergy(n)]
+    if allergies:
+        replies.append(amend_sent_order(restaurant, sent, {"note": allergies}, message, lang, quiet=True))
+    if extraction.get("remove_items") and not session.cart:
+        replies.append(owner_commands.customer_text("items_fixed", lang, id=sent["order_no"]))
+    return "\n".join(r for r in replies if r), False
 
 
 def handle_message(restaurant: tenants.Restaurant, sender: str, incoming: str,
@@ -1206,16 +1246,20 @@ def handle_message(restaurant: tenants.Restaurant, sender: str, incoming: str,
         logger.info("Message outside working hours (%s).", restaurant.slug)
         body = msg("closed", lang, open=wh.get("open"), close=wh.get("close"))
         session = load_session(restaurant, sender, lang)
-        sent = None if reply_id else open_sent_order(restaurant, sender, session)
+        sent = None if reply_id else open_sent_order(restaurant, sender)
         if sent:
             try:
                 extraction = interpret(restaurant, session, incoming, sent)
             except Exception as exc:
                 logger.error("Claude extraction error (%s): %s", restaurant.slug, exc)
                 return [{"body": msg("error", lang) + "\n" + order_status_text(restaurant, sent, lang)}]
-            if changes_sent_order(extraction):
-                return [{"body": amend_sent_order(restaurant, sent, extraction, incoming,
-                                                  normalize_lang(extraction.get("language") or lang))}]
+            if extraction.get("language") in SUPPORTED_LANGS:
+                lang = extraction["language"]
+            answer, _ = apply_to_sent_order(restaurant, sent, session, extraction, incoming, lang, closed=True)
+            if answer:
+                if extraction.get("add_items"):
+                    answer += "\n" + msg("closed", lang, open=wh.get("open"), close=wh.get("close"))
+                return [{"body": answer}]
         order = db.latest_order(restaurant.id, sender, RECENT_ORDER)
         if order:  # ordered shortly before closing and asks about it now
             body = order_status_text(restaurant, order, lang) + "\n" + body
@@ -1260,21 +1304,29 @@ def handle_message(restaurant: tenants.Restaurant, sender: str, incoming: str,
         db.save_flow_state(restaurant.id, sender, session.to_dict())
         return [reply_part(restaurant, session, answer, now)]
 
+    lead = []  # an answer about the order already sent, before the one about this order
     if selection:
         extraction = tap_extraction(selection, session.lang)
     else:
-        sent = open_sent_order(restaurant, sender, session)
+        sent = open_sent_order(restaurant, sender)
         try:
             extraction = interpret(restaurant, session, incoming, sent)
         except Exception as exc:
             logger.error("Claude extraction error (%s): %s", restaurant.slug, exc)
             return [{"body": msg("error", session.lang)}]
-        if sent and changes_sent_order(extraction):
-            remember_customer_message(restaurant, sender, incoming)
-            return [{"body": amend_sent_order(restaurant, sent, extraction, incoming,
-                                              normalize_lang(extraction.get("language") or session.lang))}]
         if sent:
-            extraction = {**extraction, "remove_notes": []}  # they number the sent order's notes
+            started = is_another_order(session)
+            lang = extraction.get("language") if extraction.get("language") in SUPPORTED_LANGS else session.lang
+            answer, done = apply_to_sent_order(restaurant, sent, session, extraction, incoming, lang)
+            if done:
+                if extraction.get("wants_menu"):
+                    answer += owner_commands.customer_text("new_order_hint", lang)
+                remember_customer_message(restaurant, sender, incoming)
+                return [{"body": answer}]
+            lead = [{"body": answer}] if answer else []
+            if not started:  # numbers and removals were about the sent order
+                extraction = {**extraction, "remove_notes": [], "remove_items": []}
+            session.new_order = session.new_order or bool(extraction.get("new_order"))
 
     if not selection and typed_yes_is_stale(session, extraction, sent_at):
         # e.g. "noch 3 Döner" and "ja" sent back to back: the "ja" answered
@@ -1290,20 +1342,20 @@ def handle_message(restaurant: tenants.Restaurant, sender: str, incoming: str,
         db.save_flow_state(restaurant.id, sender, session.to_dict())
         # Greet in the language Claude just detected, not the first guess.
         greeting = welcome_text(restaurant, session.lang) if is_new else ""
-        if not session.cart and not extraction.get("wants_menu") \
+        if not session.cart and not session.new_order and not extraction.get("wants_menu") \
                 and (extraction.get("off_topic") or extraction.get("answer") != "none"):
             # Nothing in the cart and nothing ordered: "wo bleibt mein Essen?",
             # "danke" or a second "ja" is about the order just sent.
             order = db.latest_order(restaurant.id, sender, RECENT_ORDER)
             if order:
-                return [{"body": order_status_text(restaurant, order, session.lang)
-                         + owner_commands.customer_text("new_order_hint", session.lang)}]
+                return lead + [{"body": order_status_text(restaurant, order, session.lang)
+                                + owner_commands.customer_text("new_order_hint", session.lang)}]
         if order_flow.menu_only(extraction) \
                 or (not session.cart and (is_new or extraction.get("wants_menu"))):
             # e.g. "Hallo" or "Speisekarte": greet (if new) and show the
             # categories, all in one list message.
-            return [categories_part(restaurant, session.lang, 1, greeting, pdf=True)]
-        return [reply_part(restaurant, session, answer, now, greeting)]
+            return lead + [categories_part(restaurant, session.lang, 1, greeting, pdf=True)]
+        return lead + [reply_part(restaurant, session, answer, now, greeting)]
 
     # Customer said "yes" to the summary. Defensive re-check in code before saving.
     order = order_flow.order_for_storage(menu, session, now)
@@ -1326,7 +1378,7 @@ def handle_message(restaurant: tenants.Restaurant, sender: str, incoming: str,
         logger.error("Owner of %s was NOT notified about order #%s.", restaurant.slug, order_no)
     db.schedule_followup(restaurant.id, order_no, db.FOLLOWUP_REMIND_OWNER, REMIND_OWNER_AFTER)
 
-    return [{"body": answer}]
+    return lead + [{"body": answer}]
 
 
 # ---------------------------------------------------------------------------

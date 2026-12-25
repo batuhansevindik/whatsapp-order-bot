@@ -226,6 +226,17 @@ CUSTOMER_TEXTS = {
         "en": "\nThe order is already being prepared. If it is important (e.g. an allergy), please call the "
               "restaurant directly.",
     },
+    "items_fixed": {
+        "de": "Artikel einer gesendeten Bestellung (#{id}) kann ich nicht ändern. "
+              "Bitte rufen Sie dafür direkt im Restaurant an.",
+        "tr": "Gönderilmiş siparişteki (#{id}) ürünleri değiştiremiyorum. Bunun için lütfen restoranı arayın.",
+        "en": "I cannot change the items of an order already sent (#{id}). Please call the restaurant for that.",
+    },
+    "note_cut": {
+        "de": "\nDie Anmerkung ist zu lang und wurde gekürzt. Für den Rest rufen Sie bitte im Restaurant an.",
+        "tr": "\nNot çok uzun olduğu için kısaltıldı. Kalanı için lütfen restoranı arayın.",
+        "en": "\nThe note is too long and was shortened. Please call the restaurant about the rest.",
+    },
     "owner_not_reached": {
         "de": "⚠️ Ihre Nachricht zu Bestellung #{id} hat das Restaurant nicht erreicht. "
               "Bitte rufen Sie direkt dort an.",

@@ -362,9 +362,12 @@ it was not confirmed.
 
 A customer can cancel until the owner decides; a later "accept" is refused. A
 note or address sent after confirming (within 3 hours, without new products) is
-stored in the order, also when it is already accepted; then the customer is
-told to call the restaurant if it is important. A changed address keeps the old
-one in brackets, so a partial correction never loses the street.
+stored in the order; once accepted, until the ETA plus 30 minutes, and the
+customer is told to call the restaurant if it is important. A changed address
+keeps the earlier ones in brackets, so a partial correction never loses the
+street. Items of a sent order cannot be changed: the bot says so. If the
+customer is already placing another order, notes belong to that one, but an
+allergy goes to both.
 
 The owner is told each time: free-form while their 24-hour window is open,
 otherwise with the same template as a new order, marked in front of the items
