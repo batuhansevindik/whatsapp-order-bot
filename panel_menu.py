@@ -1,21 +1,23 @@
 """
-The owner's panel, menu part: products, sold out, the list of changes, undo.
+The owner's panel, menu part: products and what is sold out.
 The changes themselves are computed in menu_edit.py; login, session and form
 key come from panel.py, which adds these routes to its blueprint.
 """
 
 import re
-from datetime import datetime, timedelta, timezone
+from datetime import date, datetime
 
-from flask import g, request, url_for
+from flask import g, request
 
 import allergens
+import campaign_edit
 import campaigns
 import db
 import menu_edit
-import opening_hours
 import order_flow
 import tenants
+from panel_changes import campaign_text
+from panel_changes import text as change_text
 
 TEXTS = {
     "tab_status": {"tr": "Durum", "de": "Status", "en": "Status"},
@@ -36,13 +38,6 @@ TEXTS = {
         "de": "Das Menü-PDF zeigt die alte Speisekarte und wird nicht mehr gesendet. Für ein neues PDF "
               "melden Sie sich bitte bei uns.",
         "en": "The menu PDF shows the old menu and is no longer sent. Please contact us for a new PDF."},
-    "changes": {"tr": "Son değişiklikler", "de": "Letzte Änderungen", "en": "Latest changes"},
-    "no_changes": {"tr": "Henüz değişiklik yok.", "de": "Noch keine Änderungen.", "en": "No changes yet."},
-    "changes_hint": {"tr": "Yalnızca menüdeki en son değişiklik geri alınabilir. Onu geri alınca sıra bir öncekine gelir.",
-                     "de": "Rückgängig geht nur mit der letzten Änderung der Speisekarte, danach mit der davor.",
-                     "en": "Only the latest change of the menu can be undone, then the one before it."},
-    "undone": {"tr": "Geri alındı", "de": "Rückgängig gemacht", "en": "Undone"},
-    "done_undone": {"tr": "Geri alındı: {change}", "de": "Rückgängig gemacht: {change}", "en": "Undone: {change}"},
     # Sold out
     "on_sale": {"tr": "Satışta", "de": "Im Verkauf", "en": "On sale"},
     "off_today": {"tr": "Bugün yok", "de": "Heute aus", "en": "Out today"},
@@ -75,13 +70,7 @@ TEXTS = {
     "allergens_are_right": {"tr": "İşaretli alerjenler yeni hali için de doğru",
                             "de": "Die Allergene stimmen auch für die neue Fassung",
                             "en": "The allergens are right for the new version too"},
-    "in_campaign": {"tr": "Kampanya: {names}", "de": "Aktion: {names}", "en": "Campaign: {names}"},
-    "campaign_off": {"tr": "{name} (kapalı)", "de": "{name} (ausgeschaltet)", "en": "{name} (switched off)"},
-    "bundle_price": {"tr": "{name} {price} (ayrı ayrı {regular})", "de": "{name} {price} (einzeln {regular})",
-                     "en": "{name} {price} (separately {regular})"},
     "choose": {"tr": "Seç", "de": "Bitte wählen", "en": "Choose"},
-    "nothing_changed": {"tr": "Değişiklik yok, menü aynı.", "de": "Nichts geändert, die Karte ist wie zuvor.",
-                        "en": "No change, the menu is as before."},
     "remove_item": {"tr": "Menüden kaldır", "de": "Von der Karte nehmen", "en": "Take off the menu"},
     "remove_hint": {"tr": "Ürün menüden çıkar. \"Son değişiklikler\"den geri alabilirsin.",
                     "de": "Das Produkt verschwindet von der Karte. Unter „Letzte Änderungen“ können Sie es zurückholen.",
@@ -89,26 +78,6 @@ TEXTS = {
     "remove_campaigns": {"tr": "Yalnızca bu ürünle çalışan kampanya da silinir.",
                          "de": "Eine Aktion, die ohne dieses Produkt nicht geht, wird mit gelöscht.",
                          "en": "A campaign that does not work without this product is deleted too."},
-    # The list of changes
-    "log_added": {"tr": "{name} eklendi, {price}", "de": "{name} hinzugefügt, {price}", "en": "{name} added, {price}"},
-    "log_removed": {"tr": "{name} kaldırıldı", "de": "{name} entfernt", "en": "{name} removed"},
-    "log_changed": {"tr": "{name}: {what}", "de": "{name}: {what}", "en": "{name}: {what}"},
-    "log_name": {"tr": "ad {old} → {new}", "de": "Name {old} → {new}", "en": "name {old} → {new}"},
-    "log_price": {"tr": "fiyat {old} → {new}", "de": "Preis {old} → {new}", "en": "price {old} → {new}"},
-    "log_category": {"tr": "kategori {old} → {new}", "de": "Kategorie {old} → {new}", "en": "category {old} → {new}"},
-    "log_variants": {"tr": "seçenekler {old} → {new}", "de": "Varianten {old} → {new}", "en": "options {old} → {new}"},
-    "log_allergens": {"tr": "alerjenler {old} → {new}", "de": "Allergene {old} → {new}", "en": "allergens {old} → {new}"},
-    "log_min_order": {"tr": "Minimum tutar {old} → {new}", "de": "Mindestbestellwert {old} → {new}",
-                      "en": "Minimum order {old} → {new}"},
-    "log_campaigns_off": {"tr": "Artık ucuz olmadığı için kapanan kampanya: {names}",
-                          "de": "Aktion ausgeschaltet, weil sie nicht mehr günstiger ist: {names}",
-                          "en": "Campaign switched off, it is no longer cheaper: {names}"},
-    "log_campaigns_removed": {"tr": "Silinen kampanya: {names}", "de": "Gelöschte Aktion: {names}",
-                              "en": "Deleted campaign: {names}"},
-    "log_campaigns_left": {"tr": "Şu kampanyadan da çıktı: {names}", "de": "Auch aus dieser Aktion entfernt: {names}",
-                           "en": "Taken out of this campaign too: {names}"},
-    "nothing": {"tr": "yok", "de": "keine", "en": "none"},
-    "unknown": {"tr": "bilinmiyor", "de": "unbekannt", "en": "unknown"},
     # Refused (menu_edit.Refused)
     "error_name": {"tr": "Kaydedilmedi: Ürünün adını yaz.", "de": "Nicht gespeichert: Bitte einen Namen eingeben.",
                    "en": "Not saved: enter a name."},
@@ -138,9 +107,6 @@ TEXTS = {
         "tr": "Henüz kaydedilmedi: Ad veya seçenekler değişti. Alerjenlere bak, doğruysa onayla.",
         "de": "Noch nicht gespeichert: Name oder Varianten sind neu. Bitte die Allergene prüfen und bestätigen.",
         "en": "Not saved yet: the name or the options are new. Check the allergens and confirm them."},
-    "error_undo": {"tr": "Geri alınmadı: Menü bu arada yine değişti. Son değişikliklere bak.",
-                   "de": "Nicht rückgängig gemacht: Die Karte wurde inzwischen wieder geändert. Siehe Letzte Änderungen.",
-                   "en": "Not undone: the menu was changed again meanwhile. See the latest changes."},
     "error_allergens_both": {"tr": "Kaydedilmedi: Hem alerjen hem \"Hiçbiri yok\" işaretli.",
                              "de": "Nicht gespeichert: Allergene und „Keine davon“ sind beide angekreuzt.",
                              "en": "Not saved: allergens and \"None of them\" are both ticked."},
@@ -157,7 +123,6 @@ TEXTS = {
 
 GROUPS = (("other_group", [c for c in allergens.NAMES if c not in allergens.GLUTEN + allergens.NUTS]),
           ("gluten_group", allergens.GLUTEN), ("nuts_group", allergens.NUTS))
-DOUBLE_TAP = timedelta(minutes=2)  # the phone may only show the answer to the second tap
 SALE_STATES = ("on_sale", "off_today", "off_open")
 
 
@@ -204,64 +169,16 @@ def menu_view(restaurant: tenants.Restaurant, lang: str) -> list:
     return shown
 
 
-def _names(rules: list, lang: str) -> str:
-    return ", ".join(r.get(lang) or r["de"] for r in rules)
-
-
-def describe(change: dict, menu: dict, lang: str) -> str:
-    """One line of the list of changes, from the stored old and new values."""
-    kind, d = change["kind"], change["details"]
-
-    def shown(field, value):
-        if field in ("price", "min_order"):
-            return order_flow.money(menu, value, lang)
-        if field == "category":
-            return order_flow.category_name(menu, value, lang)
-        if field == "variants":
-            return " / ".join(value) or text("nothing", lang)
-        if field == "allergens":
-            return text("unknown", lang) if value is None else allergens.names(value, lang) or text("nothing", lang)
-        return value
-
-    def pair(field, old, new):
-        return text("log_" + field, lang, old=shown(field, old), new=shown(field, new))
-
-    if kind == "hours":
-        times = [" – ".join(d[k]) if d[k] else _CLOSED[lang] for k in ("old", "new")]
-        return f"{opening_hours.weekday_name(d['weekday'], lang)}: {times[0]} → {times[1]}"
-    if kind == "min_order":
-        return pair(kind, d["old"], d["new"])
-    if kind == "changed":
-        line = text("log_changed", lang, name=d["name"], what="; ".join(pair(f, *v) for f, v in d["fields"].items()))
-    else:
-        line = text("log_" + kind, lang, name=d["name"], price=shown("price", d["price"]))
-    for key in ("campaigns_off", "campaigns_removed", "campaigns_left"):
-        if d.get(key):
-            line += ". " + text("log_" + key, lang, names=_names(d[key], lang))
-    if d.get("bundles"):  # their price stayed: the owner should see what the discount is now
-        line += ". " + text("in_campaign", lang, names=", ".join(bundle_text(b, menu, lang) for b in d["bundles"]))
-    return line
-
-
-def bundle_text(bundle: dict, menu: dict, lang: str) -> str:
-    name = _names([bundle["names"]], lang)
-    if not bundle["active"]:
-        return text("campaign_off", lang, name=name)
-    return text("bundle_price", lang, name=name, **{
-        k: order_flow.money(menu, bundle[k], lang) for k in ("price", "regular")})
-
-
-def campaigns_text(menu: dict, item_id: int, lang: str) -> str:
+def campaigns_text(menu: dict, item_id: int, today: date, lang: str) -> str:
     """The campaigns a product is part of, for its form ("" = none)."""
-    shown = [bundle_text(b, menu, lang) for b in menu_edit.bundles_with(menu, item_id)]
+    shown = []
     for rule in menu_edit.campaigns_with(menu, item_id):
-        if rule.get("type") != "bundle":
-            name = campaigns.rule_name(rule, lang)
-            shown.append(name if rule.get("active") is not False else text("campaign_off", lang, name=name))
-    return text("in_campaign", lang, names=", ".join(shown)) if shown else ""
-
-
-_CLOSED = {"tr": "kapalı", "de": "geschlossen", "en": "closed"}
+        state = campaign_edit.state(rule, today)
+        name = campaigns.rule_name(rule, lang, menu)
+        shown.append(campaign_text(rule, menu, lang) if state == "is_on"
+                     else change_text("campaign_off", lang, name=name) if state == "is_off"
+                     else f"{name} ({change_text(state, lang)})")
+    return change_text("in_campaign", lang, names=", ".join(shown)) if shown else ""
 
 
 # ---------------------------------------------------------------------------
@@ -302,31 +219,18 @@ def values_from(form: dict) -> dict:
 # Pages
 # ---------------------------------------------------------------------------
 
-def add_routes(bp, logged_in, page, go, read_note, stored_pdf_url) -> None:
+def add_routes(bp, logged_in, page, go, changes, stored_pdf_url) -> None:
     """
     `logged_in`, `page`: see panel.create_blueprint. `go(endpoint, *note)`
-    redirects after a change, `read_note()` is what it left for the next page.
+    redirects after a change, `changes` (panel_changes.Changes) says there what was done.
     """
-    def change_text(change) -> str:
-        return describe(change, g.restaurant.menu, g.lang)
-
     @bp.get("/menu")
     @logged_in
     def menu():
         return menu_page()
 
     def menu_page(error: str = "", code: int = 200):
-        note, done, undo = read_note(), "", None
-        change = next((c for c in db.list_panel_changes(g.restaurant.id) if note[1:2] == [str(c["id"])]), None)
-        if note[0] == "same":
-            done = text("nothing_changed", g.lang)
-        elif change and note[0] == "undone":
-            done = text("done_undone", g.lang, change=change_text(change))
-        elif change:
-            done = change_text(change)
-            if change["undoable"]:
-                undo = {"action": url_for("panel.undo"), "fields": {"change": change["id"]}}
-        return page("menu", code, restaurant=g.restaurant, tab="menu", error=error, done=done, undo=undo,
+        return page("menu", code, restaurant=g.restaurant, tab="menu", error=error, **changes.confirmation(),
                     categories=menu_view(g.restaurant, g.lang),
                     some_missing=any(i.get("allergens") is None for i in g.restaurant.menu["items"]),
                     pdf_stopped=g.restaurant.pdf_stale and bool(stored_pdf_url(g.restaurant)))
@@ -354,7 +258,8 @@ def add_routes(bp, logged_in, page, go, read_note, stored_pdf_url) -> None:
                         for c in menu_edit.category_ids(g.restaurant.menu)],
             groups=[(key, [(c, re.sub(r" \(gluten\)", "", allergens.names([c], g.lang), flags=re.I)) for c in codes])
                     for key, codes in GROUPS],
-            in_campaign=campaigns_text(g.restaurant.menu, item_id, g.lang) if item else "")
+            in_campaign=campaigns_text(
+                g.restaurant.menu, item_id, datetime.now(g.restaurant.tz).date(), g.lang) if item else "")
 
     @bp.get("/menu/new")
     @logged_in
@@ -390,26 +295,15 @@ def add_routes(bp, logged_in, page, go, read_note, stored_pdf_url) -> None:
             g.restaurant = tenants.for_id(g.restaurant.id)  # the other phone may just have changed it
             found = menu_edit.find(g.restaurant.menu, item_id) if item_id is not None else None
             if refused.key == "error_gone" or item_id is not None and found is None:
-                removed = just_changed("removed", id=item_id) if form is None else None
+                removed = changes.just_changed("removed", id=item_id) if form is None else None
                 return go("panel.menu", "change", removed) if removed else menu_page("error_gone", 404)
             if form is None or refused.key == "error_changed":
                 form = form_of(found, g.lang)
             return item_page(found, form, refused.key, 400)
         if change_id is None:  # nothing left to do: often the second tap of a double tap
-            change_id = just_changed("changed", id=item_id) if item_id is not None else \
-                just_changed("added", name=menu_edit.clean(form["name"]))
+            change_id = changes.just_changed("changed", id=item_id) if item_id is not None else \
+                changes.just_changed("added", name=menu_edit.clean(form["name"]))
         return go("panel.menu", "change", str(change_id)) if change_id else go("panel.menu", "same")
-
-    def just_changed(kind, **details):
-        """The id (as text) of the menu's latest change, if it is this one and only just made."""
-        latest = next((c for c in db.list_panel_changes(g.restaurant.id) if c["undoable"]), None)
-        if latest and latest["kind"] == kind and just_now(latest["created_at"]) \
-                and all(latest["details"].get(k) == v for k, v in details.items()):
-            return str(latest["id"])
-        return None
-
-    def just_now(stamp) -> bool:
-        return datetime.now(timezone.utc) - datetime.fromisoformat(stamp) < DOUBLE_TAP
 
     @bp.post("/menu/<int:item_id>/sale")
     @logged_in
@@ -424,27 +318,8 @@ def add_routes(bp, logged_in, page, go, read_note, stored_pdf_url) -> None:
                                g.restaurant.schedule.end_of_day() if state == "off_today" else None)
         return go("panel.item", item_id=item_id)
 
-    @bp.get("/changes")
-    @logged_in
-    def changes():
-        rows = [{"id": c["id"], "text": change_text(c), "undone": bool(c["undone_at"]), "undoable": c["undoable"],
-                 "when": f"{datetime.fromisoformat(c['created_at']).astimezone(g.restaurant.tz):%d.%m. %H:%M}"}
-                for c in db.list_panel_changes(g.restaurant.id)]
-        return page("changes", restaurant=g.restaurant, tab="menu", changes=rows)
-
-    @bp.post("/undo")
-    @logged_in
-    def undo():
-        change = request.form.get("change", "")
-        undone = re.fullmatch(r"\d{1,15}", change, re.ASCII) and db.undo_menu_change(g.restaurant.id, int(change))
-        if not undone:  # the second tap of a double tap, or too late
-            undone = any(str(c["id"]) == change and c["undone_at"] and just_now(c["undone_at"])
-                         for c in db.list_panel_changes(g.restaurant.id))
-        return go("panel.menu", "undone", change) if undone else menu_page("error_undo", 400)
-
     @bp.get("/menu/<int:item_id>/remove")
     @bp.get("/menu/<int:item_id>/sale")
-    @bp.get("/undo")
     def reloaded_menu(item_id=None):
         """The address of a form's result page, opened again."""
         return go("panel.menu")

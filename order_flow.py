@@ -34,6 +34,7 @@ from typing import Optional
 
 import allergens
 import campaigns
+from amounts import money
 
 # ---------------------------------------------------------------------------
 # Stages
@@ -110,6 +111,7 @@ class Session:
     # products that left it, new names and prices, corrected allergens.
     left_cart: list = field(default_factory=list)
     cart_news: list = field(default_factory=list)
+    lost_discount: list = field(default_factory=list)  # [before, now]
     allergen_news: list = field(default_factory=list)
     # Products whose allergens the message being handled asks about, next to
     # something else ([] = the whole menu, None = no question).
@@ -453,6 +455,7 @@ TEXTS = {
         "tr": "Menüde değişti: {items}.\n",
         "en": "Changed on the menu: {items}.\n",
     },
+    "discount": {"de": "Rabatt", "tr": "İndirim", "en": "Discount"},
     "allergen_news": {
         "de": "Allergen-Angaben geändert:\n{items}\n",
         "tr": "Alerjen bilgisi değişti:\n{items}\n",
@@ -495,23 +498,6 @@ def _menu_index(menu: dict) -> dict:
 def sellable_items(menu: dict) -> list:
     """The products a customer can order now: the menu without what is sold out."""
     return [item for item in menu["items"] if int(item["id"]) not in menu.get("unavailable", ())]
-
-
-DEFAULT_CURRENCY = "EUR"
-
-
-def money(menu: dict, amount: float, lang: str = DEFAULT_LANG) -> str:
-    """
-    Format an amount for customers. EUR follows local habits: German and
-    Turkish write "7,50 €", English writes "€7.50". Other currencies fall back
-    to "7.50 XYZ".
-    """
-    currency = menu.get("currency", DEFAULT_CURRENCY)
-    if currency == "EUR":
-        if lang == "en":
-            return f"€{amount:.2f}"
-        return f"{amount:.2f}".replace(".", ",") + " €"
-    return f"{amount:.2f} {currency}"
 
 
 def line_name(menu: dict, line: CartLine) -> str:
@@ -691,13 +677,14 @@ def sync_menu_version(menu: dict, session: Session, old_menu: Optional[dict] = N
     stale = None not in (version, session.menu_version) and session.menu_version != version
     if version is not None:
         session.menu_version = version
-    session.left_cart, session.cart_news, session.allergen_news = [], [], []
+    session.left_cart, session.cart_news, session.lost_discount, session.allergen_news = [], [], [], []
     index, old = _menu_index(menu), _menu_index(old_menu) if stale and old_menu else {}
     changed = stale and bool(session.cart)
     if changed and all(line.id in old for line in session.cart):
         before, changed = _shown(old_menu, session, now), False
+        saved = price_cart(old_menu, session, now)["discount_total"]
     else:
-        before = None
+        before, saved = None, 0
     asked = next((line for line in session.cart
                   if (old or index).get(line.id, {}).get("variants") and not line.variant), None)
 
@@ -739,6 +726,12 @@ def sync_menu_version(menu: dict, session: Session, old_menu: Optional[dict] = N
             changed = True
             session.allergen_news += allergens.product_lines([item], session.lang) \
                 or [allergens.missing_line([item], session.lang)]
+    if saved and not session.left_cart:
+        # A campaign was lost, not only a price that made it save less.
+        campaigns_only = {**old_menu, "campaigns": menu.get("campaigns")}
+        saves = price_cart(menu, session, now)["discount_total"]
+        if saves < saved > price_cart(campaigns_only, session, now)["discount_total"]:
+            session.lost_discount = [saved, saves]  # they may have read it in an earlier cart
     return changed or before is not None and before != _shown(menu, session, now)
 
 
@@ -796,9 +789,11 @@ def menu_notice(menu: dict, session: Session) -> str:
     removed = session.left_cart + [index[i]["name"] for i in session.sold_out_removed if i in index]
     refused = [index[i]["name"] for i in session.sold_out_refused
                if i in index and i not in session.sold_out_removed]
+    cart_news = session.cart_news + ([text("discount", session.lang) + ": " + " → ".join(
+        money(menu, amount, session.lang) for amount in session.lost_discount)] if session.lost_discount else [])
     return "".join(text(key, session.lang, items=sep.join(items)) for key, sep, items in (
         ("sold_out_removed", ", ", removed), ("sold_out_refused", ", ", refused),
-        ("cart_news", ", ", session.cart_news), ("allergen_news", "\n", session.allergen_news)) if items)
+        ("cart_news", ", ", cart_news), ("allergen_news", "\n", session.allergen_news)) if items)
 
 
 def reconcile_menu(menu: dict, session: Session, now: Optional[datetime] = None) -> Optional[str]:
@@ -1049,8 +1044,8 @@ def _prompt_for(menu: dict, session: Session, now: Optional[datetime] = None) ->
             drink_hint = text("drink_hint", lang, options=", ".join(
                 f"{d['name']} {money(menu, d['price'], lang)}" for d in drinks))
             hint = campaigns.free_item_hint(menu, session.cart, now)
-            if hint and set(map(int, hint["item_ids"])) - set(menu.get("unavailable", ())):
-                drink_hint += text("free_item_hint", lang, name=campaigns.rule_name(hint, lang))
+            if hint:
+                drink_hint += text("free_item_hint", lang, name=campaigns.rule_name(hint, lang, menu))
         if not session.note:
             note_hint = text("note_hint", lang)
         cancel = text("cancel_hint", lang)

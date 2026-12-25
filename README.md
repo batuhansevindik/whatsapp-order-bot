@@ -266,7 +266,7 @@ The menu page:
   mean other food, so the allergens entered before have to be confirmed for it.
 - **Undo:** every change of the menu is a new menu version. "Latest changes" lists
   what was changed and makes the version before active again, step by step.
-- **Campaigns:** a bundle that is no longer cheaper than its products is switched
+- **Campaigns of a changed product:** a bundle that is no longer cheaper than its products is switched
   off. A removed product leaves its campaigns. The owner is told both, and after a
   price change what each bundle costs next to its products.
 - **Menu PDF:** it is only sent while the menu is the one it was made for, also after an
@@ -277,8 +277,27 @@ The menu page:
   `admin.py export-menu` prints the menu with them; that file, changed, can be imported
   as long as the owner changes nothing in between.
 
-Campaigns, the savings summary and new categories follow; until then they are changed
-with `admin.py`.
+The campaign page adds, changes, switches on or off and deletes campaigns (see
+"Campaigns"), with weekdays and a last day:
+
+- A bundle must be cheaper than its products. A discount that can be more than half
+  has to be confirmed. At most 20 campaigns.
+- Customers see a name written from the rule ("2 Döner + 1 Ayran für 15,00 €"). A name
+  from the menu file stays until the campaign itself is changed.
+- Campaigns that are valid at the same time add up, but each product counts for one bundle
+  or free item only, in the combination that is cheapest for the customer. The check for more
+  than half off looks at all of them together.
+- A campaign that could never count (its days and dates do not fit) is refused, and so is
+  the same campaign twice.
+- A change counts from the customer's next message. Whoever is at the summary sees the
+  new total before ordering. "Latest changes" can undo it.
+
+The summary page shows the accepted orders of this and the last month, their total and the
+commission a platform would have taken for them. It is an estimate: total × rate, with the
+costs of the bot not deducted. The rate is 14 % at first (Lieferando, own delivery; 30 % with
+their couriers, 2025). The owner can change it there, or `admin.py set ... commission_rate=30`.
+
+New categories are added with the menu file.
 
 The bot hides login links in its own log. If a proxy in front of it keeps an access
 log, hide `/panel/login/...` there too: until it is used or 10 minutes old, whoever
@@ -379,11 +398,13 @@ against the subtotal before discounts, and the order is stored with
 |---|---|
 | `bundle` | The listed items together cost `price`; applied as often as the cart allows, variants don't matter |
 | `free_item` | From `min_subtotal`, the cheapest of `item_ids` in the cart is free. The drink question mentions it |
-| `percent` | `percent` off what is left after the rules above, optionally from `min_subtotal` |
+| `percent` | `percent` off what is left after bundles and free items, optionally from `min_subtotal` |
 
-Every rule can also have `days` (`mon` … `sun`, restaurant time zone),
+Without `name`, customers see one written from the rule. Every rule can also have `days` (`mon` … `sun`, restaurant time zone),
 `valid_from` / `valid_until` (`YYYY-MM-DD`, inclusive) and `active: false`.
-Rules apply in file order. Mistakes (unknown item id, bundle price not below
+Each unit counts for one bundle or free item; if several fit, the customer gets the cheapest
+combination. The order in the file does not matter. Weekdays and dates change at midnight,
+also during a night shift. Mistakes (unknown item id, bundle price not below
 the regular price, …) stop the menu import. If a discount changes between the
 summary and the customer's "yes" (e.g. a Monday discount at midnight), the bot
 shows the new summary and asks again.
@@ -662,8 +683,7 @@ uses its own temporary database.
   menu at order time. Inspect with `sqlite3 data/bot.db "SELECT * FROM orders"`.
 - At most 20 units per order line are accepted.
 - Logs never contain customer phone numbers, only a short hash.
-- Not built yet: owner panel (the admin CLI replaces it for now), per-customer
-  data deletion.
+- Not built yet: per-customer data deletion.
 - All external calls (Meta, Anthropic) are wrapped in error handling; a
   failure returns a polite message to the customer rather than crashing
   the server.

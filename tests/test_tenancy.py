@@ -57,7 +57,7 @@ TENANT_FUNCTIONS = [
     "list_closures", "remove_closure", "set_unavailable", "set_available", "get_unavailable",
     "extend_pause", "create_panel_login", "end_panel_sessions",
     "change_menu", "log_panel_change", "list_panel_changes", "undo_menu_change", "menu_edited_in_panel",
-    "get_menu", "set_pdf_version",
+    "get_menu", "accepted_orders", "set_pdf_version",
 ]
 
 
@@ -359,6 +359,16 @@ def test_panel_changes_are_per_restaurant(b):
     assert not db.undo_menu_change(b, change) and db.menu_edited_in_panel(RID)
     db.log_panel_change(b, "min_order", {"old": 1, "new": 2})
     assert len(db.list_panel_changes(RID)) == 1
+
+
+def test_accepted_orders_are_per_restaurant(b):
+    now = db._now()
+    for restaurant_id, total in ((RID, 10), (b, 20), (b, 30)):
+        n = db.save_order(restaurant_id, "+49170", [{"menu_item_id": 1, "name": "x", "quantity": 1, "unit_price": total}],
+                          "x", "", total, "EUR", "de")
+        db.set_order_status(restaurant_id, n, db.ORDER_ACCEPTED, 30)
+    span = (now - timedelta(minutes=1), now + timedelta(minutes=1))
+    assert db.accepted_orders(RID, *span) == (1, 10) and db.accepted_orders(b, *span) == (2, 50)
 
 
 def test_panel_logins_and_sessions_are_per_restaurant(b):

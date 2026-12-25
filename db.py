@@ -26,7 +26,7 @@ DEFAULT_DB_PATH = os.path.join(os.path.dirname(os.path.abspath(__file__)), "data
 
 _db_path = os.environ.get("DB_PATH") or DEFAULT_DB_PATH
 
-SCHEMA_VERSION = 8
+SCHEMA_VERSION = 9
 
 SCHEMA = """
 CREATE TABLE IF NOT EXISTS restaurants (
@@ -45,6 +45,7 @@ CREATE TABLE IF NOT EXISTS restaurants (
     owner_template_name TEXT,                      -- approved Meta utility template for new orders
     owner_template_lang TEXT,                      -- its language code, e.g. "de" or "tr"
     meta_access_token   TEXT,                      -- optional own token (number in the restaurant's own WABA)
+    commission_rate     REAL NOT NULL DEFAULT 14,  -- percent of a delivery platform, for the savings in the panel
     owner_notify        TEXT NOT NULL DEFAULT 'whatsapp',  -- whatsapp; panel reserved for the owner panel
     owner_last_inbound_at TEXT,                    -- owner's last message: opens WhatsApp's 24 h window
     active              INTEGER NOT NULL DEFAULT 1,
@@ -233,7 +234,7 @@ CREATE INDEX IF NOT EXISTS idx_inbox_status ON inbox(status, id);
 RESTAURANT_FIELDS = (
     "slug", "name", "owner_phone", "owner_lang", "timezone", "currency", "min_order",
     "open_time", "close_time", "pdf_url", "owner_template_name", "owner_template_lang",
-    "meta_access_token", "owner_notify", "active",
+    "meta_access_token", "owner_notify", "active", "commission_rate",
 )
 
 
@@ -358,6 +359,8 @@ def _migrate_v2(conn) -> None:
         conn.execute("ALTER TABLE restaurants ADD COLUMN pdf_menu_version INTEGER")
         conn.execute("UPDATE restaurants SET pdf_menu_version = "
                      "(SELECT version FROM menus WHERE restaurant_id = restaurants.id AND is_active = 1)")
+    if "commission_rate" not in columns("restaurants"):
+        conn.execute("ALTER TABLE restaurants ADD COLUMN commission_rate REAL NOT NULL DEFAULT 14")
     if "phone_number_id" not in columns("restaurant_senders"):
         conn.execute("ALTER TABLE restaurant_senders ADD COLUMN phone_number_id TEXT")
     conn.execute("CREATE UNIQUE INDEX IF NOT EXISTS idx_senders_phone_number_id "
@@ -742,7 +745,9 @@ def change_menu(restaurant_id: int, change):
                        coalesce((SELECT max(i.menu_item_id) FROM order_items AS i JOIN orders AS o
                                  ON o.id = i.order_id WHERE o.restaurant_id = ?), 0))
             """, (restaurant_id, restaurant_id)).fetchone()[0]
-        result = change(json.loads(base["json"]), used + 1)
+        currency = conn.execute("SELECT currency FROM restaurants WHERE id = ?", (restaurant_id,)).fetchone()[0]
+        # The setting counts, whatever the file said: the change is described in this currency.
+        result = change({**json.loads(base["json"]), "currency": currency}, used + 1)
         if result is None:
             return None
         menu, kind, details = result
@@ -768,7 +773,7 @@ def list_panel_changes(restaurant_id: int, limit: int = 50) -> list:
     with connect() as conn:
         rows = conn.execute(
             """
-            SELECT c.id, c.created_at, c.kind, c.details, c.undone_at,
+            SELECT c.id, c.created_at, c.kind, c.details, c.undone_at, c.base_version,
                    c.undone_at IS NULL AND m.version IS NOT NULL AS undoable
             FROM panel_changes AS c LEFT JOIN menus AS m ON m.restaurant_id = c.restaurant_id
                  AND m.version = c.menu_version AND m.is_active = 1
@@ -1119,6 +1124,15 @@ def pending_order_nos(restaurant_id: int) -> list:
             "SELECT order_no FROM orders WHERE restaurant_id = ? AND status = ? ORDER BY order_no",
             (restaurant_id, ORDER_NEW),
         )]
+
+
+def accepted_orders(restaurant_id: int, start: datetime, end: datetime) -> tuple:
+    """(number, sum of the totals) of the accepted orders placed from `start` until before `end` (aware)."""
+    first, last = (moment.astimezone(timezone.utc).isoformat(timespec="seconds") for moment in (start, end))
+    with connect() as conn:
+        return tuple(conn.execute(
+            "SELECT count(*), coalesce(sum(total), 0) FROM orders WHERE restaurant_id = ? AND status = ? "
+            "AND created_at >= ? AND created_at < ?", (restaurant_id, ORDER_ACCEPTED, first, last)).fetchone())
 
 
 def latest_order(restaurant_id: int, phone: str, max_age: timedelta, statuses: tuple = ()):

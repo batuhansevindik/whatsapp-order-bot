@@ -9,9 +9,9 @@
 </head>
 <body>
 {% block header %}<header class="calm"><div><p>{{ restaurant.name if restaurant else '' }}</p><h1>{% block heading %}{{ t('title') }}{% endblock %}</h1></div></header>{% endblock %}
-{% if tab %}<nav><a href="{{ url_for('panel.status') }}"{% if tab == 'status' %} aria-current="page"{% endif %}>{{ t('tab_status') }}</a><a href="{{ url_for('panel.menu') }}"{% if tab == 'menu' %} aria-current="page"{% endif %}>{{ t('tab_menu') }}</a></nav>{% endif %}
+{% if tab %}<nav>{% for name in ('status', 'menu', 'campaigns', 'summary') %}<a href="{{ url_for('panel.' + name) }}"{% if tab == name %} aria-current="page"{% endif %}>{{ t('tab_' + name) }}</a>{% endfor %}</nav>{% endif %}
 <main>
-{% if error %}<p class="note bad" role="alert">{{ t(error) }}</p>{% endif %}
+{% if error %}<p class="note bad" role="alert">{{ t(error, **(error_values or {})) }}</p>{% endif %}
 {% block main %}{% endblock %}
 {% if done %}<div class="toast"><p role="status">{{ done }}</p>{% if undo %}<form method="post" action="{{ undo.action }}"><input type="hidden" name="key" value="{{ form_key }}">{% for name, value in undo.fields.items() %}<input type="hidden" name="{{ name }}" value="{{ value }}">{% endfor %}<button>{{ t('undo') }}</button></form>{% endif %}</div>{% endif %}
 </main>

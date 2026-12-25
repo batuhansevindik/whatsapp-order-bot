@@ -30,7 +30,10 @@ from flask import Blueprint, abort, g, make_response, redirect, render_template,
 import db
 import opening_hours
 import order_flow
+import panel_campaigns
+import panel_changes
 import panel_menu
+import panel_summary
 import tenants
 from panel_menu import amount_text, parse_amount
 
@@ -153,7 +156,8 @@ TEXTS = {
                         "en": "Not saved: enter an amount between 0 and 200, e.g. 12.50."},
 }
 
-TEXTS.update(panel_menu.TEXTS)
+for part in (panel_changes, panel_menu, panel_campaigns, panel_summary):
+    TEXTS.update(part.TEXTS)
 
 DONE = ("paused", "closed", "removed", "resumed", "hours", "min_order")
 
@@ -309,7 +313,7 @@ def create_blueprint(closed_text, base_url: str, stored_pdf_url) -> Blueprint:
 
     def page(template: str, status: int = 200, lang: str = None, **values):
         lang = lang or g.lang
-        return render_template(f"panel/{template}.html", lang=lang, t=lambda key: text(key, lang),
+        return render_template(f"panel/{template}.html", lang=lang, t=lambda key, **fmt: text(key, lang, **fmt),
                                form_key=g.get("form_key", ""), **values), status
 
     def owner_lang(restaurant) -> str:
@@ -530,5 +534,8 @@ def create_blueprint(closed_text, base_url: str, stored_pdf_url) -> Blueprint:
             db.log_panel_change(g.restaurant.id, "min_order", {"old": g.restaurant.min_order, "new": amount})
         return done("min_order")
 
-    panel_menu.add_routes(bp, logged_in, page, go, read_note, stored_pdf_url)
+    changes = panel_changes.Changes(bp, logged_in, page, go, read_note)
+    panel_menu.add_routes(bp, logged_in, page, go, changes, stored_pdf_url)
+    panel_campaigns.add_routes(bp, logged_in, page, go, changes)
+    panel_summary.add_routes(bp, logged_in, page, go, read_note)
     return bp
