@@ -389,6 +389,7 @@ def create_blueprint(closed_text, base_url: str, stored_pdf_url) -> Blueprint:
 
     @bp.before_request
     def refuse_huge_forms():
+        request.max_content_length = FORM_MAX_BYTES  # also counts a body sent without its length
         if (request.content_length or 0) > FORM_MAX_BYTES:
             abort(413)
 

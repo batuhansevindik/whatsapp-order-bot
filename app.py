@@ -98,6 +98,9 @@ DEFAULT_ETA = timedelta(minutes=60)
 LATE_MARGIN = timedelta(minutes=30)
 
 app = Flask(__name__)
+# Anyone can send to the webhook, and its body is read before the signature can
+# be checked. Meta's payloads have at most 3 MB; the panel has its own, smaller limit.
+app.config["MAX_CONTENT_LENGTH"] = 4 * 1024 * 1024
 
 # Anthropic client (leave None if no key; checked at call time). A short
 # timeout: one worker handles messages one by one, so a hanging call must not
