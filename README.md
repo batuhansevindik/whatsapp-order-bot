@@ -27,8 +27,9 @@ A full order placed in German — the bot auto-detects the language and replies 
   delivery address. The summary offers a drink (if none is in the cart) and
   takes an optional kitchen note ("no onions") typed right there, so neither
   costs an extra message. A note given earlier, at any point of the order, is
-  kept too; later notes are added to it and only an explicit correction
-  replaces it.
+  kept too; later notes are added to it. A correction ("with onions after all")
+  takes out only the note it is about, and an allergy note stays unless the
+  customer's own message mentions the allergy.
 - Shows the menu as tappable WhatsApp list messages: categories first, then the
   products of a category with their price. A tapped product goes straight into
   the cart; typing the order in free text keeps working.
@@ -48,6 +49,8 @@ A full order placed in German — the bot auto-detects the language and replies 
 - Follows up on orders nobody decides: the owner is reminded after 5 minutes,
   the customer is told after 15.
 - Answers "where is my food?" with the status of the last order.
+- Adds a note or a corrected address sent after confirming ("nut allergy!") to
+  the order already sent and tells the restaurant.
 - Serves many restaurants from one deployment. Each restaurant has its own
   WhatsApp number, menu, hours, owner and order numbers; see "Restaurants".
 - Keeps per-customer conversation history in SQLite (last 10 messages), so
@@ -355,9 +358,21 @@ notification about 2 minutes later. After an outage of more than an hour the
 owner is not sent the old order as if it were fresh; the customer is told that
 it was not confirmed.
 
-A customer can cancel until the owner decides; the owner then gets a message
-and a later "accept" is refused. That message is free-form, so it does not
-arrive if the owner's 24-hour window is closed.
+### Changes and cancellations after the order
+
+A customer can cancel until the owner decides; a later "accept" is refused. A
+note or address sent after confirming (within 3 hours, without new products) is
+stored in the order, also when it is already accepted; then the customer is
+told to call the restaurant if it is important. A changed address keeps the old
+one in brackets, so a partial correction never loses the street.
+
+The owner is told each time: free-form while their 24-hour window is open,
+otherwise with the same template as a new order, marked in front of the items
+(`🚫 STORNIERT, nicht zubereiten: 2x Döner`). Reminders are marked the same way.
+No second template is needed. If Meta reports that the message was not
+delivered, the other way is tried once; if that fails too, the customer is
+asked to call the restaurant (`orders.update_notice = failed`). A crash in
+between only delays the message (`orders.update_due`).
 
 ### Why a WhatsApp template is needed (24-hour window)
 
@@ -394,7 +409,7 @@ and an error is logged. `orders.owner_notice` shows how each owner was told
    | Variable | Content |
    |---|---|
    | `{{1}}` | order number |
-   | `{{2}}` | items, e.g. `2x Döner (Rindfleisch); 1x Ayran` |
+   | `{{2}}` | items, e.g. `2x Döner (Rindfleisch); 1x Ayran`; a reminder, change or cancellation is marked in front |
    | `{{3}}` | total, e.g. `17,50 €` |
    | `{{4}}` | delivery address |
    | `{{5}}` | customer note (`-` if none) |
@@ -521,6 +536,8 @@ uses its own temporary database.
 | Cancel a sent order | "stornieren" right after confirming | Order `cancelled`, owner told; refused once the owner accepted |
 | Early note | "2 Döner Rind, ohne Zwiebeln", address later | Note is in the cart reply, the summary and the owner's message |
 | Remove one variant | one beef and one chicken Döner in the cart, "nimm einen Döner raus" | Bot asks which one (buttons) |
+| Note after the order | "Nussallergie!" after confirming | Added to the order, owner gets it marked "changed" |
+| Corrected note | "Nussallergie, ohne Zwiebeln", then "doch mit Zwiebeln" | Only the onion note changes, the allergy stays |
 | Status question | "Wo bleibt mein Essen?" after ordering | Status of the last order, not the menu |
 | Mid-conversation language switch | German message, then a Turkish one | Bot switches language to match the latest message |
 | Unclear order | "bana bir şeyler getir" | Clarifying question returned |

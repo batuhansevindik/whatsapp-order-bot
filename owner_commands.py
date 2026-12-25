@@ -208,6 +208,31 @@ CUSTOMER_TEXTS = {
         "en": "Your order #{id} has already been accepted and can no longer be cancelled here. "
               "Please contact the restaurant directly.",
     },
+    # A note or address sent after the order; {details} = address and note as they now stand.
+    "change_sent": {
+        "de": "✏️ Ihre Änderung zu Bestellung #{id} geht an das Restaurant.\n{details}",
+        "tr": "✏️ #{id} numaralı siparişinizdeki değişiklik restorana iletiliyor.\n{details}",
+        "en": "✏️ Your change to order #{id} is being sent to the restaurant.\n{details}",
+    },
+    "change_none": {
+        "de": "Ihre Bestellung #{id} ist unverändert.\n{details}",
+        "tr": "#{id} numaralı siparişinizde değişiklik yok.\n{details}",
+        "en": "Your order #{id} is unchanged.\n{details}",
+    },
+    "change_late": {
+        "de": "\nDie Bestellung ist schon in Arbeit. Wenn es wichtig ist (z.B. Allergie), rufen Sie bitte "
+              "direkt im Restaurant an.",
+        "tr": "\nSiparişiniz hazırlanıyor. Önemliyse (örn. alerji) lütfen doğrudan restoranı arayın.",
+        "en": "\nThe order is already being prepared. If it is important (e.g. an allergy), please call the "
+              "restaurant directly.",
+    },
+    "owner_not_reached": {
+        "de": "⚠️ Ihre Nachricht zu Bestellung #{id} hat das Restaurant nicht erreicht. "
+              "Bitte rufen Sie direkt dort an.",
+        "tr": "⚠️ #{id} numaralı siparişle ilgili mesajınız restorana ulaşmadı. "
+              "Lütfen doğrudan restoranı arayın.",
+        "en": "⚠️ Your message about order #{id} did not reach the restaurant. Please call them directly.",
+    },
     "other_order_open": {
         "de": "\nIhre bereits gesendete Bestellung #{id} bleibt bestehen. Um auch sie zu stornieren, "
               "schreiben Sie noch einmal 'stornieren'.",

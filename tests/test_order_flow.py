@@ -67,9 +67,9 @@ def test_note_needs_no_extra_question_and_later_notes_are_added():
     run(s, ex(note="acılı"))
     r = run(s, ex(note="soğansız"))
     assert s.note == "acılı; soğansız" and "Not: acılı; soğansız" in r and s.stage == f.CONFIRM
-    r = run(s, ex(note="az acılı", clear_note=True))  # the customer corrects it
+    r = run(s, ex(note=["az acılı"], remove_notes=[1, 2]))  # the customer corrects it
     assert s.note == "az acılı" and s.stage == f.CONFIRM
-    r = run(s, ex(clear_note=True))
+    r = run(s, ex(remove_notes=[1]))
     assert s.note == "" and "Siparişiniz" in r and s.stage == f.CONFIRM
 
 
@@ -310,3 +310,23 @@ def test_cached_prefix_is_the_same_for_every_stage():
         assert "cache_control" not in system[1]
         assert "pending question" in system[1]["text"]
         assert "pending question" not in system[0]["text"]
+
+
+# --- correcting one note must not lose another ------------------------------------------------
+
+@pytest.mark.parametrize("message, removed, left", [
+    ("doch mit Zwiebeln", [2], "Nussallergie; mit Zwiebeln"),
+    ("doch mit Zwiebeln", [1, 2], "Nussallergie; mit Zwiebeln"),   # the model wrongly drops the allergy
+    ("keine Nussallergie, war ein Irrtum", [1], "ohne Zwiebeln; mit Zwiebeln"),
+    ("doch mit Zwiebeln", [0, 7, "x", None], "Nussallergie; ohne Zwiebeln; mit Zwiebeln"),
+])
+def test_correcting_a_note_keeps_the_others(message, removed, left):
+    s = f.Session(cart=[f.CartLine(2, 1)], note="Nussallergie; ohne Zwiebeln")
+    f.advance(MENU, s, ex(note=["mit Zwiebeln"], remove_notes=removed), message=message)
+    assert s.note == left
+
+
+def test_claude_sees_the_numbered_notes():
+    prompt = f.build_pending_prompt(MENU, f.Session(note="Nussallergie; ohne Zwiebeln"))
+    assert '1. "Nussallergie"\n2. "ohne Zwiebeln"' in prompt
+    assert "NOTES" not in f.build_pending_prompt(MENU, f.Session())

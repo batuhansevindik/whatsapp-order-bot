@@ -170,12 +170,21 @@ SUPPORTED_LANGS = ("de", "tr", "en")
 # Owner-notification labels, in each restaurant's owner language (owner_lang).
 OWNER_LABELS = {
     "en": {"new_order": "🆕 New order", "reminder": "⏰ Still waiting: order",
+           "changed": "✏️ CHANGED: order",
+           "mark_reminder": "⏰ REMINDER, still waiting", "mark_changed": "✏️ CHANGED",
+           "mark_cancelled": "🚫 CANCELLED, do not prepare", "before": "before",
            "address": "Address", "note": "Note",
            "total": "Total", "customer_lang": "Customer language"},
     "de": {"new_order": "🆕 Neue Bestellung", "reminder": "⏰ Noch offen: Bestellung",
+           "changed": "✏️ GEÄNDERT: Bestellung",
+           "mark_reminder": "⏰ ERINNERUNG, noch offen", "mark_changed": "✏️ GEÄNDERT",
+           "mark_cancelled": "🚫 STORNIERT, nicht zubereiten", "before": "vorher",
            "address": "Adresse", "note": "Anmerkung",
            "total": "Gesamt", "customer_lang": "Kundensprache"},
     "tr": {"new_order": "🆕 Yeni sipariş", "reminder": "⏰ Hâlâ bekliyor: sipariş",
+           "changed": "✏️ DEĞİŞTİ: sipariş",
+           "mark_reminder": "⏰ HATIRLATMA, hâlâ bekliyor", "mark_changed": "✏️ DEĞİŞTİ",
+           "mark_cancelled": "🚫 İPTAL EDİLDİ, hazırlamayın", "before": "önceki",
            "address": "Adres", "note": "Not",
            "total": "Toplam", "customer_lang": "Müşteri Dili"},
 }
@@ -497,6 +506,13 @@ def send_text(restaurant: tenants.Restaurant, to: str, body: str):
     return send(restaurant, whatsapp_cloud.text_payload(to, body), "text")
 
 
+# What a message to the owner about an order says.
+NEW_ORDER = "new_order"
+REMINDER = "reminder"
+CHANGED = db.UPDATE_CHANGED
+CANCELLED = db.UPDATE_CANCELLED
+
+
 def template_value(value, limit: int = 300) -> str:
     """
     WhatsApp rejects template variables that are empty or contain newlines,
@@ -513,9 +529,15 @@ def owner_lang(restaurant: tenants.Restaurant) -> str:
 
 
 def owner_template_variables(restaurant: tenants.Restaurant, order_no: int, sender: str,
-                             order: dict, total: float) -> list:
-    """Body variables {{1}}..{{6}} of the owner template; documented in the README."""
+                             order: dict, total: float, kind: str = NEW_ORDER) -> list:
+    """
+    Body variables {{1}}..{{6}} of the owner template; documented in the
+    README. The template's own text always says "new order", so a reminder,
+    change or cancellation is marked in front of the items.
+    """
     items = "; ".join(f"{i.get('quantity')}x {i.get('name')}" for i in order.get("items", []))
+    if kind != NEW_ORDER:
+        items = f"{OWNER_LABELS[owner_lang(restaurant)]['mark_' + kind]}: {items}"
     return [
         str(order_no),
         template_value(items),
@@ -543,11 +565,11 @@ def owner_window_open(restaurant: tenants.Restaurant, now: datetime = None) -> b
 
 def owner_summary_text(restaurant: tenants.Restaurant, order_no: int, sender: str, order: dict,
                        total: float, lang: str, with_help: bool = True,
-                       reminder: bool = False) -> str:
+                       kind: str = NEW_ORDER) -> str:
     """Free-form (multi-line) order summary for the owner, in the owner's language."""
     olang = owner_lang(restaurant)
     labels = OWNER_LABELS[olang]
-    lines = [f"{labels['reminder' if reminder else 'new_order']} #{order_no} ({db.bare_number(sender)}):"]
+    lines = [f"{labels[kind]} #{order_no} ({db.bare_number(sender)}):"]
     for item in order.get("items", []):
         lines.append(f"- {item.get('quantity')}x {item.get('name')}")
     lines.append(f"{labels['address']}: {order.get('delivery_address', '-')}")
@@ -567,7 +589,7 @@ def owner_summary_text(restaurant: tenants.Restaurant, order_no: int, sender: st
 
 
 def notify_owner(restaurant: tenants.Restaurant, order_no: int, sender: str, order: dict,
-                 total: float, lang: str = DEFAULT_LANG, reminder: bool = False) -> bool:
+                 total: float, lang: str = DEFAULT_LANG, kind: str = NEW_ORDER) -> bool:
     """
     Tell this restaurant's owner about a new order (or remind them of an
     undecided one). Returns True if the owner was told. owner_notify = panel
@@ -590,7 +612,7 @@ def notify_owner(restaurant: tenants.Restaurant, order_no: int, sender: str, ord
         olang = owner_lang(restaurant)
         payload = whatsapp_cloud.buttons_payload(
             restaurant.owner_phone, owner_summary_text(restaurant, order_no, sender, order, total, lang,
-                                                       with_help=False, reminder=reminder),
+                                                       with_help=False, kind=kind),
             menu_lists.owner_buttons(order_no, olang))
         wamid = send(restaurant, payload, "buttons")
         if wamid:
@@ -600,7 +622,7 @@ def notify_owner(restaurant: tenants.Restaurant, order_no: int, sender: str, ord
         payload = whatsapp_cloud.template_payload(
             restaurant.owner_phone, restaurant.owner_template_name,
             restaurant.owner_template_lang or owner_lang(restaurant),
-            owner_template_variables(restaurant, order_no, sender, order, total))
+            owner_template_variables(restaurant, order_no, sender, order, total, kind))
         wamid = send(restaurant, payload, "template")
         if wamid:
             db.set_owner_notice(restaurant.id, order_no, "template", wamid)
@@ -609,7 +631,7 @@ def notify_owner(restaurant: tenants.Restaurant, order_no: int, sender: str, ord
                        restaurant.slug, order_no)
     wamid = send_text(restaurant, restaurant.owner_phone,
                       owner_summary_text(restaurant, order_no, sender, order, total, lang,
-                                         reminder=reminder))
+                                         kind=kind))
     db.set_owner_notice(restaurant.id, order_no, "text" if wamid else "failed", wamid)
     return bool(wamid)
 
@@ -631,7 +653,10 @@ def handle_failed_delivery(restaurant: tenants.Restaurant, failed: dict) -> None
     """
     order = db.order_for_owner_wamid(restaurant.id, failed["id"])
     if order is None:
-        return  # a customer message that did not arrive: nothing to recover
+        order = db.order_for_update_wamid(restaurant.id, failed["id"])
+        if order is not None:
+            handle_failed_update(restaurant, order, failed)
+        return  # else a customer message that did not arrive: nothing to recover
     if order["status"] != db.ORDER_NEW:
         return  # decided or cancelled meanwhile: do not send it as a new order
     order_no = order["order_no"]
@@ -639,11 +664,13 @@ def handle_failed_delivery(restaurant: tenants.Restaurant, failed: dict) -> None
     logger.error("Owner notification (%s) for %s order #%s failed after sending (code %s).",
                  notice, restaurant.slug, order_no, failed.get("code"))
     stored = stored_order(order)
+    # Once the reminder is out, owner_wamid is the reminder's.
+    kind = REMINDER if order["followup_step"] == db.FOLLOWUP_TELL_CUSTOMER else NEW_ORDER
     if notice == "text" and restaurant.owner_template_name:
         payload = whatsapp_cloud.template_payload(
             restaurant.owner_phone, restaurant.owner_template_name,
             restaurant.owner_template_lang or owner_lang(restaurant),
-            owner_template_variables(restaurant, order_no, order["phone"], stored, order["total"]))
+            owner_template_variables(restaurant, order_no, order["phone"], stored, order["total"], kind))
         wamid = send(restaurant, payload, "template")
         if wamid:
             db.set_owner_notice(restaurant.id, order_no, "template_retry", wamid)
@@ -651,12 +678,128 @@ def handle_failed_delivery(restaurant: tenants.Restaurant, failed: dict) -> None
     elif notice == "template":
         wamid = send_text(restaurant, restaurant.owner_phone,
                           owner_summary_text(restaurant, order_no, order["phone"], stored,
-                                             order["total"], order["customer_lang"]))
+                                             order["total"], order["customer_lang"], kind=kind))
         if wamid:
             db.set_owner_notice(restaurant.id, order_no, "text_retry", wamid)
             return
     db.set_owner_notice(restaurant.id, order_no, "failed")
     logger.error("Owner of %s was NOT reached about order #%s.", restaurant.slug, order_no)
+
+
+# ---------------------------------------------------------------------------
+# Changes and cancellations after the order: the owner has to hear about them
+# ---------------------------------------------------------------------------
+
+def _send_update(restaurant: tenants.Restaurant, order: dict, template: bool):
+    """One attempt to tell the owner about order["update_kind"]. Returns Meta's message id or None."""
+    kind, order_no, olang = order["update_kind"], order["order_no"], owner_lang(restaurant)
+    stored, total = stored_order(order), order["total"]
+    if template:
+        return send(restaurant, whatsapp_cloud.template_payload(
+            restaurant.owner_phone, restaurant.owner_template_name,
+            restaurant.owner_template_lang or olang,
+            owner_template_variables(restaurant, order_no, order["phone"], stored, total, kind)), "template")
+    if kind == CANCELLED:
+        return send_text(restaurant, restaurant.owner_phone,
+                         owner_commands.owner_text("customer_cancelled", olang, id=order_no))
+    body = owner_summary_text(restaurant, order_no, order["phone"], stored, total, order["customer_lang"],
+                              with_help=False, kind=kind)
+    if order["status"] == db.ORDER_NEW:  # still to be decided: the buttons again
+        wamid = send(restaurant, whatsapp_cloud.buttons_payload(
+            restaurant.owner_phone, body, menu_lists.owner_buttons(order_no, olang)), "buttons")
+        if wamid:
+            return wamid
+    return send_text(restaurant, restaurant.owner_phone, body)
+
+
+def tell_owner_update(restaurant: tenants.Restaurant, order_no: int) -> bool:
+    """
+    Tell the owner about a change or cancellation recorded in the order row:
+    free-form while their 24 h window is open, else with the order template.
+    The other way is tried if one fails. Returns False if neither went out.
+    """
+    order = db.get_order(restaurant.id, order_no)
+    ways = [False, True] if owner_window_open(restaurant) else [True, False]
+    for template in ways:
+        if template and not restaurant.owner_template_name:
+            continue
+        wamid = _send_update(restaurant, order, template)
+        if wamid:
+            db.set_update_notice(restaurant.id, order_no, order["update_kind"],
+                                 "template" if template else "text", wamid)
+            return True
+    db.set_update_notice(restaurant.id, order_no, order["update_kind"], "failed")
+    logger.error("Owner of %s was NOT told that order #%s is %s.", restaurant.slug, order_no,
+                 order["update_kind"])
+    return False
+
+
+def tell_customer_not_reached(restaurant: tenants.Restaurant, order: dict) -> None:
+    """The customer believes the restaurant knows about their change or cancellation: correct that."""
+    if not send_text(restaurant, order["phone"], owner_commands.customer_text(
+            "owner_not_reached", normalize_lang(order["customer_lang"]), id=order["order_no"])):
+        logger.error("Customer of %s order #%s was NOT told either.", restaurant.slug, order["order_no"])
+
+
+def handle_failed_update(restaurant: tenants.Restaurant, order: dict, failed: dict) -> None:
+    """Meta could not deliver a change/cancellation: try the other way once, then tell the customer."""
+    notice, order_no = order["update_notice"], order["order_no"]
+    logger.error("Owner message (%s, %s) for %s order #%s failed after sending (code %s).",
+                 order["update_kind"], notice, restaurant.slug, order_no, failed.get("code"))
+    if notice == "failed" or update_outdated(order):
+        return
+    retry = {"text": True, "template": False}.get(notice)  # the way to try next
+    if retry is not None and (not retry or restaurant.owner_template_name):
+        wamid = _send_update(restaurant, order, retry)
+        if wamid:
+            db.set_update_notice(restaurant.id, order_no, order["update_kind"],
+                                 "template_retry" if retry else "text_retry", wamid)
+            return
+    db.set_update_notice(restaurant.id, order_no, order["update_kind"], "failed")
+    tell_customer_not_reached(restaurant, order)
+
+
+def current_address(restaurant: tenants.Restaurant, stored: str) -> str:
+    """The address without the "(before: ...)" that amend_sent_order adds."""
+    return stored.split(f" ({OWNER_LABELS[owner_lang(restaurant)]['before']}: ")[0]
+
+
+def update_outdated(order: dict) -> bool:
+    """A change to an order that was rejected or cancelled since: nobody needs to hear about it."""
+    return order["update_kind"] == CHANGED and order["status"] not in (db.ORDER_NEW, db.ORDER_ACCEPTED)
+
+
+def amend_sent_order(restaurant: tenants.Restaurant, order: dict, extraction: dict, message: str,
+                     lang: str) -> str:
+    """
+    A note or address the customer sends after confirming belongs to the order
+    just sent. Store it there, tell the owner, return the customer's answer.
+    """
+    order_no, labels = order["order_no"], OWNER_LABELS[owner_lang(restaurant)]
+    session = order_flow.Session(note=order["customer_note"] or "")
+    order_flow.update_note(session, extraction, message)
+    # The earlier address stays readable for the owner: a correction may be
+    # only a part ("number 12"), and nobody confirms it.
+    stored = order["delivery_address"] or ""
+    current = current_address(restaurant, stored)
+    address = " ".join((extraction.get("address") or "").split()) or current
+    if address != current:
+        stored = f"{address} ({labels['before']}: {current})"
+
+    details = f"{OWNER_LABELS[lang]['address']}: {address}"
+    if session.note:
+        details += order_flow.text("note_label", lang) + session.note
+    if session.note == (order["customer_note"] or "") and address == current:
+        return owner_commands.customer_text("change_none", lang, id=order_no, details=details)
+    if not db.amend_order(restaurant.id, order_no, session.note, stored):  # rejected meanwhile
+        return order_status_text(restaurant, db.get_order(restaurant.id, order_no), lang)
+    logger.info("%s order #%s changed by the customer.", restaurant.slug, order_no)
+    if not tell_owner_update(restaurant, order_no):
+        return owner_commands.customer_text("owner_not_reached", lang, id=order_no)
+    reply = owner_commands.customer_text("change_sent", lang, id=order_no, details=details)
+    if order["status"] == db.ORDER_ACCEPTED:
+        reply += owner_commands.customer_text("change_late", lang)
+    return reply
 
 
 # ---------------------------------------------------------------------------
@@ -760,11 +903,10 @@ def handle_cancel(restaurant: tenants.Restaurant, sender: str, word_lang: str) -
     order_no = order["order_no"]
     if db.set_order_status(restaurant.id, order_no, db.ORDER_CANCELLED):
         logger.info("%s order #%s cancelled by the customer.", restaurant.slug, order_no)
-        if not send_text(restaurant, restaurant.owner_phone, owner_commands.owner_text(
-                "customer_cancelled", owner_lang(restaurant), id=order_no)):
-            logger.error("Owner of %s was NOT told that order #%s is cancelled.",
-                         restaurant.slug, order_no)
-        return owner_commands.customer_text("order_cancelled", lang, id=order_no)
+        reply = owner_commands.customer_text("order_cancelled", lang, id=order_no)
+        if not tell_owner_update(restaurant, order_no):
+            reply += "\n" + owner_commands.customer_text("owner_not_reached", lang, id=order_no)
+        return reply
     order = db.get_order(restaurant.id, order_no)  # decided meanwhile or before
     if order["status"] == db.ORDER_ACCEPTED:
         return owner_commands.customer_text("too_late_to_cancel", lang, id=order_no)
@@ -787,7 +929,7 @@ def follow_up(restaurant_id: int, order_no: int, step: int) -> None:
     if step != db.FOLLOWUP_TELL_CUSTOMER and age <= FOLLOWUP_MAX_AGE:
         reminder = step == db.FOLLOWUP_REMIND_OWNER
         if not notify_owner(restaurant, order_no, order["phone"], stored_order(order), order["total"],
-                            order["customer_lang"], reminder=reminder):
+                            order["customer_lang"], kind=REMINDER if reminder else NEW_ORDER):
             logger.error("Owner of %s was NOT reached about order #%s.", restaurant.slug, order_no)
         if reminder:
             db.schedule_followup(restaurant_id, order_no, db.FOLLOWUP_TELL_CUSTOMER, TELL_CUSTOMER_AFTER)
@@ -800,9 +942,25 @@ def follow_up(restaurant_id: int, order_no: int, step: int) -> None:
     db.schedule_followup(restaurant_id, order_no)
 
 
+def retry_owner_update(restaurant_id: int, order_no: int) -> None:
+    """A change or cancellation the owner was never told, because the process died before."""
+    restaurant, order = tenants.for_id(restaurant_id), db.get_order(restaurant_id, order_no)
+    if update_outdated(order):
+        db.set_update_notice(restaurant_id, order_no, CHANGED, "outdated")
+    elif restaurant is None:
+        logger.error("Owner of restaurant %s cannot be told about order #%s: no active number.",
+                     restaurant_id, order_no)
+        db.set_update_notice(restaurant_id, order_no, order["update_kind"], "failed")
+    elif not tell_owner_update(restaurant, order_no):
+        tell_customer_not_reached(restaurant, order)
+
+
 def run_followups() -> int:
-    """Handle every due follow-up. Returns how many."""
+    """Handle every due follow-up and every overdue message to an owner. Returns how many."""
     handled = 0
+    while (overdue := db.claim_owner_update()) is not None:
+        retry_owner_update(*overdue)
+        handled += 1
     while True:
         due = db.claim_followup()
         if due is None:
@@ -965,7 +1123,7 @@ def typed_yes_is_stale(session: order_flow.Session, extraction: dict, sent_at) -
     if session.stage != order_flow.CONFIRM or extraction.get("answer") != "yes":
         return False
     if extraction.get("add_items") or extraction.get("remove_items") \
-            or extraction.get("address") or extraction.get("note") or extraction.get("clear_note"):
+            or extraction.get("address") or extraction.get("note") or extraction.get("remove_notes"):
         return False  # a change: the flow shows the new summary anyway
     if not session.summary_at:
         return False
@@ -973,6 +1131,33 @@ def typed_yes_is_stale(session: order_flow.Session, extraction: dict, sent_at) -
         return True
     # Same second counts as stale: nobody reads a summary and answers within it.
     return bool(sent_at) and int(sent_at) <= session.summary_at
+
+
+def open_sent_order(restaurant: tenants.Restaurant, sender: str, session: order_flow.Session):
+    """
+    The order this customer sent recently and that is new or accepted, while
+    they have not started another one; else None.
+    """
+    if session.cart or session.note or session.address:
+        return None
+    order = db.latest_order(restaurant.id, sender, RECENT_ORDER)
+    return order if order and order["status"] in (db.ORDER_NEW, db.ORDER_ACCEPTED) else None
+
+
+def interpret(restaurant: tenants.Restaurant, session: order_flow.Session, incoming: str, sent_order) -> dict:
+    """Claude's interpretation of one message (forced tool use -> always valid structure)."""
+    if anthropic_client is None:
+        raise RuntimeError("ANTHROPIC_API_KEY is not set.")
+    context = sent_order and {"note": sent_order["customer_note"],
+                              "address": current_address(restaurant, sent_order["delivery_address"])}
+    return order_flow.extract(anthropic_client, CLAUDE_MODEL, restaurant.menu, session, incoming,
+                              on_usage=usage_logger(restaurant), sent_order=context)
+
+
+def changes_sent_order(extraction: dict) -> bool:
+    """A note or address without a new order in the same message."""
+    return not extraction.get("add_items") and not extraction.get("wants_menu") \
+        and any(extraction.get(k) for k in ("note", "remove_notes", "address"))
 
 
 def handle_message(restaurant: tenants.Restaurant, sender: str, incoming: str,
@@ -1014,11 +1199,23 @@ def handle_message(restaurant: tenants.Restaurant, sender: str, incoming: str,
     if cancel_lang:
         return [{"body": handle_cancel(restaurant, sender, cancel_lang)}]
 
-    # Working-hours check — if closed, reject without ever calling Claude.
+    # Working-hours check — if closed, reject without calling Claude, except for
+    # an order still open: "Nussallergie!" just after closing must reach the kitchen.
     if not is_within_working_hours(restaurant):
         wh = restaurant.menu.get("working_hours", {})
         logger.info("Message outside working hours (%s).", restaurant.slug)
         body = msg("closed", lang, open=wh.get("open"), close=wh.get("close"))
+        session = load_session(restaurant, sender, lang)
+        sent = None if reply_id else open_sent_order(restaurant, sender, session)
+        if sent:
+            try:
+                extraction = interpret(restaurant, session, incoming, sent)
+            except Exception as exc:
+                logger.error("Claude extraction error (%s): %s", restaurant.slug, exc)
+                return [{"body": msg("error", lang) + "\n" + order_status_text(restaurant, sent, lang)}]
+            if changes_sent_order(extraction):
+                return [{"body": amend_sent_order(restaurant, sent, extraction, incoming,
+                                                  normalize_lang(extraction.get("language") or lang))}]
         order = db.latest_order(restaurant.id, sender, RECENT_ORDER)
         if order:  # ordered shortly before closing and asks about it now
             body = order_status_text(restaurant, order, lang) + "\n" + body
@@ -1066,15 +1263,18 @@ def handle_message(restaurant: tenants.Restaurant, sender: str, incoming: str,
     if selection:
         extraction = tap_extraction(selection, session.lang)
     else:
-        # Claude only interprets the message (forced tool use -> always valid structure).
+        sent = open_sent_order(restaurant, sender, session)
         try:
-            if anthropic_client is None:
-                raise RuntimeError("ANTHROPIC_API_KEY is not set.")
-            extraction = order_flow.extract(anthropic_client, CLAUDE_MODEL, menu, session, incoming,
-                                            on_usage=usage_logger(restaurant))
+            extraction = interpret(restaurant, session, incoming, sent)
         except Exception as exc:
             logger.error("Claude extraction error (%s): %s", restaurant.slug, exc)
             return [{"body": msg("error", session.lang)}]
+        if sent and changes_sent_order(extraction):
+            remember_customer_message(restaurant, sender, incoming)
+            return [{"body": amend_sent_order(restaurant, sent, extraction, incoming,
+                                              normalize_lang(extraction.get("language") or session.lang))}]
+        if sent:
+            extraction = {**extraction, "remove_notes": []}  # they number the sent order's notes
 
     if not selection and typed_yes_is_stale(session, extraction, sent_at):
         # e.g. "noch 3 Döner" and "ja" sent back to back: the "ja" answered
@@ -1082,7 +1282,7 @@ def handle_message(restaurant: tenants.Restaurant, sender: str, incoming: str,
         answer = order_flow.stale_confirm(menu, session, now)
     else:
         # The state machine updates the cart and picks the next question.
-        answer = order_flow.advance(menu, session, extraction, now)
+        answer = order_flow.advance(menu, session, extraction, now, message=incoming)
     remember_customer_message(restaurant, sender, incoming)
 
     if session.stage != order_flow.DONE:

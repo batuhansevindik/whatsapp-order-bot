@@ -61,7 +61,11 @@ python app.py                # local server on :5000 (needs .env)
    conversation stay in one transaction (`db.save_order`). Anything that must
    happen after saving is recorded in the order row (`followup_at`,
    `followup_step`) and done by the worker, so a crash only delays it.
-   Notes are only ever added to, unless the customer corrects them.
+   The same goes for a change or cancellation the owner must hear about
+   (`update_kind`, `update_due`): use `tell_owner_update`, never a bare `send_text`,
+   which is lost when the owner's 24 h window is closed.
+   Notes are only ever added to, unless the customer corrects them; an allergy
+   note only goes if the customer's own message mentions one.
 10. **Cost awareness.** Every outgoing WhatsApp message outside the free tier
    costs money; templates are charged per message. Do not add chatty extra messages.
 

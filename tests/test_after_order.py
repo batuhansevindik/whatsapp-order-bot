@@ -155,8 +155,12 @@ def test_old_database_gets_followup_columns_without_reminding_old_orders(tmp_pat
         conn.execute("DROP INDEX idx_orders_followup")
         conn.execute("ALTER TABLE orders DROP COLUMN followup_at")
         conn.execute("ALTER TABLE orders DROP COLUMN followup_step")
+        conn.execute("DROP INDEX idx_orders_update_due")
+        for name in ("update_kind", "update_due", "update_wamid", "update_notice"):
+            conn.execute(f"ALTER TABLE orders DROP COLUMN {name}")
     db.init_db(path)
     assert db.get_order(RID, 1)["followup_at"] is None and db.claim_followup() is None
+    assert db.claim_owner_update() is None
 
 
 # --- "where is my food?" -------------------------------------------------------------
@@ -175,6 +179,7 @@ def test_question_after_the_order_gets_its_status(client, fake_claude, open_now)
 def test_status_is_also_given_after_closing(client, fake_claude, open_now, monkeypatch):
     place(client, fake_claude)
     monkeypatch.setattr(app, "is_within_working_hours", lambda restaurant, now=None: False)
+    fake_claude.queue(off_topic=True)
     reply = send(client, "Wo bleibt mein Essen?")
     assert "#1" in reply and "geschlossen" in reply
 
@@ -257,3 +262,144 @@ def test_unclear_removal_is_asked_with_buttons(client, fake_claude, open_now, gr
     assert ids == ["var:7:0", "var:7:1"]
     reply = send(client, "Hähnchenfleisch", reply_id="var:7:1")
     assert "1x Döner (Rindfleisch)" in reply and "(Hähnchenfleisch)" not in reply
+
+
+# --- a note or address after the "yes" ------------------------------------------------------
+
+def failed_status(client, wamid):
+    payload = inbound(phone_number_id=RESTAURANT_PNID)
+    value = payload["entry"][0]["changes"][0]["value"]
+    del value["messages"]
+    value["statuses"] = [{"id": wamid, "status": "failed", "recipient_id": OWNER[1:]}]
+    post_payload(client, payload)
+
+
+def test_note_after_the_order_reaches_the_kitchen(client, fake_claude, open_now, graph):
+    place(client, fake_claude)
+    fake_claude.queue(note=["Nussallergie"])
+    reply = send(client, "Nussallergie!")
+    assert "#1" in reply and "Nussallergie" in reply and "Willkommen" not in reply
+    assert db.get_order(RID, 1)["customer_note"] == "Nussallergie"
+    told = texts(graph, OWNER)
+    assert len(told) == 2 and "DEĞİŞTİ" in told[1] and "Not: Nussallergie" in told[1]
+    fake_claude.queue(add_items=[{"id": 2, "quantity": 2}])  # and does not stick to the next cart
+    assert "Nussallergie" not in send(client, "noch 2 Tavuk Şiş")
+
+
+def test_address_after_the_order_keeps_the_old_one_readable(client, fake_claude, open_now, graph):
+    place(client, fake_claude)
+    for new in ("Kortumstr. 12", "Kortumstr. 13"):
+        fake_claude.queue(address=new)
+        assert new in send(client, "falsche Hausnummer")
+    assert "Adres: Kortumstr. 13 (önceki: Kortumstr. 12)" in texts(graph, OWNER)[-1]
+    assert '"Kortumstr. 12"' in fake_claude.calls[-1]["system"][1]["text"]  # shown to Claude for part corrections
+
+
+def test_change_after_accepting_warns_the_customer(client, fake_claude, open_now, graph):
+    place(client, fake_claude)
+    send(client, "kabul 1 30", sender=OWNER)
+    fake_claude.queue(note=["ohne Zwiebeln"])
+    assert "schon in Arbeit" in send(client, "ohne Zwiebeln")
+    assert graph.to(OWNER)[-1]["type"] == "text"  # no accept buttons any more
+
+
+@pytest.mark.parametrize("decision", ["red 1", None])
+def test_note_after_a_rejected_or_cancelled_order_is_for_a_new_one(client, fake_claude, open_now, graph, decision):
+    place(client, fake_claude)
+    send(client, decision, sender=OWNER) if decision else send(client, "stornieren")
+    before = len(graph.to(OWNER))
+    fake_claude.queue(note=["ohne Zwiebeln"])
+    send(client, "ohne Zwiebeln")
+    assert db.get_order(RID, 1)["customer_note"] == "" and len(graph.to(OWNER)) == before
+
+
+def test_same_note_again_costs_no_message(client, fake_claude, open_now, graph):
+    place(client, fake_claude)
+    for _ in range(2):
+        fake_claude.queue(note=["Nussallergie"])
+        reply = send(client, "Nussallergie")
+    assert "unverändert" in reply and len(graph.to(OWNER)) == 2
+
+
+def test_note_just_after_closing_reaches_the_kitchen(client, fake_claude, open_now, graph, monkeypatch):
+    place(client, fake_claude)
+    monkeypatch.setattr(app, "is_within_working_hours", lambda restaurant, now=None: False)
+    fake_claude.queue(note=["Nussallergie"])
+    assert "#1" in send(client, "Nussallergie!")
+    assert "Nussallergie" in texts(graph, OWNER)[-1]
+
+
+def test_item_and_note_after_the_order_start_a_new_cart(client, fake_claude, open_now, graph):
+    place(client, fake_claude)
+    fake_claude.queue(add_items=[{"id": 2, "quantity": 1}], note=["scharf"], remove_notes=[1])
+    assert "Anmerkung: scharf" in send(client, "noch ein Tavuk Şiş, scharf")
+    assert db.get_order(RID, 1)["customer_note"] == "" and len(graph.to(OWNER)) == 1
+
+
+# --- the owner hears about it outside the 24 h window too --------------------------------------
+
+@pytest.fixture
+def template(monkeypatch):
+    db.update_restaurant(RID, owner_template_name="new_order")
+
+
+def test_closed_window_cancel_reminder_and_change_are_marked_in_the_template(client, fake_claude, open_now,
+                                                                             graph, template):
+    place(client, fake_claude)
+    make_due()
+    app.run_followups()
+    fake_claude.queue(note=["Nussallergie"])
+    send(client, "Nussallergie")
+    send(client, "stornieren")
+    told = texts(graph, OWNER)
+    assert [m["type"] for m in graph.to(OWNER)] == ["template"] * 4
+    assert "HATIRLATMA" not in told[0] and "HATIRLATMA" in told[1]
+    assert "DEĞİŞTİ" in told[2] and "Nussallergie" in told[2]
+    assert "İPTAL EDİLDİ, hazırlamayın: 2x" in told[3]
+
+
+def test_failed_cancel_message_is_retried_then_the_customer_is_told(client, fake_claude, open_now, graph, template):
+    send(client, "?", sender=OWNER)  # opens the window
+    place(client, fake_claude)
+    send(client, "stornieren")
+    assert graph.to(OWNER)[-1]["type"] == "text"
+    failed_status(client, db.get_order(RID, 1)["update_wamid"])
+    assert "İPTAL EDİLDİ" in texts(graph, OWNER)[-1]
+    before = len(graph.to(CUSTOMER))
+    wamid = db.get_order(RID, 1)["update_wamid"]
+    failed_status(client, wamid)
+    failed_status(client, wamid)  # reported twice, told once
+    assert len(graph.to(CUSTOMER)) == before + 1 and "nicht erreicht" in texts(graph, CUSTOMER)[-1]
+
+
+def test_customer_knows_at_once_when_the_cancel_message_cannot_be_sent(client, fake_claude, open_now, graph,
+                                                                       template):
+    place(client, fake_claude)
+    owner_id = graph.to(OWNER)[0]["to"]
+    graph.fail_when = lambda payload: payload["to"] == owner_id
+    reply = send(client, "stornieren")
+    assert "wurde storniert" in reply and "nicht erreicht" in reply
+
+
+@pytest.mark.parametrize("message, extraction, mark", [
+    ("stornieren", None, "iptal etti"), ("Nussallergie", {"note": ["Nussallergie"]}, "Nussallergie")])
+def test_crash_before_telling_the_owner_of_an_update_is_made_good(client, fake_claude, open_now, graph,
+                                                                  monkeypatch, message, extraction, mark):
+    class Killed(BaseException):
+        pass
+
+    def die(*args):
+        raise Killed
+
+    place(client, fake_claude)
+    with monkeypatch.context() as m:
+        m.setattr(app, "tell_owner_update", die)
+        if extraction:
+            fake_claude.queue(**extraction)
+        with pytest.raises(Killed):
+            send(client, message)
+    assert len(graph.to(OWNER)) == 1 and app.run_followups() == 0
+    with db.connect() as conn:
+        conn.execute("UPDATE orders SET update_due = ?", ((db._now() - timedelta(seconds=1)).isoformat(),))
+    assert app.run_followups() == 1 and app.run_followups() == 0
+    assert mark in texts(graph, OWNER)[-1]
