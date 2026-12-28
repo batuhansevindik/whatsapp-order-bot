@@ -47,13 +47,17 @@ RID = 1  # id of the "test" restaurant every test starts with
 
 def add_restaurant(slug="test", number=RESTAURANT_NUMBER, owner=OWNER, menu=None,
                    phone_number_id=RESTAURANT_PNID, **settings):
-    """Create a restaurant like `admin.py add-restaurant` does. Returns its id."""
+    """
+    Create a restaurant like `admin.py add-restaurant` does. Returns its id.
+    Cash only: most tests are about something else than cash or card, and a
+    single method asks nothing. test_payment_delivery.py has the choice.
+    """
     menu = menu or MENU_FILE
     hours = menu.get("working_hours") or {}
     fields = {"slug": slug, "name": menu.get("restaurant", slug), "owner_phone": owner,
               "owner_lang": "tr", "timezone": menu.get("timezone", "Europe/Berlin"),
               "currency": menu.get("currency", "EUR"), "min_order": menu.get("minimum_order", 0),
-              "open_time": hours.get("open"), "close_time": hours.get("close")}
+              "open_time": hours.get("open"), "close_time": hours.get("close"), "payment_methods": "cash"}
     fields.update(settings)
     restaurant_id = db.create_restaurant(**fields)
     db.add_sender(restaurant_id, number, phone_number_id)

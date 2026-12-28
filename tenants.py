@@ -26,6 +26,8 @@ import opening_hours
 # Keys of menu.json that are restaurant settings, not menu content. The admin
 # CLI reads them once when a restaurant is created from a menu file.
 SETTING_KEYS = ("restaurant", "currency", "minimum_order", "timezone", "working_hours")
+# Restaurant settings the order flow reads from the menu dict; never taken from a menu file.
+FLOW_KEYS = ("unavailable", "delivery_zones", "pickup_address", "payment_methods", "contact_phone")
 
 
 @dataclass(frozen=True)
@@ -47,6 +49,7 @@ class Restaurant:
     owner_template_lang: Optional[str]
     meta_access_token: Optional[str] = field(repr=False)   # None = the platform token
     commission_rate: float                                  # percent, see panel_summary.py
+    contact_phone: Optional[str]                            # "+49...", customers are told to call it
     owner_notify: str                                       # whatsapp | panel
     owner_last_inbound_at: Optional[str]                    # ISO-8601 UTC
     menu_version: int
@@ -68,8 +71,9 @@ class Restaurant:
         document = db.get_menu(self.id, version)
         if document is None:
             return None
-        settings = {k: v for k, v in self.menu.items() if k in SETTING_KEYS or k == "unavailable"}
-        return {**{k: v for k, v in document.items() if k not in SETTING_KEYS}, **settings, "version": version}
+        settings = {k: v for k, v in self.menu.items() if k in SETTING_KEYS + FLOW_KEYS}
+        return {**{k: v for k, v in document.items() if k not in SETTING_KEYS + FLOW_KEYS}, **settings,
+                "version": version}
 
     def is_owner(self, phone: str) -> bool:
         return bool(self.owner_phone) and db.bare_number(phone) == self.owner_phone
@@ -86,6 +90,10 @@ def build_menu(row: dict, version: int, document: dict) -> dict:
         menu["working_hours"] = {"open": row["open_time"], "close": row["close_time"]}
     menu["version"] = version
     menu["unavailable"] = list(db.get_unavailable(row["id"]))  # ids of sold-out products
+    menu["delivery_zones"] = db.get_delivery_zones(row["id"])  # see delivery.py
+    menu["pickup_address"] = row.get("pickup_address") or None
+    menu["payment_methods"] = (row.get("payment_methods") or "").split(",")
+    menu["contact_phone"] = row.get("contact_phone") or None
     return menu
 
 
@@ -123,6 +131,7 @@ def from_row(row: dict, sender: str, phone_number_id: str) -> Optional["Restaura
         owner_template_lang=row.get("owner_template_lang") or None,
         meta_access_token=row.get("meta_access_token") or None,
         commission_rate=float(row["commission_rate"]),
+        contact_phone=row.get("contact_phone") or None,
         owner_notify=row.get("owner_notify") or "whatsapp",
         owner_last_inbound_at=row.get("owner_last_inbound_at") or None,
         menu_version=version, pdf_stale=pdf_is_stale(row, version, document), active=bool(row["active"]),

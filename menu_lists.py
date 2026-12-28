@@ -21,6 +21,7 @@ import logging
 from typing import Optional
 
 import allergens
+import delivery
 import order_flow
 
 logger = logging.getLogger("whatsapp-bot")
@@ -35,7 +36,8 @@ BODY_MAX = 1024
 CATEGORY_PREFIX = "cat:"
 ITEM_PREFIX = "item:"
 VARIANT_PREFIX = "var:"        # var:<item id>:<variant index>
-CONFIRM_PREFIX = "confirm:"    # confirm:<summary token>
+CONFIRM_PREFIX = "confirm:"    # confirm:<summary token>[:<payment method>]
+PICKUP_ID = "pickup"
 CHECKOUT_ID = "checkout"
 CHANGE_ID = "change"
 DRINKS_ID = "drinks"
@@ -71,6 +73,10 @@ TEXTS = {
     "cart_button": {"de": "Weiter", "tr": "Devam", "en": "Continue"},
     "variant_button": {"de": "Auswählen", "tr": "Seç", "en": "Choose"},
     "confirm_title": {"de": "✅ Bestellen", "tr": "✅ Onayla", "en": "✅ Confirm"},
+    # Two instead of confirm_title when the customer can choose: one tap orders and says how they pay.
+    "confirm_cash": {"de": "✅ Bestellen, bar", "tr": "✅ Onayla, nakit", "en": "✅ Order, cash"},
+    "confirm_card": {"de": "✅ Bestellen, Karte", "tr": "✅ Onayla, kart", "en": "✅ Order, card"},
+    "pickup_title": {"de": "🏃 Selbst abholen", "tr": "🏃 Gelip alacağım", "en": "🏃 I'll collect it"},
     "drink_title": {"de": "🥤 Getränk dazu", "tr": "🥤 İçecek ekle", "en": "🥤 Add a drink"},
     "change_title": {"de": "✏️ Ändern", "tr": "✏️ Değiştir", "en": "✏️ Change"},
     "owner_accept": {"de": "✅ {eta} Min", "tr": "✅ Kabul {eta} dk", "en": "✅ {eta} min"},
@@ -110,13 +116,14 @@ def _spec(body: str, button: str, rows: list) -> dict:
 
 
 def category_list(menu: dict, lang: str, page: int = 1, body: str = None,
-                  checkout: bool = False) -> dict:
+                  checkout: bool = False, pickup: bool = False) -> dict:
     """
     Categories as a list message. `body` replaces the default text (a greeting
     or the cart is put there, so no extra message is needed). With
     `checkout`, a first section holds the "complete order" row: the answer to
     a product tap is then one message with the cart, the way to check out and
-    the way to add more.
+    the way to add more. `pickup` puts a "collect it myself" row there instead
+    (below the minimum for delivery, "complete" would only repeat the message).
     """
     rows = []
     for cat in order_flow.menu_categories(menu):
@@ -134,6 +141,7 @@ def category_list(menu: dict, lang: str, page: int = 1, body: str = None,
     rows = _paginate(rows, page, "cats", lang, MAX_ROWS - 1)
     return {"body": _cut_body(body), "button": _cut(_t("cart_button", lang), BUTTON_MAX), "sections": [
         {"title": _t("order_section", lang), "rows": [{
+            "id": PICKUP_ID, "title": _t("pickup_title", lang)} if pickup else {
             "id": CHECKOUT_ID, "title": _t("checkout_title", lang),
             "description": _t("checkout_description", lang)}]},
         {"title": _t("menu_section", lang),
@@ -181,13 +189,25 @@ def variant_titles(variants: list) -> list:
     return titles
 
 
-def confirm_buttons(lang: str, token: str, offer_drink: bool) -> list:
-    """Buttons under the summary. The confirm id carries the summary's token."""
+def confirm_buttons(lang: str, token: str, offer_drink: bool, methods: list = ()) -> list:
+    """
+    Buttons under the summary. The confirm id carries the summary's token. With
+    several payment `methods` to choose from there is one confirm button for
+    each; WhatsApp allows three buttons, so the drink is then typed.
+    """
+    if len(methods) > 1:
+        return [{"id": f"{CONFIRM_PREFIX}{token}:{m}", "title": _t(f"confirm_{m}", lang)} for m in methods] + \
+            [{"id": CHANGE_ID, "title": _t("change_title", lang)}]
     buttons = [{"id": f"{CONFIRM_PREFIX}{token}", "title": _t("confirm_title", lang)}]
     if offer_drink:
         buttons.append({"id": DRINKS_ID, "title": _t("drink_title", lang)})
     buttons.append({"id": CHANGE_ID, "title": _t("change_title", lang)})
     return buttons
+
+
+def pickup_buttons(lang: str) -> list:
+    """Under the address question."""
+    return [{"id": PICKUP_ID, "title": _t("pickup_title", lang)}]
 
 
 def owner_buttons(order_no: int, lang: str) -> list:
@@ -244,12 +264,14 @@ def allergen_text(menu: dict, lang: str, ids: list = None) -> str:
     The allergens of these products (default: everything on sale). Can be
     longer than one text message; deliver() splits it, nothing is left out.
     """
+    phone = menu.get("contact_phone") or ""
     if ids:
         chosen = [i for i in menu["items"] if int(i["id"]) in ids]
     else:
         chosen = order_flow.sellable_items(menu) or menu["items"]
     if all(i.get("allergens") is None for i in chosen):
-        return allergens.missing_line(chosen, lang) if ids else allergens.TEXTS["all_missing"][lang]
+        text = allergens.missing_line(chosen, lang) if ids else allergens.TEXTS["all_missing"][lang]
+        return text + (f" 📞 {phone}" if phone else "")
     lines = [allergens.TEXTS["list_header"][lang]]
     if ids:
         lines += allergens.product_lines(chosen, lang)
@@ -257,7 +279,7 @@ def allergen_text(menu: dict, lang: str, ids: list = None) -> str:
         for cat in dict.fromkeys(i.get("category") for i in chosen):
             rows = allergens.product_lines([i for i in chosen if i.get("category") == cat], lang)
             lines += [f"*{order_flow.category_name(menu, cat, lang)}*"] + rows if rows else []
-    lines += [allergens.missing_line(chosen, lang), allergens.TEXTS["traces"][lang]]
+    lines += [allergens.missing_line(chosen, lang), allergens.traces_line(lang, phone)]
     return "\n".join(line for line in lines if line)
 
 
@@ -269,8 +291,8 @@ def parse_selection(menu: dict, list_id: str = "", body: str = "") -> Optional[d
     """
     Turn a tapped row or button into {"kind": "category", "category", "page"},
     {"kind": "item", "id"}, {"kind": "categories", "page"}, {"kind": "checkout"},
-    {"kind": "variant", "variant"}, {"kind": "confirm", "token"} or
-    {"kind": "change"}; None if not a tap.
+    {"kind": "variant", "variant"}, {"kind": "confirm", "token", "payment"},
+    {"kind": "pickup"} or {"kind": "change"}; None if not a tap.
 
     The Cloud API sends the tapped row's id. Without an id, a typed message
     that is exactly a row title is accepted as well.
@@ -294,6 +316,8 @@ def parse_selection(menu: dict, list_id: str = "", body: str = "") -> Optional[d
 def _parse_id(menu: dict, list_id: str, title: str = "") -> Optional[dict]:
     if list_id == CHECKOUT_ID:
         return {"kind": "checkout"}
+    if list_id == PICKUP_ID:
+        return {"kind": "pickup"}
     if list_id == CHANGE_ID:
         return {"kind": "change"}
     if list_id == DRINKS_ID:
@@ -301,7 +325,8 @@ def _parse_id(menu: dict, list_id: str, title: str = "") -> Optional[dict]:
             return {"kind": "category", "category": order_flow.DRINK_CATEGORY, "page": 1}
         return {"kind": "categories", "page": 1}  # an old button: no drinks left
     if list_id.startswith(CONFIRM_PREFIX):
-        return {"kind": "confirm", "token": list_id[len(CONFIRM_PREFIX):]}
+        token, _, method = list_id[len(CONFIRM_PREFIX):].partition(":")
+        return {"kind": "confirm", "token": token, "payment": method if method in delivery.METHODS else None}
     if list_id.startswith(VARIANT_PREFIX):
         try:
             item_id, index = (int(x) for x in list_id[len(VARIANT_PREFIX):].split(":"))

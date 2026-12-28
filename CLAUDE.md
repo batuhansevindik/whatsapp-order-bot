@@ -21,6 +21,7 @@ Uber Eats. Current target: an MVP that one real restaurant can use daily.
   (`CART → VARIANT → ADDRESS → CONFIRM → DONE`). No Flask/HTTP/DB imports.
 - `opening_hours.py` — when orders are taken: hours per weekday, closed days, pauses. Pure date logic; a shift
   belongs to the day it starts on.
+- `delivery.py` — delivery area by postal code, fee, minimum per area, pickup, cash or card. Pure.
 - `allergens.py` — allergen codes and names, the "Allergene" keyword, the list and the warning. Pure.
 - `owner_commands.py` — owner replies (`kabul 12 30`, `red 12`) and the customer's cancel command.
 - `panel.py`, `templates/panel/`, `static/panel.css` — the owner's settings page (login link, session, forms), no JavaScript.

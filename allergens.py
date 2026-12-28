@@ -208,7 +208,12 @@ def mentioned(note: str) -> set:
     return codes
 
 
-def warning(items: list, notes: list, lang: str) -> str:
+def traces_line(lang: str, phone: str = "") -> str:
+    """The advice to ask the restaurant, with its number if there is one."""
+    return _t("traces", lang) + (f" 📞 {phone}" if phone else "")
+
+
+def warning(items: list, notes: list, lang: str, phone: str = "") -> str:
     """
     What the customer must read before ordering `items` with these allergy
     notes ("" without notes). Always ends with the advice to ask: finding
@@ -230,5 +235,5 @@ def warning(items: list, notes: list, lang: str) -> str:
     unchecked = [n for n in notes if not mentioned(n)]
     if unchecked:
         lines.append(_t("unchecked", lang, notes="; ".join(unchecked)))
-    lines.append(_t("traces", lang))
+    lines.append(traces_line(lang, phone))
     return "\n".join(line for line in lines if line)

@@ -122,9 +122,9 @@ TEXTS = {
                    "en": "A closing time before the opening time means the next day, e.g. 17:00 – 02:00. "
                          "All day: 00:00 – 00:00."},
     "min_order": {"tr": "Minimum sipariş tutarı (€)", "de": "Mindestbestellwert (€)", "en": "Minimum order (€)"},
-    "min_order_hint": {"tr": "0 = yok. İndirimlerden önceki sepet tutarına bakılır.",
-                       "de": "0 = keiner. Es zählt der Warenkorb vor Rabatten.",
-                       "en": "0 = none. The cart before discounts counts."},
+    "min_order_hint": {"tr": "0 = yok. Yalnızca teslimat için geçerli. İndirimlerden önceki sepet tutarına bakılır.",
+                       "de": "0 = keiner. Gilt nur für Lieferungen. Es zählt der Warenkorb vor Rabatten.",
+                       "en": "0 = none. Only for deliveries. The cart before discounts counts."},
     "save": {"tr": "Kaydet", "de": "Speichern", "en": "Save"},
     "back": {"tr": "Vazgeç", "de": "Abbrechen", "en": "Cancel"},
     "log_out": {"tr": "Çıkış yap", "de": "Abmelden", "en": "Log out"},

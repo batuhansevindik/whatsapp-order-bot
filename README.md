@@ -17,7 +17,7 @@ source of truth for money.
   in that language, including mid-conversation language switches. No
   language-selection prompt is ever shown to the customer.
 - Asks only what it needs: product variant (buttons, e.g. beef vs. chicken),
-  delivery address. The summary offers a drink (if none is in the cart) and
+  delivery address (or pickup), cash or card at the door. The summary offers a drink (if none is in the cart) and
   takes an optional kitchen note ("no onions") typed right there, so neither
   costs an extra message. A note given earlier, at any point of the order, is
   kept too; later notes are added to it. A correction ("with onions after all")
@@ -34,6 +34,8 @@ source of truth for money.
   mentions an allergy gets a warning in the summary (see "Allergens").
 - Campaigns such as "2 Döner + Ayran for 15 €", "free drink from 25 €" or
   "Monday 10 % off", calculated in code and shown as separate lines in the summary.
+- Delivers only to the restaurant's postal codes, each with its own fee and
+  minimum order if wanted, and offers pickup (see "Delivery, pickup, payment").
 - Enforces a configurable minimum order value and restaurant working hours.
   Hours are checked in the restaurant's time zone (`Europe/Berlin` by default),
   not the server's, and may cross midnight (e.g. `17:00`–`02:00`). Weekdays can
@@ -96,8 +98,8 @@ CART → VARIANT → ADDRESS → CONFIRM → DONE
 |---|---|---|
 | CART | cart + list: "✅ Complete order" row and the categories | customer taps checkout / says "that's all" and the minimum order is met |
 | VARIANT | question with a button per variant (list if more than 3) | a variant that exists in the menu is chosen |
-| ADDRESS | delivery address question | an address is given |
-| CONFIRM | summary (items, address, note, total, drink offer, note hint) with buttons [✅ Confirm] [🥤 Add a drink] [✏️ Change] | confirm → order saved; change → back to CART; a typed note, a drink or a new address shows the summary again |
+| ADDRESS | delivery address question, with a button [🏃 I'll collect it] if pickup is offered | an address inside the delivery area, or pickup |
+| CONFIRM | summary (items, address or pickup, fee, note, total, drink offer, note hint) with buttons [✅ Order, cash] [✅ Order, card] [✏️ Change]; with one payment method [✅ Confirm] [🥤 Add a drink] [✏️ Change] | confirm → order saved; change → back to CART; a typed note, a drink or a new address shows the summary again |
 
 **Why so few messages:** Meta gives each number 1,000 free service messages
 per month and charges every further one (about $0.055 in Germany, since
@@ -150,8 +152,9 @@ not answered.
 
 | Data | Per restaurant |
 |---|---|
-| `restaurants` | name, owner number and language, time zone, currency, minimum order, opening hours, PDF link, owner template name/language, optional own Meta token |
+| `restaurants` | name, owner number and language, time zone, currency, minimum order, opening hours, number to call, pickup address, payment methods, PDF link, owner template name/language, optional own Meta token |
 | `restaurant_senders` | the WhatsApp number(s) routed to it with their Meta `phone_number_id`; a number can be moved or retired |
+| `delivery_zones` | postal codes delivered to, with fee and an optional own minimum order |
 | `opening_hours` | own hours of single weekdays; other days use the restaurant's general hours |
 | `closures` | closed days, or a pause of up to 24 hours; always with an end |
 | `panel_changes` | what the owner changed in the panel, with old and new values |
@@ -205,6 +208,9 @@ python admin.py pdf-updated --slug lezzet-bochum                      # a new me
 python admin.py set --slug lezzet-bochum min_order=15 open_time=11:00 close_time=23:00 \
     owner_template_name=new_order owner_template_lang=tr pdf_url=https://example.com/menu.pdf
 python admin.py set-hours --slug lezzet-bochum mon=closed fri=11:00-02:00 sat=default
+python admin.py set --slug lezzet-bochum contact_phone=+4923412345 payment_methods=cash,card \
+    pickup_address="Kortumstr. 5, Bochum"                              # empty value = off
+python admin.py set-delivery --slug lezzet-bochum 44787=0 44789=1.50 44801=2.50:20 44795=off
 python admin.py close --slug lezzet-bochum --from 2026-12-31 --to 2027-01-02   # closed days
 python admin.py close --slug lezzet-bochum --minutes 60                        # pause from now on
 python admin.py closures --slug lezzet-bochum                                  # list, with ids
@@ -302,6 +308,32 @@ New categories are added with the menu file.
 The bot hides login links in its own log. If a proxy in front of it keeps an access
 log, hide `/panel/login/...` there too: until it is used or 10 minutes old, whoever
 reads the link can log in. The proxy must also send http visitors to https.
+
+## Delivery, pickup, payment
+
+Set per restaurant with `admin.py`; not in the panel yet.
+
+- **Payment** happens at the door or on pickup, the bot takes no money. With
+  `payment_methods=cash,card` (the default) the customer chooses: the summary has
+  one confirm button for each, so the choice costs no extra message. Typing "bar" or
+  "Karte" there orders too; only a typed "ja" is asked back once. Restaurants
+  without a card terminal set `payment_methods=cash`.
+- **Delivery area** (`set-delivery`): the postal codes, each with a fee and, after a
+  colon, its own minimum order. An address outside is refused before the customer
+  can order, one without a postal code is asked for it. Without any postal code
+  entered, every address is accepted and no fee is charged. The check trusts the
+  postal code the customer writes; there is no map service, so no address leaves
+  the system.
+- **Pickup** is offered as soon as `pickup_address` is set: as a button under the
+  address question and when the cart is below the minimum, which counts for
+  deliveries only.
+- The fee is a line of its own and part of the total. It does not count for
+  campaigns, the minimum order or the savings in the panel.
+- After ordering, the payment method can still change. A new address counts only if
+  the restaurant delivers there for the same fee; anything else, also a switch
+  between delivery and pickup, goes to the phone.
+- **`contact_phone`** is put under every text that tells the customer to call. The
+  owner's own number is never shown.
 
 ## Menu as list messages
 
@@ -435,9 +467,11 @@ decides.** This is enforced in three layers:
 
 Every confirmed order is stored with status `new` and triggers a WhatsApp
 message from the restaurant's own number to its owner (`owner_phone`) with the
-order number, items, address, note, total and the customer's number, in the
-owner's language (`owner_lang`: `en`, `de` or `tr`). Order numbers count per
-restaurant.
+order number, items, address or pickup, note, total, payment method and the
+customer's number, in the owner's language (`owner_lang`: `en`, `de` or `tr`).
+Order numbers count per restaurant. An allergy stands in bold at the top: the
+allergens in the owner's language, as far as the bot recognises them, and the
+customer's own words. Other notes stay as the customer wrote them.
 
 - If the owner wrote to the number in the last 24 hours, the notification is
   a free-form message with buttons **[✅ 30 min] [✅ 45 min] [❌ Reject]**:
@@ -542,9 +576,9 @@ and an error is logged. `orders.owner_notice` shows how each owner was told
    |---|---|
    | `{{1}}` | order number |
    | `{{2}}` | items, e.g. `2x Döner (Rindfleisch); 1x Ayran`; a reminder, change or cancellation is marked in front |
-   | `{{3}}` | total, e.g. `17,50 €` |
-   | `{{4}}` | delivery address |
-   | `{{5}}` | customer note (`-` if none) |
+   | `{{3}}` | total and payment method, e.g. `17,50 € (kapıda nakit)` |
+   | `{{4}}` | delivery address, or "PICKUP" |
+   | `{{5}}` | customer note, an allergy first and marked (`-` if none) |
    | `{{6}}` | customer phone number |
 
    Give sample values for each variable. The bot flattens newlines and
@@ -660,6 +694,9 @@ uses its own temporary database.
 | Variant question | "2 Döner" | Bot asks beef vs. chicken, in the customer's language |
 | Drink upsell | order without a drink | Summary offers drinks and a 🥤 button |
 | Customer note | "ohne Zwiebeln" typed at the summary | Summary shown again with the note; forwarded to owner |
+| Cash or card | tap [✅ Bestellen, Karte] or type "Karte" at the summary | Order saved, owner reads "Zahlung: mit Karte bei Lieferung" |
+| Outside the area | "Bahnhofstr. 1, 44623 Herne" with 44787 as the only postal code | Refused, the area is named |
+| Pickup | tap [🏃 Selbst abholen] under the address question | Summary with the restaurant's address, no fee |
 | Below minimum order | single low-value item | Order rejected with a minimum-order message |
 | Outside working hours | any message outside configured hours (Berlin time) | Closed-hours message, Claude not called |
 | Owner accepts | owner phone: "kabul 12 30" | Customer: order #12 accepted, about 30 minutes |

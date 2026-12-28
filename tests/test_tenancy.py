@@ -58,6 +58,7 @@ TENANT_FUNCTIONS = [
     "extend_pause", "create_panel_login", "end_panel_sessions",
     "change_menu", "log_panel_change", "list_panel_changes", "undo_menu_change", "menu_edited_in_panel",
     "get_menu", "accepted_orders", "set_pdf_version",
+    "set_delivery_zone", "remove_delivery_zone", "get_delivery_zones",
 ]
 
 
@@ -337,6 +338,18 @@ def test_sold_out_products_are_per_restaurant(b):
     db.save_menu(RID, {**copy.deepcopy(MENU_FILE), "items": MENU_FILE["items"][:1], "campaigns": []})
     assert db.get_unavailable(b) == {6: None}  # a new menu at A drops only A's marks
     assert db.set_available(b, 6) and db.get_unavailable(b) == {}
+
+
+def test_delivery_settings_are_per_restaurant(b):
+    db.set_delivery_zone(RID, "44787", 1.5)
+    db.set_delivery_zone(b, "44787", 3, 20)
+    db.update_restaurant(RID, contact_phone="+49234111", pickup_address="A-Str. 1")
+    assert restaurant().menu["delivery_zones"] == {"44787": {"fee": 1.5, "min_order": None}}
+    other = restaurant(B_PNID)
+    assert other.menu["delivery_zones"] == {"44787": {"fee": 3, "min_order": 20}}
+    assert other.contact_phone is None and other.menu["pickup_address"] is None
+    assert not db.remove_delivery_zone(b, "44789")
+    assert db.remove_delivery_zone(b, "44787") and db.get_delivery_zones(RID)
 
 
 def test_panel_changes_are_per_restaurant(b):
