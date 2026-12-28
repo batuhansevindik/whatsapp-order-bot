@@ -176,6 +176,14 @@ CUSTOMER_TEXTS = {
         "tr": "✅ #{id} numaralı siparişiniz restoran tarafından onaylandı ve hazırlanıyor.",
         "en": "✅ Your order #{id} has been accepted by the restaurant and is being prepared.",
     },
+    "ready_eta": {
+        "de": "✅ Ihre Bestellung #{id} wurde vom Restaurant angenommen. "
+              "Abholbereit in ca. {eta} Minuten: {place}",
+        "tr": "✅ #{id} numaralı siparişiniz restoran tarafından onaylandı. "
+              "Yaklaşık {eta} dakika sonra teslim alabilirsiniz: {place}",
+        "en": "✅ Your order #{id} has been accepted by the restaurant. "
+              "Ready for pickup in about {eta} minutes: {place}",
+    },
     # Answers about an order that was already sent to the restaurant.
     "status_new": {
         "de": "Ihre Bestellung #{id} liegt dem Restaurant vor, ist aber noch nicht bestätigt. "
@@ -189,6 +197,11 @@ CUSTOMER_TEXTS = {
         "de": "Ihre Bestellung #{id} wurde um {time} Uhr angenommen, Lieferzeit ca. {eta} Minuten.",
         "tr": "#{id} numaralı siparişiniz saat {time} itibarıyla onaylandı, teslimat yaklaşık {eta} dakika.",
         "en": "Your order #{id} was accepted at {time}, delivery takes about {eta} minutes.",
+    },
+    "status_ready_eta": {
+        "de": "Ihre Bestellung #{id} wurde um {time} Uhr angenommen, abholbereit nach ca. {eta} Minuten.",
+        "tr": "#{id} numaralı siparişiniz saat {time} itibarıyla onaylandı, yaklaşık {eta} dakikada hazır olur.",
+        "en": "Your order #{id} was accepted at {time}, ready for pickup after about {eta} minutes.",
     },
     "new_order_hint": {
         "de": "\nNeue Bestellung? Schreiben Sie 'menu'.",
@@ -239,6 +252,23 @@ CUSTOMER_TEXTS = {
               "Bitte rufen Sie dafür direkt im Restaurant an.",
         "tr": "Gönderilmiş siparişteki (#{id}) ürünleri değiştiremiyorum. Bunun için lütfen restoranı arayın.",
         "en": "I cannot change the items of an order already sent (#{id}). Please call the restaurant for that.",
+    },
+    # Another address can mean another fee, or no delivery at all: only the restaurant can decide that.
+    "place_fixed": {
+        "de": "\nLieferadresse außerhalb des bisherigen Liefergebiets oder ein Wechsel zwischen Lieferung und "
+              "Abholung: Das kann ich bei einer gesendeten Bestellung (#{id}) nicht ändern. Bitte rufen Sie dafür "
+              "direkt im Restaurant an.",
+        "tr": "\nGönderilmiş siparişte (#{id}) başka bir teslimat bölgesine geçemiyorum, teslimat ile gel-al "
+              "arasında da değişiklik yapamıyorum. Bunun için lütfen restoranı arayın.",
+        "en": "\nFor an order already sent (#{id}) I cannot switch to another delivery area, or between delivery "
+              "and pickup. Please call the restaurant for that.",
+    },
+    "address_incomplete": {
+        "de": "\nDie neue Adresse habe ich nicht übernommen: Bitte schreiben Sie sie vollständig, mit Straße, "
+              "Hausnummer und Postleitzahl.",
+        "tr": "\nYeni adresi kaydetmedim: Lütfen sokak, kapı numarası ve posta koduyla tam olarak yazın.",
+        "en": "\nI did not take over the new address: please write it in full, with street, house number and "
+              "postal code.",
     },
     "note_cut": {
         "de": "\nDie Anmerkung ist zu lang und wurde gekürzt. Für den Rest rufen Sie bitte im Restaurant an.",

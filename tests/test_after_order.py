@@ -281,7 +281,7 @@ def test_note_after_the_order_reaches_the_kitchen(client, fake_claude, open_now,
     assert "#1" in reply and "Nussallergie" in reply and "Willkommen" not in reply
     assert db.get_order(RID, 1)["customer_note"] == "Nussallergie"
     told = texts(graph, OWNER)
-    assert len(told) == 2 and "DEĞİŞTİ" in told[1] and "Not: Nussallergie" in told[1]
+    assert len(told) == 2 and "DEĞİŞTİ" in told[1] and 'ALERJİ: "Nussallergie"' in told[1]
     fake_claude.queue(add_items=[{"id": 2, "quantity": 2}])  # and does not stick to the next cart
     assert "Nussallergie" not in send(client, "noch 2 Tavuk Şiş")
 

@@ -20,13 +20,14 @@ import uuid
 from contextlib import contextmanager
 from datetime import date, datetime, timedelta, timezone
 
+import delivery
 import opening_hours
 
 DEFAULT_DB_PATH = os.path.join(os.path.dirname(os.path.abspath(__file__)), "data", "bot.db")
 
 _db_path = os.environ.get("DB_PATH") or DEFAULT_DB_PATH
 
-SCHEMA_VERSION = 9
+SCHEMA_VERSION = 10
 
 SCHEMA = """
 CREATE TABLE IF NOT EXISTS restaurants (
@@ -46,6 +47,9 @@ CREATE TABLE IF NOT EXISTS restaurants (
     owner_template_lang TEXT,                      -- its language code, e.g. "de" or "tr"
     meta_access_token   TEXT,                      -- optional own token (number in the restaurant's own WABA)
     commission_rate     REAL NOT NULL DEFAULT 14,  -- percent of a delivery platform, for the savings in the panel
+    contact_phone       TEXT,                      -- "+49...", the number customers are told to call
+    pickup_address      TEXT,                      -- where customers collect orders; NULL = no pickup
+    payment_methods     TEXT NOT NULL DEFAULT 'cash,card',  -- what customers choose from: cash | card | cash,card
     owner_notify        TEXT NOT NULL DEFAULT 'whatsapp',  -- whatsapp; panel reserved for the owner panel
     owner_last_inbound_at TEXT,                    -- owner's last message: opens WhatsApp's 24 h window
     active              INTEGER NOT NULL DEFAULT 1,
@@ -93,6 +97,16 @@ CREATE TABLE IF NOT EXISTS closures (
 );
 
 CREATE INDEX IF NOT EXISTS idx_closures_restaurant ON closures(restaurant_id);
+
+-- Where the restaurant delivers, by postal code. No rows = no area entered:
+-- every address is accepted, without a fee.
+CREATE TABLE IF NOT EXISTS delivery_zones (
+    restaurant_id  INTEGER NOT NULL REFERENCES restaurants(id),
+    postal_code    TEXT NOT NULL,
+    fee            REAL NOT NULL DEFAULT 0,
+    min_order      REAL,                   -- NULL = restaurants.min_order
+    PRIMARY KEY (restaurant_id, postal_code)
+);
 
 -- Products that ran out. They stay on the menu; the order flow hides and
 -- refuses them. Kept outside the menu document: no new menu version, and the
@@ -159,7 +173,10 @@ CREATE TABLE IF NOT EXISTS orders (
     phone             TEXT NOT NULL,
     delivery_address  TEXT NOT NULL DEFAULT '',
     customer_note     TEXT NOT NULL DEFAULT '',
-    total             REAL NOT NULL,    -- amount to pay, after campaign discounts
+    pickup            INTEGER NOT NULL DEFAULT 0,  -- 1 = the customer collects it, no address
+    delivery_fee      REAL NOT NULL DEFAULT 0,     -- part of total, not of subtotal
+    payment           TEXT,             -- cash | card, at the door or on pickup; NULL = not asked (old orders)
+    total             REAL NOT NULL,    -- amount to pay, after campaign discounts, with the delivery fee
     subtotal          REAL,             -- menu prices before discounts
     discount_total    REAL NOT NULL DEFAULT 0,
     discounts         TEXT NOT NULL DEFAULT '[]',  -- JSON list of {"campaign", "name", "amount"}
@@ -236,6 +253,7 @@ RESTAURANT_FIELDS = (
     "slug", "name", "owner_phone", "owner_lang", "timezone", "currency", "min_order",
     "open_time", "close_time", "pdf_url", "owner_template_name", "owner_template_lang",
     "meta_access_token", "owner_notify", "active", "commission_rate",
+    "contact_phone", "pickup_address", "payment_methods",
 )
 
 
@@ -362,6 +380,17 @@ def _migrate_v2(conn) -> None:
                      "(SELECT version FROM menus WHERE restaurant_id = restaurants.id AND is_active = 1)")
     if "commission_rate" not in columns("restaurants"):
         conn.execute("ALTER TABLE restaurants ADD COLUMN commission_rate REAL NOT NULL DEFAULT 14")
+    for name, kind in (("contact_phone", "TEXT"), ("pickup_address", "TEXT"),
+                       ("payment_methods", "TEXT NOT NULL DEFAULT 'cash,card'")):
+        if name not in columns("restaurants"):
+            conn.execute(f"ALTER TABLE restaurants ADD COLUMN {name} {kind}")
+            if name == "payment_methods":
+                # Nobody asked these restaurants yet whether they have a card terminal.
+                conn.execute("UPDATE restaurants SET payment_methods = 'cash'")
+    for name, kind in (("pickup", "INTEGER NOT NULL DEFAULT 0"), ("delivery_fee", "REAL NOT NULL DEFAULT 0"),
+                       ("payment", "TEXT")):
+        if name not in columns("orders"):
+            conn.execute(f"ALTER TABLE orders ADD COLUMN {name} {kind}")
     if "phone_number_id" not in columns("restaurant_senders"):
         conn.execute("ALTER TABLE restaurant_senders ADD COLUMN phone_number_id TEXT")
     conn.execute("CREATE UNIQUE INDEX IF NOT EXISTS idx_senders_phone_number_id "
@@ -380,6 +409,8 @@ def create_restaurant(**fields) -> int:
         if not fields.get(required):
             raise ValueError(f"{required} is required")
     fields["owner_phone"] = check_international(fields["owner_phone"])
+    if fields.get("contact_phone"):
+        fields["contact_phone"] = check_international(fields["contact_phone"])
     opening_hours.check_times(fields.get("open_time"), fields.get("close_time"))
     fields = {k: v for k, v in fields.items() if v is not None}
     columns = list(fields) + ["created_at"]
@@ -399,6 +430,8 @@ def update_restaurant(restaurant_id: int, **fields) -> None:
         return
     if "owner_phone" in fields:
         fields["owner_phone"] = check_international(fields["owner_phone"])
+    if fields.get("contact_phone"):
+        fields["contact_phone"] = check_international(fields["contact_phone"])
     sets = ", ".join(f"{k} = ?" for k in fields)
     with connect() as conn:
         if "open_time" in fields or "close_time" in fields:
@@ -411,6 +444,33 @@ def update_restaurant(restaurant_id: int, **fields) -> None:
         if "owner_phone" in fields:  # gone for good, also if the old number comes back later
             conn.execute("DELETE FROM panel_sessions WHERE restaurant_id = ? AND owner_phone <> ?",
                          (restaurant_id, fields["owner_phone"]))
+
+
+def set_delivery_zone(restaurant_id: int, postal_code: str, fee: float, min_order: float = None) -> None:
+    """Deliver to this postal code for `fee`; `min_order` None = the restaurant's general minimum."""
+    delivery.check_zone(postal_code, fee, min_order)
+    with connect() as conn:
+        conn.execute(
+            """
+            INSERT INTO delivery_zones (restaurant_id, postal_code, fee, min_order) VALUES (?, ?, ?, ?)
+            ON CONFLICT(restaurant_id, postal_code) DO UPDATE SET fee = excluded.fee,
+                                                                  min_order = excluded.min_order
+            """,
+            (restaurant_id, postal_code, fee, min_order))
+
+
+def remove_delivery_zone(restaurant_id: int, postal_code: str) -> bool:
+    with connect() as conn:
+        return conn.execute("DELETE FROM delivery_zones WHERE restaurant_id = ? AND postal_code = ?",
+                            (restaurant_id, postal_code)).rowcount == 1
+
+
+def get_delivery_zones(restaurant_id: int) -> dict:
+    """{postal code: {"fee", "min_order"}}; empty = the restaurant entered no area."""
+    with connect() as conn:
+        return {r["postal_code"]: {"fee": r["fee"], "min_order": r["min_order"]} for r in conn.execute(
+            "SELECT postal_code, fee, min_order FROM delivery_zones WHERE restaurant_id = ? "
+            "ORDER BY postal_code", (restaurant_id,))}
 
 
 def touch_owner(restaurant_id: int) -> None:
@@ -936,13 +996,14 @@ def save_flow_state(restaurant_id: int, phone: str, state: dict) -> None:
 def save_order(restaurant_id: int, phone: str, items: list, delivery_address: str,
                customer_note: str, total: float, currency: str, customer_lang: str,
                subtotal: float = None, discounts: list = None, menu_version: int = None,
-               close_conversation: bool = False):
+               close_conversation: bool = False, pickup: bool = False, delivery_fee: float = 0,
+               payment: str = None):
     """
     Store a validated order and its items in one transaction. Returns the
     restaurant's order number (#1, #2, ...).
     `items` elements: {"menu_item_id", "name", "quantity", "unit_price"}.
-    `total` is what the customer pays; `discounts` are the campaign lines behind
-    the difference to `subtotal` (defaults: no discount).
+    `total` is what the customer pays; `discounts` are the campaign lines and
+    `delivery_fee` the fee behind the difference to `subtotal` (defaults: none).
 
     With `close_conversation` the customer's conversation is deleted in the
     same transaction: either the order exists and the cart is gone, or (error,
@@ -956,7 +1017,7 @@ def save_order(restaurant_id: int, phone: str, items: list, delivery_address: st
     discounts = discounts or []
     discount_total = round(sum(d["amount"] for d in discounts), 2)
     if subtotal is None:
-        subtotal = total + discount_total
+        subtotal = total + discount_total - delivery_fee
     with connect() as conn:
         # The first statement is a write, so the transaction takes the write
         # lock right here: two concurrent orders can never get the same number.
@@ -976,13 +1037,15 @@ def save_order(restaurant_id: int, phone: str, items: list, delivery_address: st
             """
             INSERT INTO orders (restaurant_id, order_no, created_at, phone, delivery_address,
                                 customer_note, total, subtotal, discount_total, discounts,
-                                currency, customer_lang, menu_version, followup_at, followup_step)
-            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                                currency, customer_lang, menu_version, followup_at, followup_step,
+                                pickup, delivery_fee, payment)
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
             """,
             (restaurant_id, order_no, _stamp(), phone, delivery_address or "",
              customer_note or "", round(total, 2), round(subtotal, 2), discount_total,
              json.dumps(discounts, ensure_ascii=False), currency, customer_lang, menu_version,
-             (_now() + FOLLOWUP_LEASE).isoformat(timespec="seconds"), FOLLOWUP_TELL_OWNER),
+             (_now() + FOLLOWUP_LEASE).isoformat(timespec="seconds"), FOLLOWUP_TELL_OWNER,
+             int(pickup), round(delivery_fee, 2), payment or None),
         )
         order_id = cur.lastrowid
         conn.executemany(
@@ -1069,16 +1132,17 @@ def _owner_update_due(conn, restaurant_id: int, order_no: int, kind: str) -> Non
                  (kind, (_now() + FOLLOWUP_LEASE).isoformat(timespec="seconds"), restaurant_id, order_no))
 
 
-def amend_order(restaurant_id: int, order_no: int, customer_note: str, delivery_address: str) -> bool:
+def amend_order(restaurant_id: int, order_no: int, customer_note: str, delivery_address: str,
+                payment: str = None) -> bool:
     """
-    Change note and address of an order already sent, and record that the
+    Change note, address and payment method (None = as it was) of an order already sent, and record that the
     owner has to hear about it. False if it was rejected or cancelled meanwhile.
     """
     with connect() as conn:
         cur = conn.execute(
-            "UPDATE orders SET customer_note = ?, delivery_address = ? "
+            "UPDATE orders SET customer_note = ?, delivery_address = ?, payment = coalesce(?, payment) "
             "WHERE restaurant_id = ? AND order_no = ? AND status IN (?, ?)",
-            (customer_note, delivery_address, restaurant_id, order_no, ORDER_NEW, ORDER_ACCEPTED))
+            (customer_note, delivery_address, payment, restaurant_id, order_no, ORDER_NEW, ORDER_ACCEPTED))
         if cur.rowcount != 1:
             return False
         _owner_update_due(conn, restaurant_id, order_no, UPDATE_CHANGED)
@@ -1128,11 +1192,14 @@ def pending_order_nos(restaurant_id: int) -> list:
 
 
 def accepted_orders(restaurant_id: int, start: datetime, end: datetime) -> tuple:
-    """(number, sum of the totals) of the accepted orders placed from `start` until before `end` (aware)."""
+    """
+    (number, sum of the totals without delivery fees) of the accepted orders
+    placed from `start` until before `end` (aware).
+    """
     first, last = (moment.astimezone(timezone.utc).isoformat(timespec="seconds") for moment in (start, end))
     with connect() as conn:
         return tuple(conn.execute(
-            "SELECT count(*), coalesce(sum(total), 0) FROM orders WHERE restaurant_id = ? AND status = ? "
+            "SELECT count(*), coalesce(sum(total - delivery_fee), 0) FROM orders WHERE restaurant_id = ? AND status = ? "
             "AND created_at >= ? AND created_at < ?", (restaurant_id, ORDER_ACCEPTED, first, last)).fetchone())
 
 
