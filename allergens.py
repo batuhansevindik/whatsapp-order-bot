@@ -144,6 +144,25 @@ def is_allergy(note: str) -> bool:
     return bool(_ALLERGY_RE.search(_fold(note)))
 
 
+# Words that say it is an allergy, not only an ingredient ("extra Sesam").
+_STATED_RE = re.compile(
+    r"al+er[gj]|intoleran|vertrag|zoliak|colyak|coliac|celiac|ana(?:ph|f)[yi]l|dokunu|hassas|empfindlich|"
+    r"yiyem[ei]|icem[ei]|(?:can.?t|cannot|can not) (?:eat|have|drink)|darf (?:kein|nicht)|"
+    r"kann (?:\w+ )?(?:kein|nicht).*(?:essen|trinken)")
+_DENIED_RE = re.compile(r"\bkeine?r?n? (?:\w+ )?\w*al+ergi|\bno (?:\w+ )?al+erg|al+er[gj]\w* (?:yok|degil)|"
+                        r"\bnicht al+ergisch|\bnot al+ergic")
+
+
+def states_allergy(note: str) -> bool:
+    """
+    Does a note say that somebody has an allergy? False for a mere ingredient
+    and for a denial. Such a note may still matter: whoever uses this must not
+    hide the others that is_allergy() finds.
+    """
+    folded = _fold(note)
+    return bool(_STATED_RE.search(_DENIED_RE.sub(" ", folded)))
+
+
 def parse_keyword(message: str) -> Optional[str]:
     """The language of a bare "Allergene" / "alerjen" / "allergens", else None ("Nussallergie" is a note)."""
     words = re.findall(r"\w+", _fold(message))

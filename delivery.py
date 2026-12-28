@@ -23,16 +23,17 @@ METHODS = (CASH, CARD)
 
 # What is missing in an address (address_problem).
 NO_ADDRESS = "no_address"
+NO_STREET = "no_street"
 NO_CODE = "no_code"
 OUTSIDE = "outside"
 
-_CODE_RE = re.compile(r"(?<![0-9])[0-9]{5}(?![0-9])")
-# "44787", "D-44787 Bochum": a postal code without a street.
-_ONLY_CODE_RE = re.compile(r"(?:D\s?-?\s?)?([0-9]{5})(?:[\s,]+[^0-9,]{2,40})?[\s.!]*", re.IGNORECASE)
+_CODE_RE = re.compile(r"(?<![0-9])([0-9]{5})(?![0-9])")
+_TOWN_CODE_RE = re.compile(r"(?<![0-9])([0-9]{5})(?![0-9])\s*[^\W\d_]{2}")
+_FLOOR_RE = re.compile(r"[0-9]+\s*\.?\s*(?:stock|etage|og|obergeschoss|geschoss|kat|floor)\b", re.IGNORECASE)
 
 METHOD_NAMES = {
-    CASH: {"de": "bar", "tr": "nakit", "en": "cash"},
-    CARD: {"de": "mit Karte", "tr": "kartla", "en": "card"},
+    CASH: {"de": "bar", "tr": "nakit", "en": "in cash"},
+    CARD: {"de": "mit Karte", "tr": "kartla", "en": "by card"},
 }
 # {method} + where it is paid, by pickup.
 PAY_TEXTS = {
@@ -51,8 +52,8 @@ _FILLERS = {"mit", "per", "in", "ich", "zahle", "bezahle", "bitte", "lütfen", "
 
 def parse_method(message: str) -> str:
     """The payment method a message names and nothing else ("bar", "mit Karte bitte"), else ""."""
-    if "?" in (message or ""):
-        return ""  # "Karte?" asks, it does not choose
+    if re.search(r"[^\w\s.,!\-👍✅]", message or ""):
+        return ""  # "Karte?" asks, "Karte 👎" refuses: the model reads those
     words = set(re.findall(r"\w+", (message or "").replace("İ", "i").replace("-", "").lower()))
     named = [m for m in METHODS if words & _METHOD_WORDS[m]]
     if len(named) != 1 or words - _METHOD_WORDS[named[0]] - _FILLERS:
@@ -78,46 +79,59 @@ def zones(menu: dict) -> dict:
 
 
 def postal_code(address: str) -> str:
-    """The first five-digit number of an address, or ""."""
-    found = _CODE_RE.search(address or "")
-    return found.group() if found else ""
+    """
+    The postal code of an address, or "". Of several five-digit numbers the
+    first one in front of a town counts ("Tor 10203, 44787 Bochum").
+    """
+    found = _TOWN_CODE_RE.search(address or "") or _CODE_RE.search(address or "")
+    return found.group(1) if found else ""
 
 
-def only_code(text: str) -> bool:
-    """Is this just a postal code (with a town), without a street?"""
-    return bool(_ONLY_CODE_RE.fullmatch((text or "").strip()))
+def _street(address: str) -> str:
+    """The address without postal code and floor: what may hold a street with its number."""
+    return _FLOOR_RE.sub(" ", _CODE_RE.sub(" ", address or ""))
+
+
+def has_house_number(address: str) -> bool:
+    return bool(re.search(r"[0-9]", _street(address)))
 
 
 def merge_address(old: str, given: str) -> str:
     """
-    The address after the customer wrote `given`. Normally a new one, but the
-    missing half completes the old one: a bare postal code goes to the street
-    already known (or replaces its wrong code), a street to a bare postal code.
+    The address after the customer wrote `given`. Normally a new one, but a
+    missing half completes the old one: a postal code without a street goes
+    to the street known so far, and a street to a postal code known so far.
+    A known postal code is never swapped in an address: that would be a place
+    nobody wrote ("Bahnhofstr. 1, 44623 Herne" and then only "44787").
     """
     given = " ".join((given or "").split())
     if not old or not given:
         return given or old
-    if only_code(given) and not only_code(old):
-        code = postal_code(old)
-        if not code:
-            return f"{old}, {given}"
-        # A named town replaces the old one; what follows ("2. Stock") stays.
-        town = r"(?:\s+[^\W\d]+)?" if re.search(r"[^\W\d]{2}", given) else ""
-        return re.sub(code + town, lambda _: given, old, count=1)
-    if only_code(old) and not postal_code(given):
+    if postal_code(given) and not has_house_number(given) and not postal_code(old):
+        return f"{old}, {given}"
+    if postal_code(old) and not has_house_number(old) and not postal_code(given):
         return f"{given}, {old}"
     return given
 
 
-def address_problem(menu: dict, address: str) -> str:
-    """What keeps the restaurant from delivering there: NO_ADDRESS, NO_CODE, OUTSIDE or "" (nothing)."""
-    if not (address or "").strip() or only_code(address):
-        # A code outside the area is told at once, before asking for the street.
-        return OUTSIDE if address and zones(menu) and postal_code(address) not in zones(menu) else NO_ADDRESS
+def address_problem(menu: dict, address: str, insisted: bool = False) -> str:
+    """
+    What keeps the restaurant from delivering there: NO_ADDRESS, OUTSIDE,
+    NO_STREET, NO_CODE or "" (nothing). `insisted`: the customer was already
+    asked for the street and number; a few places have none ("Hauptbahnhof").
+    Without a delivery area every address is accepted as it is.
+    """
+    if not (address or "").strip():
+        return NO_ADDRESS
     if not zones(menu):
         return ""
     code = postal_code(address)
-    return NO_CODE if not code else "" if code in zones(menu) else OUTSIDE
+    if code and code not in zones(menu):
+        return OUTSIDE
+    words = re.findall(r"[^\W\d_]{3,}", re.sub(r"\bPLZ\b", "", _street(address)))
+    if not has_house_number(address) and not (insisted and len(words) >= 2):
+        return NO_STREET
+    return "" if code else NO_CODE
 
 
 def fee(menu: dict, address: str, pickup: bool) -> float:

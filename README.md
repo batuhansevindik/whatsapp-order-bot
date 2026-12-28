@@ -317,11 +317,14 @@ Set per restaurant with `admin.py`; not in the panel yet.
   `payment_methods=cash,card` (the default) the customer chooses: the summary has
   one confirm button for each, so the choice costs no extra message. Typing "bar" or
   "Karte" there orders too; only a typed "ja" is asked back once. Restaurants
-  without a card terminal set `payment_methods=cash`.
+  without a card terminal set `payment_methods=cash`; those created before this
+  setting existed start with it.
 - **Delivery area** (`set-delivery`): the postal codes, each with a fee and, after a
-  colon, its own minimum order. An address outside is refused before the customer
-  can order, one without a postal code is asked for it. Without any postal code
-  entered, every address is accepted and no fee is charged. The check trusts the
+  colon, its own minimum order (then the general one, also in the panel, does not
+  count there). An address outside is refused before the customer can order; a
+  missing postal code or house number is asked for. Without any postal code
+  entered, every address is accepted and no fee is charged, so the last one can
+  only be removed with `--everywhere`. The check trusts the
   postal code the customer writes; there is no map service, so no address leaves
   the system.
 - **Pickup** is offered as soon as `pickup_address` is set: as a button under the
@@ -329,9 +332,10 @@ Set per restaurant with `admin.py`; not in the panel yet.
   deliveries only.
 - The fee is a line of its own and part of the total. It does not count for
   campaigns, the minimum order or the savings in the panel.
-- After ordering, the payment method can still change. A new address counts only if
-  the restaurant delivers there for the same fee; anything else, also a switch
-  between delivery and pickup, goes to the phone.
+- After ordering, the payment method can still change. A new address must be complete
+  and counts only if the restaurant delivers there for the fee the order was placed
+  with and the order reaches the minimum; anything else, also a switch between
+  delivery and pickup, goes to the phone.
 - **`contact_phone`** is put under every text that tells the customer to call. The
   owner's own number is never shown.
 
@@ -469,9 +473,12 @@ Every confirmed order is stored with status `new` and triggers a WhatsApp
 message from the restaurant's own number to its owner (`owner_phone`) with the
 order number, items, address or pickup, note, total, payment method and the
 customer's number, in the owner's language (`owner_lang`: `en`, `de` or `tr`).
-Order numbers count per restaurant. An allergy stands in bold at the top: the
-allergens in the owner's language, as far as the bot recognises them, and the
-customer's own words. Other notes stay as the customer wrote them.
+Order numbers count per restaurant. An allergy stands in bold at the top in the
+customer's own words; below it, the allergens the bot recognised in the owner's
+language, marked as possibly incomplete. A note that only names an allergen or
+denies an allergy ("extra Sesam", "keine Nüsse") stands there as "please read".
+Other notes stay as the customer wrote them. An order too long for a message with
+buttons (1,024 characters) is sent as text, followed by the buttons.
 
 - If the owner wrote to the number in the last 24 hours, the notification is
   a free-form message with buttons **[✅ 30 min] [✅ 45 min] [❌ Reject]**:

@@ -209,8 +209,8 @@ def test_fee_changed_while_the_model_reads_the_yes(client, fake_claude, open_now
 
 @pytest.mark.parametrize("old, given, merged", [
     ("", "Weg 1", "Weg 1"), ("Weg 1", "Ring 2", "Ring 2"), ("Weg 1", "44787 Bochum", "Weg 1, 44787 Bochum"),
-    ("Weg 1, 44623 Herne, 2. Stock", "44787 Bochum", "Weg 1, 44787 Bochum, 2. Stock"),
-    ("Weg 1, 44878 Bochum", "44787", "Weg 1, 44787 Bochum"), ("44787", "Weg 1", "Weg 1, 44787"),
+    ("Weg 1, 44623 Herne", "44787 Bochum", "44787 Bochum"),  # not a street in Bochum nobody wrote
+    ("44787", "Weg 1", "Weg 1, 44787"),
     ("Weg 1, 44787", "Ring 2, 44801 Bochum", "Ring 2, 44801 Bochum")])
 def test_merge_address(old, given, merged):
     assert delivery.merge_address(old, given) == merged
@@ -229,6 +229,44 @@ def test_sent_order_does_not_move_out_of_its_area(client, fake_claude, open_now,
     fake_claude.queue(address="Ring 2, 44787 Bochum")
     send(client, "Ring 2, 44787 Bochum")
     assert db.get_order(RID, 1)["delivery_address"].startswith("Ring 2, 44787 Bochum (")
+
+
+def test_sent_order_needs_a_complete_new_address(client, fake_claude, open_now, area):
+    start(client, fake_claude)
+    fake_claude.queue(answer="yes")
+    send(client, "ja")
+    fake_claude.queue(address="Bahnhofstr. 1, Herne")
+    assert "nicht übernommen" in send(client, "doch zur Bahnhofstr. 1 in Herne")
+    assert db.get_order(RID, 1)["delivery_address"] == PLACE
+
+
+def test_only_a_code_after_a_refused_address_asks_for_the_street(client, fake_claude, open_now, area):
+    start(client, fake_claude, "Bahnhofstr. 1, 44623 Herne")
+    fake_claude.queue(address="44787")
+    reply = send(client, "44787")
+    assert "Hausnummer" in reply and "Bahnhofstr" not in reply
+
+
+def test_a_place_without_a_house_number_passes_when_insisted(client, fake_claude, open_now, area):
+    assert "Hausnummer" in start(client, fake_claude, "44787 Bochum Hauptbahnhof")
+    fake_claude.queue(address="44787 Bochum Hauptbahnhof")
+    assert "Gesamt: 26,50 €" in send(client, "44787 Bochum Hauptbahnhof, Haupteingang")
+
+
+def test_yes_with_the_same_address_or_pickup_orders(client, fake_claude, open_now, area, pickup):
+    start(client, fake_claude)
+    fake_claude.queue(answer="yes", address=PLACE)
+    assert "eingegangen" in send(client, "ja, Kortumstr. 5 stimmt")
+    start(client, fake_claude, None, pickup=True, new_order=True)
+    fake_claude.queue(answer="yes", pickup=True)
+    assert "eingegangen" in send(client, "ja, ich hole es ab")
+
+
+def test_pickup_said_first_still_shows_the_cart(client, fake_claude, open_now, pickup):
+    fake_claude.queue(pickup=True)
+    send(client, "Hallo, ich möchte etwas zum Abholen bestellen")
+    fake_claude.queue(add_items=[SISH])
+    assert "Ihr Warenkorb" in send(client, "2 Tavuk Şiş")
 
 
 # --- pickup ------------------------------------------------------------------------
@@ -265,7 +303,7 @@ def test_back_to_delivery(client, fake_claude, open_now, area, pickup):
 
 def test_pickup_not_offered(client, fake_claude, open_now, graph):
     reply = start(client, fake_claude, None, pickup=True)
-    assert "Selbstabholung bieten wir hier leider nicht an" in reply and "Lieferadresse" in reply
+    assert "Selbstabholung kann ich hier leider nicht aufnehmen" in reply and "Lieferadresse" in reply
     assert ids(graph) == []
 
 
@@ -318,14 +356,28 @@ def test_allergy_stands_first_in_the_owners_language(client, fake_claude, open_n
     fake_claude.queue(answer="yes")
     send(client, "ja")
     lines = texts(graph, OWNER)[0].splitlines()
-    assert lines[1] == '*⚠️ ALERJİ: sert kabuklu yemişler, yer fıstığı · "Ich habe eine Nussallergie"*'
+    assert lines[1] == '*⚠️ ALERJİ: "Ich habe eine Nussallergie"*'
+    assert lines[2] == "(Otomatik çeviri, eksik olabilir: sert kabuklu yemişler, yer fıstığı)"
     assert "Not: ohne Zwiebeln" in lines
 
 
-def test_unknown_allergy_is_quoted(client):
-    assert app.split_note("Ich vertrage keine Erdbeeren; klingeln", "tr") == ('"Ich vertrage keine Erdbeeren"', "klingeln")
-    assert app.split_note("ohne Zwiebeln", "tr") == ("", "ohne Zwiebeln")
-    assert app.split_note("", "tr") == ("", "")
+@pytest.mark.parametrize("note, parts", [
+    ("Ich vertrage keine Erdbeeren; klingeln", ("Ich vertrage keine Erdbeeren", "", "klingeln")),
+    ("ohne Zwiebeln", ("", "", "ohne Zwiebeln")), ("", ("", "", "")),
+    ("extra Sesam", ("", "extra Sesam", "")), ("Fıstık alerjim yok", ("", "Fıstık alerjim yok", "")),
+    ("keine Nüsse, Allergie!", ("keine Nüsse, Allergie!", "", "")), ("fıstık alerjim var", ("fıstık alerjim var", "", "")),
+    ("keine Milchallergie, aber Nussallergie", ("keine Milchallergie, aber Nussallergie", "", ""))])
+def test_split_note(note, parts):
+    assert app.split_note(note) == parts
+
+
+def test_a_denied_allergy_is_not_translated_but_still_read():
+    assert app.allergy_lines("keine Nussallergie", "tr") == (['❗ LÜTFEN OKU: "keine Nussallergie"'], "")
+
+
+def test_an_allergy_only_the_model_noticed_is_marked():
+    noticed = order_flow.with_stated_allergy({"states_allergy": True, "note": ["keine Nüsse", "klingeln"]}, "")
+    assert noticed["note"] == ["Allergie: keine Nüsse", "klingeln"]
 
 
 def test_template_carries_allergy_pickup_and_payment():
@@ -334,7 +386,7 @@ def test_template_carries_allergy_pickup_and_payment():
     values = app.owner_template_variables(restaurant(), 1, CUSTOMER, order, 7.5)
     assert len(values) == 6  # the template approved by Meta has six
     assert values[2] == "7,50 € (teslim alırken kartla)" and values[3].startswith("🏃 GEL-AL")
-    assert values[4].startswith("⚠️ ALERJİ: sert kabuklu") and values[4].endswith("ohne Zwiebeln")
+    assert values[4].startswith('⚠️ ALERJİ: "Nussallergie" ohne Zwiebeln (')
 
 
 # --- settings and old data ------------------------------------------------------------
@@ -364,6 +416,28 @@ def test_a_menu_file_cannot_set_payment_or_area():
     db.save_menu(RID, menu)
     assert delivery.methods(restaurant().menu) == ["cash"] and restaurant().menu["contact_phone"] is None
     assert restaurant().menu_at(restaurant().menu_version)["contact_phone"] is None
+
+
+def test_the_last_postal_code_is_not_removed_by_accident(area):
+    with pytest.raises(SystemExit):
+        admin.main(["set-delivery", "--slug", "test", "44787=off", "44801=off"])
+    assert len(db.get_delivery_zones(RID)) == 2
+    admin.main(["set-delivery", "--slug", "test", "44787=off", "44801=off", "--everywhere"])
+    assert db.get_delivery_zones(RID) == {}
+
+
+def test_restaurants_from_before_the_choice_stay_with_cash(tmp_path):
+    with db.connect() as conn:
+        for name in ("payment_methods", "pickup_address", "contact_phone"):
+            conn.execute(f"ALTER TABLE restaurants DROP COLUMN {name}")
+        for name in ("payment", "pickup", "delivery_fee"):
+            conn.execute(f"ALTER TABLE orders DROP COLUMN {name}")
+        conn.execute("DROP TABLE delivery_zones")
+    db.init_db()
+    assert restaurant().menu["payment_methods"] == ["cash"]
+    db.update_restaurant(RID, payment_methods="cash,card")
+    db.init_db()  # every start: only the first one decides
+    assert delivery.methods(restaurant().menu) == ["cash", "card"]
 
 
 def test_new_restaurants_offer_both():

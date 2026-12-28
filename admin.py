@@ -123,6 +123,7 @@ def cmd_add_restaurant(args) -> None:
         "pdf_url": args.pdf_url,
         "contact_phone": args.contact_phone,
         "pickup_address": args.pickup_address,
+        "payment_methods": args.payment_methods,
     }
     check_settings(fields)
     check_hours_pair(fields["open_time"], fields["close_time"])
@@ -140,6 +141,9 @@ def cmd_add_restaurant(args) -> None:
     if not args.contact_phone:
         print("warning: no contact_phone. Customers with an allergy or a late change are told to call the "
               f"restaurant, without a number: admin.py set --slug {args.slug} contact_phone=+49...")
+    if "card" in args.payment_methods:
+        print("note: customers can choose to pay by card at the door. Without a card terminal: "
+              f"admin.py set --slug {args.slug} payment_methods=cash")
     print("warning: no delivery area yet, the bot accepts every address and charges no fee: "
           f"admin.py set-delivery --slug {args.slug} 44787=0 44789=1.50")
 
@@ -270,6 +274,7 @@ def cmd_set_delivery(args) -> None:
         code, _, value = pair.partition("=")
         try:
             if value == "off":
+                delivery.check_zone(code, 0, None)
                 changes.append((code, None, None))
                 continue
             fee, sep, minimum = value.partition(":")
@@ -278,6 +283,9 @@ def cmd_set_delivery(args) -> None:
         except ValueError as exc:
             fail(f"{pair}: {exc}. Use 44787=1.50, 44787=1.50:20 (with its own minimum order) or 44787=off")
         changes.append(zone)
+    left = {**dict.fromkeys(db.get_delivery_zones(row["id"]), 0), **{code: fee for code, fee, _ in changes}}
+    if changes and not args.everywhere and all(fee is None for fee in left.values()):
+        fail("without any postal code the bot accepts every address and charges no fee. If that is meant: --everywhere")
     for code, fee, minimum in changes:
         if fee is None:
             db.remove_delivery_zone(row["id"], code)
@@ -475,6 +483,8 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--timezone", help="default: 'timezone' in the menu file, else Europe/Berlin")
     p.add_argument("--pdf-url", help="public https link to the menu PDF")
     p.add_argument("--contact-phone", help="number customers are told to call, +49...")
+    p.add_argument("--payment-methods", default="cash,card", choices=("cash,card", "cash", "card"),
+                   help="what customers can choose from at the door (default: %(default)s)")
     p.add_argument("--pickup-address", help="where customers can collect orders (default: no pickup)")
     p.set_defaults(func=cmd_add_restaurant)
 
@@ -506,6 +516,7 @@ def build_parser() -> argparse.ArgumentParser:
     p = sub.add_parser("set-delivery", help="delivery area: 44787=1.50 44801=2.50:20 44795=off; no pairs = show it")
     p.add_argument("--slug", required=True)
     p.add_argument("pairs", nargs="*", metavar="postal-code=fee[:minimum]")
+    p.add_argument("--everywhere", action="store_true", help="allow removing the last postal code: no area, no fee")
     p.set_defaults(func=cmd_set_delivery)
 
     p = sub.add_parser("close", help="closed days, or a pause from now on")

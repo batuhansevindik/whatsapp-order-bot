@@ -384,6 +384,9 @@ def _migrate_v2(conn) -> None:
                        ("payment_methods", "TEXT NOT NULL DEFAULT 'cash,card'")):
         if name not in columns("restaurants"):
             conn.execute(f"ALTER TABLE restaurants ADD COLUMN {name} {kind}")
+            if name == "payment_methods":
+                # Nobody asked these restaurants yet whether they have a card terminal.
+                conn.execute("UPDATE restaurants SET payment_methods = 'cash'")
     for name, kind in (("pickup", "INTEGER NOT NULL DEFAULT 0"), ("delivery_fee", "REAL NOT NULL DEFAULT 0"),
                        ("payment", "TEXT")):
         if name not in columns("orders"):

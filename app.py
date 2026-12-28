@@ -194,7 +194,8 @@ OWNER_LABELS = {
            "mark_reminder": "⏰ REMINDER, still waiting", "mark_changed": "✏️ CHANGED",
            "mark_cancelled": "🚫 CANCELLED, do not prepare", "before": "before",
            "address": "Address", "note": "Note",
-           "allergy": "⚠️ ALLERGY", "pickup": "🏃 PICKUP (the customer collects it)",
+           "allergy": "⚠️ ALLERGY", "check": "❗ PLEASE READ",
+           "recognised": "Recognised automatically, may be incomplete", "pickup": "🏃 PICKUP (the customer collects it)",
            "delivery_fee": "Delivery fee", "payment": "Payment",
            "total": "Total", "customer_lang": "Customer language"},
     "de": {"new_order": "🆕 Neue Bestellung", "reminder": "⏰ Noch offen: Bestellung",
@@ -202,7 +203,8 @@ OWNER_LABELS = {
            "mark_reminder": "⏰ ERINNERUNG, noch offen", "mark_changed": "✏️ GEÄNDERT",
            "mark_cancelled": "🚫 STORNIERT, nicht zubereiten", "before": "vorher",
            "address": "Adresse", "note": "Anmerkung",
-           "allergy": "⚠️ ALLERGIE", "pickup": "🏃 ABHOLUNG (der Kunde holt selbst ab)",
+           "allergy": "⚠️ ALLERGIE", "check": "❗ BITTE LESEN",
+           "recognised": "Automatisch erkannt, evtl. unvollständig", "pickup": "🏃 ABHOLUNG (der Kunde holt selbst ab)",
            "delivery_fee": "Lieferung", "payment": "Zahlung",
            "total": "Gesamt", "customer_lang": "Kundensprache"},
     "tr": {"new_order": "🆕 Yeni sipariş", "reminder": "⏰ Hâlâ bekliyor: sipariş",
@@ -210,7 +212,8 @@ OWNER_LABELS = {
            "mark_reminder": "⏰ HATIRLATMA, hâlâ bekliyor", "mark_changed": "✏️ DEĞİŞTİ",
            "mark_cancelled": "🚫 İPTAL EDİLDİ, hazırlamayın", "before": "önceki",
            "address": "Adres", "note": "Not",
-           "allergy": "⚠️ ALERJİ", "pickup": "🏃 GEL-AL (müşteri kendisi alacak)",
+           "allergy": "⚠️ ALERJİ", "check": "❗ LÜTFEN OKU",
+           "recognised": "Otomatik çeviri, eksik olabilir", "pickup": "🏃 GEL-AL (müşteri kendisi alacak)",
            "delivery_fee": "Teslimat ücreti", "payment": "Ödeme",
            "total": "Toplam", "customer_lang": "Müşteri Dili"},
 }
@@ -600,18 +603,31 @@ def with_phone(restaurant: tenants.Restaurant, body: str) -> str:
     return f"{body}\n📞 {phone}" if phone and phone not in body else body
 
 
-def split_note(note: str, olang: str) -> tuple:
+def split_note(note: str) -> tuple:
     """
-    (allergy, rest) of an order's note. The allergy names the allergens in the
-    owner's language, as far as the code recognises them, and always quotes
-    the customer: a wrong or missing translation must not hide what they wrote.
+    An order's note in three parts: stated allergies, notes that only name an
+    allergen or deny an allergy ("extra Sesam", "keine Nüsse"), and the rest.
     """
     parts = order_flow.note_parts(note)
-    stated = [p for p in parts if order_flow.is_allergy(p)]
-    codes = set().union(*(allergens.mentioned(p) for p in stated))
-    allergy = " · ".join(filter(None, [allergens.short_names(codes, olang) if codes else "",
-                                       f"\"{'; '.join(stated)}\"" if stated else ""]))
-    return allergy, "; ".join(p for p in parts if p not in stated)
+    stated = [p for p in parts if allergens.states_allergy(p)]
+    unclear = [p for p in parts if order_flow.is_allergy(p) and p not in stated]
+    return tuple("; ".join(group) for group in (
+        stated, unclear, [p for p in parts if p not in stated and p not in unclear]))
+
+
+def allergy_lines(note: str, olang: str) -> tuple:
+    """
+    (lines for the kitchen, rest of the note). The customer's own words come
+    first; the allergens the code recognised in them follow in the owner's
+    language, marked as possibly incomplete: "Nüsse und Kiwi" names only nuts.
+    """
+    labels = OWNER_LABELS[olang]
+    stated, unclear, rest = split_note(note)
+    lines = [f"{labels[key]}: \"{text}\"" for key, text in (("allergy", stated), ("check", unclear)) if text]
+    codes = allergens.mentioned(stated)
+    if codes:
+        lines.append(f"({labels['recognised']}: {allergens.short_names(codes, olang)})")
+    return lines, rest
 
 
 def owner_template_variables(restaurant: tenants.Restaurant, order_no: int, sender: str,
@@ -630,17 +646,31 @@ def owner_template_variables(restaurant: tenants.Restaurant, order_no: int, send
         items = f"{labels['mark_' + kind]}: {items}"
     total_text = order_flow.money(restaurant.menu, total, olang)
     how = delivery.pay_text(order.get("payment"), order.get("pickup"), olang)
-    allergy, note = split_note(order.get("customer_note") or "", olang)
-    if allergy:
-        note = f"{labels['allergy']}: {allergy}" + (f"; {note}" if note else "")
+    allergy, note = allergy_lines(order.get("customer_note") or "", olang)
+    # The customer's words have at most NOTE_MAX characters; only the translation after them may be cut.
+    note = " ".join(allergy[:1] + ([note] if note else []) + allergy[1:])
     return [
         str(order_no),
         template_value(items),
         template_value(f"{total_text} ({how})" if how else total_text),
         template_value(labels["pickup"] if order.get("pickup") else order.get("delivery_address")),
-        template_value(note, 400),  # the note itself has at most NOTE_MAX
+        template_value(note, 400),
         template_value(db.bare_number(sender)),
     ]
+
+
+def send_owner_buttons(restaurant: tenants.Restaurant, order_no: int, body: str):
+    """
+    An order with the accept/reject buttons. Too long for a message with
+    buttons, the whole text goes first: WhatsApp would cut the end, which
+    holds the address, the total and the payment method.
+    """
+    buttons = menu_lists.owner_buttons(order_no, owner_lang(restaurant))
+    if len(body) > whatsapp_cloud.BODY_MAX:
+        if not send_text(restaurant, restaurant.owner_phone, body):
+            return None
+        body = body.split("\n", 1)[0]
+    return send(restaurant, whatsapp_cloud.buttons_payload(restaurant.owner_phone, body, buttons), "buttons")
 
 
 OWNER_WINDOW = timedelta(hours=23, minutes=30)  # WhatsApp's 24 h, with a safety margin
@@ -666,9 +696,8 @@ def owner_summary_text(restaurant: tenants.Restaurant, order_no: int, sender: st
     labels = OWNER_LABELS[olang]
     lines = [f"{labels[kind]} #{order_no} ({db.bare_number(sender)}):"]
     # Above everything else: the kitchen must not overlook it.
-    allergy, note = split_note(order.get("customer_note") or "", olang)
-    if allergy:
-        lines.append(f"*{labels['allergy']}: {allergy}*")
+    allergy, note = allergy_lines(order.get("customer_note") or "", olang)
+    lines += [f"*{line}*" if n == 0 else line for n, line in enumerate(allergy)]
     for item in order.get("items", []):
         lines.append(f"- {item.get('quantity')}x {item.get('name')}")
     lines.append(labels["pickup"] if order.get("pickup")
@@ -713,12 +742,8 @@ def notify_owner(restaurant: tenants.Restaurant, order_no: int, sender: str, ord
         logger.warning("owner_notify=%s for %s has no panel yet; notifying over WhatsApp.",
                        restaurant.owner_notify, restaurant.slug)
     if owner_window_open(restaurant):
-        olang = owner_lang(restaurant)
-        payload = whatsapp_cloud.buttons_payload(
-            restaurant.owner_phone, owner_summary_text(restaurant, order_no, sender, order, total, lang,
-                                                       with_help=False, kind=kind),
-            menu_lists.owner_buttons(order_no, olang))
-        wamid = send(restaurant, payload, "buttons")
+        wamid = send_owner_buttons(restaurant, order_no, owner_summary_text(
+            restaurant, order_no, sender, order, total, lang, with_help=False, kind=kind))
         if wamid:
             db.set_owner_notice(restaurant.id, order_no, "text", wamid)
             return True
@@ -810,8 +835,7 @@ def _send_update(restaurant: tenants.Restaurant, order: dict, template: bool):
     body = owner_summary_text(restaurant, order_no, order["phone"], stored, total, order["customer_lang"],
                               with_help=False, kind=kind)
     if order["status"] == db.ORDER_NEW:  # still to be decided: the buttons again
-        wamid = send(restaurant, whatsapp_cloud.buttons_payload(
-            restaurant.owner_phone, body, menu_lists.owner_buttons(order_no, olang)), "buttons")
+        wamid = send_owner_buttons(restaurant, order_no, body)
         if wamid:
             return wamid
     return send_text(restaurant, restaurant.owner_phone, body)
@@ -915,12 +939,14 @@ def amend_sent_order(restaurant: tenants.Restaurant, order: dict, extraction: di
     pickup, menu = bool(order["pickup"]), restaurant.menu
     given = " ".join((extraction.get("address") or "").split())
     address = delivery.merge_address(current, given) if given and not pickup else current
-    # Without a postal code ("number 12") the owner reads what changed, as with any partial correction.
-    moved = address != current and delivery.postal_code(address) and (
-        delivery.address_problem(menu, address)
-        or delivery.fee(menu, address, False) != delivery.fee(menu, current, False))
+    problem = delivery.address_problem(menu, address) if address != current else ""
+    incomplete = problem in (delivery.NO_STREET, delivery.NO_CODE)
+    # With the fee and the total the order was placed with, whatever the owner changed since.
+    moved = address != current and not incomplete and (
+        problem or delivery.fee(menu, address, False) != order["delivery_fee"]
+        or bool(delivery.zones(menu)) and order["subtotal"] < delivery.minimum(menu, address, False))
     place_refused = bool(moved or given and pickup or extraction.get("pickup") not in (None, pickup))
-    if moved:
+    if moved or incomplete:
         address = current
     if address != current:
         stored = f"{address} ({labels['before']}: {current})" + stored[len(current):]
@@ -936,6 +962,8 @@ def amend_sent_order(restaurant: tenants.Restaurant, order: dict, extraction: di
         details += owner_commands.customer_text("note_cut", lang)
     if extraction.get("remove_items"):
         details += "\n" + owner_commands.customer_text("items_fixed", lang, id=order_no)
+    if incomplete:
+        details += owner_commands.customer_text("address_incomplete", lang)
     if place_refused:
         details += owner_commands.customer_text("place_fixed", lang, id=order_no)
     if extraction.get("payment") in delivery.METHODS and extraction["payment"] not in offered:
@@ -1317,13 +1345,13 @@ def mark_summary(menu: dict, session: order_flow.Session, now: datetime) -> None
         session.summary_at = int(time.time())
 
 
-def typed_yes_is_stale(session: order_flow.Session, extraction: dict, sent_at) -> bool:
+def typed_yes_is_stale(menu: dict, session: order_flow.Session, extraction: dict, sent_at) -> bool:
     """A bare typed "yes" written before the current summary was sent (or never shown)."""
     if session.stage != order_flow.CONFIRM or extraction.get("answer") != "yes":
         return False
     if extraction.get("add_items") or extraction.get("remove_items") \
-            or extraction.get("address") or extraction.get("note") or extraction.get("remove_notes") \
-            or extraction.get("pickup") is not None:
+            or extraction.get("note") or extraction.get("remove_notes") \
+            or order_flow.changes_place(menu, session, extraction):
         return False  # a change: the flow shows the new summary anyway
     if not session.summary_at:
         return False
@@ -1381,7 +1409,10 @@ def apply_to_sent_order(restaurant: tenants.Restaurant, sent: dict, session: ord
     if not another:
         if not any(extraction.get(k) for k in ("note", "remove_notes", "address", "remove_items", "payment")) \
                 and extraction.get("pickup") in (None, bool(sent["pickup"])):
-            return "", False
+            if extraction.get("pickup") is None or extraction.get("new_order") or extraction.get("wants_menu"):
+                return "", False
+            # "I'll collect it then": about the order sent, and nothing changes.
+            return order_status_text(restaurant, sent, lang) + owner_commands.customer_text("new_order_hint", lang), True
         return amend_sent_order(restaurant, sent, extraction, message, lang), True
     replies = []
     allergies = [n for n in order_flow.note_list(extraction) if order_flow.is_allergy(n)]
@@ -1552,11 +1583,22 @@ def handle_order_message(restaurant: tenants.Restaurant, sender: str, session: o
     if selection and selection["kind"] == "confirm" and session.stage == order_flow.CONFIRM \
             and selection["token"] != order_flow.summary_token(menu, session, now):
         # The button of an older summary: never confirm what the customer did not see.
+        # The method on the button still counts, the new summary shows it.
+        order_flow.set_payment(menu, session, selection)
         answer = order_flow.stale_confirm(menu, session, now)
         remember_customer_message(restaurant, sender, incoming)
         mark_summary(menu, session, now)
         db.save_flow_state(restaurant.id, sender, session.to_dict())
         return [reply_part(restaurant, session, answer, now)]
+
+    if selection and selection["kind"] in ("confirm", "pickup") and not session.cart:
+        # A button of an order that is over: it chooses nothing for the next one.
+        sent = None if session.new_order else open_sent_order(restaurant, sender)
+        wanted = {"pickup": True} if selection["kind"] == "pickup" else {"payment": selection["payment"]}
+        if sent and (wanted.get("pickup") and not sent["pickup"]
+                     or wanted.get("payment") and wanted["payment"] != sent["payment"]):
+            return [{"body": amend_sent_order(restaurant, sent, wanted, incoming, session.lang)}]
+        selection = {"kind": "confirm"}
 
     lead = []  # an answer about the order already sent, before the one about this order
     if selection:
@@ -1603,7 +1645,7 @@ def handle_order_message(restaurant: tenants.Restaurant, sender: str, session: o
                 extraction = {**extraction, "remove_notes": [], "remove_items": []}
             session.new_order = session.new_order or bool(extraction.get("new_order"))
 
-    if not selection and typed_yes_is_stale(session, extraction, sent_at):
+    if not selection and typed_yes_is_stale(menu, session, extraction, sent_at):
         # e.g. "noch 3 Döner" and "ja" sent back to back: the "ja" answered
         # the older summary. Show the current one instead of saving.
         order_flow.set_payment(menu, session, extraction)
@@ -1644,6 +1686,8 @@ def handle_order_message(restaurant: tenants.Restaurant, sender: str, session: o
                 or (not session.cart and (is_new or extraction.get("wants_menu"))):
             # e.g. "Hallo" or "Speisekarte": greet (if new) and show the
             # categories, all in one list message.
+            refused = order_flow.refusals(menu, session, extraction).strip()
+            greeting = "\n".join(filter(None, [greeting, refused]))
             return lead + [categories_part(restaurant, session.lang, 1, greeting, pdf=True)]
         return lead + [reply_part(restaurant, session, answer, now, greeting)]
 

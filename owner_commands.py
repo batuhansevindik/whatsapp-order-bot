@@ -263,6 +263,13 @@ CUSTOMER_TEXTS = {
         "en": "\nFor an order already sent (#{id}) I cannot switch to another delivery area, or between delivery "
               "and pickup. Please call the restaurant for that.",
     },
+    "address_incomplete": {
+        "de": "\nDie neue Adresse habe ich nicht übernommen: Bitte schreiben Sie sie vollständig, mit Straße, "
+              "Hausnummer und Postleitzahl.",
+        "tr": "\nYeni adresi kaydetmedim: Lütfen sokak, kapı numarası ve posta koduyla tam olarak yazın.",
+        "en": "\nI did not take over the new address: please write it in full, with street, house number and "
+              "postal code.",
+    },
     "note_cut": {
         "de": "\nDie Anmerkung ist zu lang und wurde gekürzt. Für den Rest rufen Sie bitte im Restaurant an.",
         "tr": "\nNot çok uzun olduğu için kısaltıldı. Kalanı için lütfen restoranı arayın.",
